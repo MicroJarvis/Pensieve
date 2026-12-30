@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "dfd136701eb82f0108aef6867a8e6718fdaadebd088d85e87074ad18ec0efd34"
+inputs_sha256 = "cd85a209ac8630e668eab59f86c7df2fe9ddfb3ba31429ff2d13eeacecc57c0e"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -86,6 +86,28 @@ tests = [
   "pensieve-studio numeric_gesture::scale_guard_is_explicit_for_zero_reset_and_paste",
   "pensieve-studio numeric_gesture::frame_layout_has_equal_columns_and_exact_strip_height",
   "pensieve-studio numeric_gesture::command_snap_accumulates_twenty_one_pixel_frames",
+]
+
+# UI-P1-A7 R5: read-only context-menu hit targets and bounded long-value
+# DragValue geometry on the original seven-file write set.
+[ui_p1_a7_r5]
+base_commit = "3456cf0a885bb5c4e0296621032677bfb1bcc356"
+branch = "ui-p1-a7-xyz-preview-transaction"
+spec = ["INSP-01", "VP-18"]
+source_inputs = [
+  "crates/pensieve-ui/src/numeric.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/gesture.rs",
+  "apps/studio/src/lib.rs",
+  "apps/studio/tests/numeric_gesture.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio numeric_gesture::b1b_long_values_keep_real_drag_values_inside_equal_columns",
+  "pensieve-studio numeric_gesture::b8a_read_only_menu_has_copy_and_disabled_write_actions",
+  "pensieve-studio numeric_gesture::scale_guard_is_explicit_for_zero_reset_and_paste",
+  "pensieve-studio numeric_gesture::scale_guard_clamps_drag_and_text_commit_writeback",
 ]
 
 # UI-P1-C3 (#219): scene structure deltas, explicit sibling order, visibility

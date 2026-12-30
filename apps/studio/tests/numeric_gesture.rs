@@ -1,5 +1,8 @@
-use eframe::egui::{Context, Event, Key, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
+use eframe::egui::{
+    Context, Event, Key, Modifiers, OutputCommand, PointerButton, RawInput, Rect, pos2, vec2,
+};
 use pensieve_studio::gesture::{GestureOutcome, GestureTransaction, xyz_preview};
+use pensieve_ui::i18n::{self, Language};
 use pensieve_ui::numeric::{
     Axis, NumericOptions, PreviewTransaction, invalid_highlight_active, parse_finite, parse_triple,
     safe_scale, scrub_value, xyz,
@@ -394,6 +397,120 @@ fn scale_guard_is_explicit_for_zero_reset_and_paste() {
 }
 
 #[test]
+fn scale_guard_clamps_drag_and_text_commit_writeback() {
+    let context = Context::default();
+    let options = NumericOptions {
+        scale_guard: true,
+        speed: 0.0001,
+        ..NumericOptions::default()
+    };
+    let frame = |events| RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0))),
+        focused: true,
+        events,
+        ..Default::default()
+    };
+
+    let mut values = [0.0_f64, 2.0, 3.0];
+    let mut rect = None;
+    let mut output = context.run_ui(frame(Vec::new()), |ui| {
+        let response = xyz(
+            ui,
+            "scale-guard-drag",
+            &mut values,
+            [0.0; 3],
+            options.clone(),
+        );
+        rect = response.control_rects[0];
+    });
+    output.textures_delta.clear();
+    let center = rect.unwrap().center();
+    let mut output = context.run_ui(
+        frame(vec![
+            Event::PointerMoved(center),
+            Event::PointerButton {
+                pos: center,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]),
+        |ui| {
+            let _ = xyz(
+                ui,
+                "scale-guard-drag",
+                &mut values,
+                [0.0; 3],
+                options.clone(),
+            );
+        },
+    );
+    output.textures_delta.clear();
+    let mut output = context.run_ui(
+        frame(vec![Event::PointerMoved(pos2(center.x + 1.0, center.y))]),
+        |ui| {
+            let _ = xyz(
+                ui,
+                "scale-guard-drag",
+                &mut values,
+                [0.0; 3],
+                options.clone(),
+            );
+        },
+    );
+    output.textures_delta.clear();
+    assert_eq!(values[0], 0.001);
+
+    let mut text_values = [0.0_f64, 2.0, 3.0];
+    let mut ids = [None; 3];
+    let mut output = context.run_ui(frame(Vec::new()), |ui| {
+        ids = xyz(
+            ui,
+            "scale-guard-text",
+            &mut text_values,
+            [0.0; 3],
+            options.clone(),
+        )
+        .control_ids;
+    });
+    output.textures_delta.clear();
+    let mut output = context.run_ui(frame(Vec::new()), |ui| {
+        ui.memory_mut(|memory| memory.request_focus(ids[0].unwrap()));
+        let _ = xyz(
+            ui,
+            "scale-guard-text",
+            &mut text_values,
+            [0.0; 3],
+            options.clone(),
+        );
+    });
+    output.textures_delta.clear();
+    let mut output = context.run_ui(
+        frame(vec![
+            Event::Text("0".to_owned()),
+            Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]),
+        |ui| {
+            let _ = xyz(
+                ui,
+                "scale-guard-text",
+                &mut text_values,
+                [0.0; 3],
+                options.clone(),
+            );
+        },
+    );
+    output.textures_delta.clear();
+    assert_eq!(text_values[0], 0.001);
+}
+
+#[test]
 fn frame_layout_has_equal_columns_and_exact_strip_height() {
     let context = Context::default();
     let mut values = [1.23456789_f64, 123456789.0, -987654321.0];
@@ -690,4 +807,151 @@ fn xyz_preview_links_preview_commit_and_cancel() {
     assert_eq!(outcome, GestureOutcome::Canceled);
     assert_eq!(canceled.value(), &[1.0, 2.0, 3.0]);
     assert_eq!(canceled.cancel_count(), 1);
+}
+
+#[test]
+fn b1b_long_values_keep_real_drag_values_inside_equal_columns() {
+    let context = Context::default();
+    let mut values = [0.0, 123_456.789, -0.5];
+    let mut response = None;
+    let mut output = context.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 480.0))),
+            focused: true,
+            ..Default::default()
+        },
+        |ui| {
+            response = Some(xyz(
+                ui,
+                "b1b-long-values",
+                &mut values,
+                [0.0; 3],
+                NumericOptions::default(),
+            ));
+        },
+    );
+    output.textures_delta.clear();
+    let response = response.unwrap();
+    let columns: Vec<_> = response.column_rects.into_iter().flatten().collect();
+    let controls: Vec<_> = response.control_rects.into_iter().flatten().collect();
+    assert_eq!(columns.len(), 3);
+    assert_eq!(controls.len(), 3);
+    assert!((columns[0].width() - columns[1].width()).abs() <= 1.0);
+    assert!((columns[1].width() - columns[2].width()).abs() <= 1.0);
+    assert!((controls[0].width() - controls[1].width()).abs() <= 1.0);
+    assert!((controls[1].width() - controls[2].width()).abs() <= 1.0);
+    for (control, column) in controls.into_iter().zip(columns) {
+        assert!(control.right() <= column.right() + 0.01);
+    }
+}
+
+#[test]
+fn b8a_read_only_menu_has_copy_and_disabled_write_actions() {
+    let context = Context::default();
+    let mut values = [1.0, 2.0, 3.0];
+    let options = NumericOptions {
+        read_only: true,
+        ..NumericOptions::default()
+    };
+    let mut ids = [None; 3];
+    let mut control_rect = None;
+    let mut output = context.run_ui(headless_input(Vec::new()), |ui| {
+        let response = xyz(ui, "b8a-readonly", &mut values, [0.0; 3], options.clone());
+        ids = response.control_ids;
+        control_rect = response.control_rects[0];
+    });
+    output.textures_delta.clear();
+    let center = control_rect.expect("readonly control rect").center();
+    let mut output = context.run_ui(
+        headless_input(vec![
+            Event::PointerMoved(center),
+            Event::PointerButton {
+                pos: center,
+                button: PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]),
+        |ui| {
+            let _ = xyz(ui, "b8a-readonly", &mut values, [0.0; 3], options.clone());
+        },
+    );
+    output.textures_delta.clear();
+    let mut output = context.run_ui(
+        headless_input(vec![
+            Event::PointerMoved(center),
+            Event::PointerButton {
+                pos: center,
+                button: PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]),
+        |ui| {
+            let _ = xyz(ui, "b8a-readonly", &mut values, [0.0; 3], options.clone());
+        },
+    );
+    output.textures_delta.clear();
+    for key in [
+        "numeric.reset_default",
+        "numeric.copy_current",
+        "numeric.copy_xyz",
+        "numeric.paste_triple",
+    ] {
+        assert!(i18n::text(key, Language::En).is_some());
+        assert!(i18n::text(key, Language::Zh).is_some());
+    }
+
+    let popup_id = ids[0].unwrap().with("readonly_menu").with("popup");
+    let popup_rect = context
+        .memory(|memory| memory.area_rect(popup_id))
+        .expect("readonly context menu area");
+    let item_height = context
+        .style_of(eframe::egui::Theme::Dark)
+        .spacing
+        .interact_size
+        .y;
+    let copy_pos = pos2(
+        popup_rect.center().x,
+        popup_rect.top() + item_height * 1.5 + 4.0,
+    );
+    let mut output = context.run_ui(headless_input(vec![Event::PointerMoved(copy_pos)]), |ui| {
+        let _ = xyz(ui, "b8a-readonly", &mut values, [0.0; 3], options.clone());
+    });
+    output.textures_delta.clear();
+    let mut output = context.run_ui(
+        headless_input(vec![
+            Event::PointerMoved(copy_pos),
+            Event::PointerButton {
+                pos: copy_pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]),
+        |ui| {
+            let _ = xyz(ui, "b8a-readonly", &mut values, [0.0; 3], options.clone());
+        },
+    );
+    output.textures_delta.clear();
+    let output = context.run_ui(
+        headless_input(vec![
+            Event::PointerMoved(copy_pos),
+            Event::PointerButton {
+                pos: copy_pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]),
+        |ui| {
+            let _ = xyz(ui, "b8a-readonly", &mut values, [0.0; 3], options.clone());
+        },
+    );
+    assert!(
+        output
+            .platform_output
+            .commands
+            .contains(&OutputCommand::CopyText("1.000".to_owned()))
+    );
 }

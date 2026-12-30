@@ -5,8 +5,8 @@
 //! caller decides when the value is committed to its document and history.
 
 use egui::{
-    Align, Color32, CursorIcon, DragValue, Id, Key, Layout, Modifiers, Rect, Response, Stroke,
-    StrokeKind, Ui, Vec2, ViewportCommand, pos2,
+    Align, Color32, CursorIcon, DragValue, Id, Key, Layout, Modifiers, Rect, Response, Sense,
+    Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2,
 };
 use std::hash::Hash;
 use std::ops::RangeInclusive;
@@ -335,8 +335,15 @@ struct FieldResult {
     started: bool,
 }
 
-fn field(ui: &mut Ui, axis: Axis, value: &mut f64, options: &NumericOptions) -> FieldResult {
+fn field(
+    ui: &mut Ui,
+    axis: Axis,
+    value: &mut f64,
+    options: &NumericOptions,
+    budget_width: f32,
+) -> FieldResult {
     let before = *value;
+    let budget_width = budget_width.max(0.0);
     let mut draft = before;
     let parser = |text: &str| parse_finite(text).filter(|value| options.range.contains(value));
     let mut drag = DragValue::new(&mut draft)
@@ -349,14 +356,17 @@ fn field(ui: &mut Ui, axis: Axis, value: &mut f64, options: &NumericOptions) -> 
         drag = drag.custom_formatter(|_, _| "—".to_owned());
     } else {
         drag = drag.custom_formatter(|value, _| {
-            if value.abs() >= 1_000_000.0 {
+            // Keep the formatter inside a narrow third-column budget. A
+            // fixed-decimal ten-character value such as 123456.789 is wider
+            // than a 300 px, three-column control, so use compact notation
+            // before it can force the DragValue to overflow its column.
+            if value.abs() >= 1_000_000.0 || (budget_width < 80.0 && value.abs() >= 100_000.0) {
                 format!("{value:.2e}")
             } else {
                 format!("{value:.3}")
             }
         });
     }
-    let budget_width = ui.available_width().max(0.0);
     let response = ui
         .add_enabled_ui(!options.read_only, |ui| {
             ui.set_width(budget_width);
@@ -364,19 +374,6 @@ fn field(ui: &mut Ui, axis: Axis, value: &mut f64, options: &NumericOptions) -> 
         })
         .inner
         .on_hover_cursor(CursorIcon::ResizeHorizontal);
-    let response = if response.rect.width() < budget_width {
-        let budget_rect = Rect::from_min_size(
-            response.rect.min,
-            Vec2::new(budget_width, response.rect.height()),
-        );
-        response.union(ui.interact(
-            budget_rect,
-            response.id.with("budget"),
-            egui::Sense::hover(),
-        ))
-    } else {
-        response
-    };
     let id = response.id;
     let now = ui.input(|input| input.time);
     let mut state = field_state(ui, id).unwrap_or_default();
@@ -423,6 +420,12 @@ fn field(ui: &mut Ui, axis: Axis, value: &mut f64, options: &NumericOptions) -> 
         }
         set_field_state(ui, id, Some(state));
     }
+    let draft_changed = draft != before && draft.is_finite() && options.range.contains(&draft);
+    let draft = if draft_changed {
+        clamp_value(draft, options)
+    } else {
+        draft
+    };
     let mut changed = draft != before && draft.is_finite() && options.range.contains(&draft);
     if changed {
         *value = draft;
@@ -457,7 +460,7 @@ fn field(ui: &mut Ui, axis: Axis, value: &mut f64, options: &NumericOptions) -> 
             };
         }
         if let Some(parsed) = parsed {
-            *value = parsed;
+            *value = clamp_value(parsed, options);
             changed = *value != before;
         }
         let substantive = state.active && *value != state.original;
@@ -555,7 +558,10 @@ pub fn xyz(
                     );
                     let result = column
                         .push_id(id.with(axis), |column| {
-                            field(column, axis, &mut values[index], &options)
+                            let spacing = column.spacing().item_spacing.x;
+                            let field_width =
+                                (column_rect.width() - 5.0 - 14.0 - 2.0 * spacing).max(0.0);
+                            field(column, axis, &mut values[index], &options, field_width)
                         })
                         .inner;
                     (result, strip_rect)
@@ -593,14 +599,24 @@ pub fn xyz(
             }
 
             let xyz_snapshot = *values;
-            response.context_menu(|menu| {
-                if menu
-                    .add_enabled(
-                        !options.read_only,
-                        egui::Button::new(menu_text("numeric.reset_default")),
-                    )
-                    .clicked()
-                {
+            let menu_response = if options.read_only {
+                // Disabled egui widgets do not participate in pointer
+                // interaction. Keep the real DragValue response for geometry
+                // and focus, and add a separate hit target for its menu.
+                column.interact(
+                    response.rect,
+                    response.id.with("readonly_menu"),
+                    Sense::click(),
+                )
+            } else {
+                response.clone()
+            };
+            menu_response.context_menu(|menu| {
+                let reset = menu.add_enabled(
+                    !options.read_only,
+                    egui::Button::new(menu_text("numeric.reset_default")),
+                );
+                if reset.clicked() {
                     let previous = values[index];
                     values[index] = clamp_value(defaults[index], &options);
                     output.menu_reset = true;
@@ -609,14 +625,15 @@ pub fn xyz(
                     output.committed |= values[index] != previous;
                     menu.close();
                 }
-                if menu.button(menu_text("numeric.copy_current")).clicked() {
-                    menu.ctx().copy_text(format!("{:.6}", values[index]));
+                let copy_current = menu.button(menu_text("numeric.copy_current"));
+                if copy_current.clicked() {
+                    menu.ctx().copy_text(format!("{:.3}", values[index]));
                     output.menu_copy = true;
                     menu.close();
                 }
                 if menu.button(menu_text("numeric.copy_xyz")).clicked() {
                     menu.ctx().copy_text(format!(
-                        "{:.6} {:.6} {:.6}",
+                        "{:.3} {:.3} {:.3}",
                         xyz_snapshot[0], xyz_snapshot[1], xyz_snapshot[2]
                     ));
                     output.menu_copy = true;
