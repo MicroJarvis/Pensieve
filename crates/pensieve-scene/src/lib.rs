@@ -108,6 +108,7 @@ pub enum GraphError {
     ExpectedInstance(SceneNodeId),
     StaleInstance(SceneNodeId),
     SelfParent(SceneNodeId),
+    NoOp,
     Cycle {
         node: SceneNodeId,
         parent: SceneNodeId,
@@ -137,6 +138,7 @@ pub struct Project {
     cameras: BTreeMap<SceneNodeId, Camera>,
     training_runs: BTreeMap<TrainingRunId, TrainingRun>,
     animations: BTreeMap<AnimationId, Animation>,
+    order: BTreeMap<Option<SceneNodeId>, Vec<SceneNodeId>>,
 }
 
 impl Project {
@@ -150,6 +152,7 @@ impl Project {
             cameras: BTreeMap::new(),
             training_runs: BTreeMap::new(),
             animations: BTreeMap::new(),
+            order: BTreeMap::new(),
         }
     }
 
@@ -222,18 +225,22 @@ impl Project {
         &self.animations
     }
 
-    /// Visit roots and siblings in ascending ID order. Build a temporary index
-    /// so a deep tree needs neither recursion nor a full scan per parent.
+    /// Visit roots and siblings in their explicit insertion order.
     pub fn preorder(&self) -> impl Iterator<Item = (SceneNodeId, &SceneNode)> {
-        let mut children = BTreeMap::<_, Vec<_>>::new();
-        for (&id, node) in self.nodes.iter().rev() {
-            children.entry(node.parent).or_default().push((id, node));
-        }
-        let mut stack = children.remove(&None).unwrap_or_default();
+        let nodes = &self.nodes;
+        let order = &self.order;
+        let mut stack = order
+            .get(&None)
+            .into_iter()
+            .flatten()
+            .rev()
+            .copied()
+            .collect::<Vec<_>>();
         std::iter::from_fn(move || {
-            let (id, node) = stack.pop()?;
-            if let Some(descendants) = children.remove(&Some(id)) {
-                stack.extend(descendants);
+            let id = stack.pop()?;
+            let node = nodes.get(&id)?;
+            if let Some(descendants) = order.get(&Some(id)) {
+                stack.extend(descendants.iter().rev().copied());
             }
             Some((id, node))
         })
@@ -306,6 +313,7 @@ impl Project {
             self.require_asset(asset)?;
             self.instances.insert(id, InstanceState::default());
         }
+        self.order.entry(node.parent).or_default().push(id);
         self.nodes.insert(id, node);
         Ok(())
     }
@@ -332,13 +340,78 @@ impl Project {
         id: SceneNodeId,
         parent: Option<SceneNodeId>,
     ) -> Result<(), GraphError> {
+        let index = self
+            .order
+            .get(&parent)
+            .map(|ids| {
+                ids.iter()
+                    .position(|candidate| *candidate > id)
+                    .unwrap_or(ids.len())
+            })
+            .unwrap_or(0);
+        self.reparent_with_index(id, parent, index)
+    }
+
+    /// Move a node and insert it at a deterministic sibling index. An index at
+    /// or beyond the end means append. The operation is atomic on rejection.
+    pub fn reparent_with_index(
+        &mut self,
+        id: SceneNodeId,
+        parent: Option<SceneNodeId>,
+        index: usize,
+    ) -> Result<(), GraphError> {
         self.check_parent(id, parent)?;
-        let node = self
+        let old_parent = self
             .nodes
-            .get_mut(&id)
+            .get(&id)
+            .ok_or(GraphError::Missing(ObjectId::Node(id)))?
+            .parent;
+        let old_index = self
+            .order
+            .get(&old_parent)
+            .and_then(|ids| ids.iter().position(|candidate| *candidate == id))
             .ok_or(GraphError::Missing(ObjectId::Node(id)))?;
-        node.parent = parent;
+        let mut source_ids = self
+            .order
+            .get(&old_parent)
+            .cloned()
+            .ok_or(GraphError::NoOp)?;
+        source_ids.remove(old_index);
+        let target_len = if old_parent == parent {
+            source_ids.len()
+        } else {
+            self.order.get(&parent).map_or(0, Vec::len)
+        };
+        let target_index = index.min(target_len);
+        if old_parent == parent && target_index == old_index {
+            return Err(GraphError::NoOp);
+        }
+        if old_parent == parent {
+            source_ids.insert(target_index, id);
+            self.order.insert(old_parent, source_ids);
+        } else {
+            self.order.insert(old_parent, source_ids);
+            self.order
+                .entry(parent)
+                .or_default()
+                .insert(target_index, id);
+        }
+        self.nodes
+            .get_mut(&id)
+            .ok_or(GraphError::Missing(ObjectId::Node(id)))?
+            .parent = parent;
         Ok(())
+    }
+
+    /// Reorder a node under its current parent. An index at or beyond the end
+    /// means append.
+    pub fn reorder(&mut self, id: SceneNodeId, index: usize) -> Result<(), GraphError> {
+        let parent = self
+            .nodes
+            .get(&id)
+            .ok_or(GraphError::Missing(ObjectId::Node(id)))?
+            .parent;
+        self.reparent_with_index(id, parent, index)
     }
 
     pub fn add_training_run(
@@ -428,6 +501,10 @@ impl Project {
             });
         }
         let node = self.nodes.remove(&id).ok_or(GraphError::Missing(target))?;
+        if let Some(ids) = self.order.get_mut(&node.parent) {
+            ids.retain(|candidate| *candidate != id);
+        }
+        self.order.remove(&Some(id));
         self.instances.remove(&id);
         self.cameras.remove(&id);
         Ok(node)

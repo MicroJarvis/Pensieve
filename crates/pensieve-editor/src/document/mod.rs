@@ -15,7 +15,9 @@ use pensieve_gpu::Gpu;
 use pensieve_scene::{
     AssetPoints, EvaluatedScene, MergeMap, PointRef, PointVersion, SceneNodeId, StablePointId,
 };
-pub use scene::{Calibration, Instance, Kind, LiveScene, Node, Scene};
+pub use scene::{
+    Calibration, Instance, Kind, LiveScene, Node, Scene, SceneEditError, SceneOperation,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -72,6 +74,88 @@ pub enum Change {
         delta: Box<SpatialDelta>,
     },
     Merge(Merge),
+    Scene(SceneChange),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SceneChange {
+    pub operation: SceneOperation,
+    pub before: Scene,
+    pub after: Scene,
+}
+
+impl SceneChange {
+    fn valid(&self) -> bool {
+        if self.before == self.after
+            || self.before.canonicalize().ok().as_ref() != Some(&self.before)
+            || self.after.canonicalize().ok().as_ref() != Some(&self.after)
+        {
+            return false;
+        }
+        let before = self
+            .before
+            .nodes
+            .iter()
+            .map(|node| (node.id, node))
+            .collect::<BTreeMap<_, _>>();
+        let after = self
+            .after
+            .nodes
+            .iter()
+            .map(|node| (node.id, node))
+            .collect::<BTreeMap<_, _>>();
+        if before.len() != self.before.nodes.len()
+            || after.len() != self.after.nodes.len()
+            || before.keys().ne(after.keys())
+            || self.before.id != self.after.id
+            || self.before.animations != self.after.animations
+            || self.before.selected != self.after.selected
+            || self.before.preview != self.after.preview
+            || self.before.camera != self.after.camera
+        {
+            return false;
+        }
+        let mut name_changes = 0;
+        let mut visibility_changes = 0;
+        let mut structure_changes = 0;
+        let mut parent_changes = 0;
+        for id in before.keys() {
+            let left = before[id];
+            let right = after[id];
+            if left.parent != right.parent || left.order != right.order {
+                structure_changes += 1;
+            }
+            if left.parent != right.parent {
+                parent_changes += 1;
+            }
+            if left.name != right.name {
+                name_changes += 1;
+            }
+            if left.visible != right.visible {
+                visibility_changes += 1;
+            }
+            if left.kind != right.kind || left.local != right.local || left.locked != right.locked {
+                return false;
+            }
+        }
+        match self.operation {
+            SceneOperation::Rename => {
+                name_changes == 1 && visibility_changes == 0 && structure_changes == 0
+            }
+            SceneOperation::Visibility => {
+                visibility_changes == 1 && name_changes == 0 && structure_changes == 0
+            }
+            SceneOperation::Reparent
+            | SceneOperation::Reorder
+            | SceneOperation::ReparentWithIndex => {
+                structure_changes > 0
+                    && parent_changes <= 1
+                    && name_changes == 0
+                    && visibility_changes == 0
+            }
+        }
+    }
 }
 
 impl Change {
@@ -79,6 +163,7 @@ impl Change {
         match self {
             Self::Edit { version, .. } => BTreeSet::from([*version]),
             Self::Merge(m) => m.inputs.iter().map(|i| i.1).chain([m.output]).collect(),
+            Self::Scene(_) => BTreeSet::new(),
         }
     }
 }
@@ -152,6 +237,13 @@ impl Timeline {
         if self.cursor != 0 && !self.path(tip).contains(&self.cursor) {
             return Err("history cursor");
         }
+        for entry in &self.entries {
+            if let Change::Scene(change) = &entry.change
+                && !change.valid()
+            {
+                return Err("scene history delta");
+            }
+        }
         Ok(())
     }
 
@@ -203,6 +295,7 @@ impl Document {
         mut check: impl FnMut(&Merge, &MergeMap) -> Result<()>,
     ) -> Result<Self> {
         history.validate()?;
+        let root = root.canonicalize().map_err(|_| "node identity or parent")?;
         let mut assets = Assets::default();
         for p in points {
             assets.insert(p)?;
@@ -449,6 +542,126 @@ impl Document {
         })
     }
 
+    fn scene_root_id(&self) -> u64 {
+        self.root.id
+    }
+
+    fn stage_scene_change(
+        &mut self,
+        operation: SceneOperation,
+        before: Scene,
+        after: Scene,
+    ) -> std::result::Result<(), SceneEditError> {
+        let after = after.canonicalize().map_err(SceneEditError::InvalidScene)?;
+        if before == after {
+            return Err(SceneEditError::NoOp);
+        }
+        let mut next =
+            LiveScene::build(after.clone(), &self.assets).map_err(SceneEditError::InvalidScene)?;
+        next.maps = self.live.maps.clone();
+        let change = SceneChange {
+            operation,
+            before,
+            after,
+        };
+        if !change.valid() {
+            return Err(SceneEditError::InvalidScene("scene delta"));
+        }
+        self.history.append(Change::Scene(change));
+        self.live = next;
+        Ok(())
+    }
+
+    pub fn rename(
+        &mut self,
+        id: u64,
+        name: impl Into<String>,
+    ) -> std::result::Result<(), SceneEditError> {
+        if id == self.scene_root_id() {
+            return Err(SceneEditError::RootProtected);
+        }
+        let before = self.live.scene.clone();
+        let mut after = before.clone();
+        after.rename_node(id, name.into())?;
+        self.stage_scene_change(SceneOperation::Rename, before, after)
+    }
+
+    pub fn set_visible(
+        &mut self,
+        id: u64,
+        visible: bool,
+    ) -> std::result::Result<(), SceneEditError> {
+        let before = self.live.scene.clone();
+        let mut after = before.clone();
+        after.set_node_visible(id, visible)?;
+        self.stage_scene_change(SceneOperation::Visibility, before, after)
+    }
+
+    pub fn set_node_visible(
+        &mut self,
+        id: u64,
+        visible: bool,
+    ) -> std::result::Result<(), SceneEditError> {
+        self.set_visible(id, visible)
+    }
+
+    pub fn reparent(
+        &mut self,
+        id: u64,
+        parent: Option<u64>,
+    ) -> std::result::Result<(), SceneEditError> {
+        if id == self.scene_root_id() || parent == Some(self.scene_root_id()) {
+            return Err(SceneEditError::RootProtected);
+        }
+        let before = self.live.scene.clone();
+        let index = before
+            .nodes
+            .iter()
+            .filter(|node| node.parent == parent && node.id != id)
+            .position(|node| node.id > id)
+            .unwrap_or_else(|| {
+                before
+                    .nodes
+                    .iter()
+                    .filter(|node| node.parent == parent && node.id != id)
+                    .count()
+            });
+        let mut after = before.clone();
+        after.reparent_node(id, parent, index)?;
+        self.stage_scene_change(SceneOperation::Reparent, before, after)
+    }
+
+    pub fn reorder(&mut self, id: u64, index: usize) -> std::result::Result<(), SceneEditError> {
+        if id == self.scene_root_id() {
+            return Err(SceneEditError::RootProtected);
+        }
+        let before = self.live.scene.clone();
+        let parent = before
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .ok_or(SceneEditError::MissingNode(id))?
+            .parent;
+        let mut after = before.clone();
+        after.reparent_node(id, parent, index)?;
+        self.stage_scene_change(SceneOperation::Reorder, before, after)
+    }
+
+    pub fn reparent_with_index(
+        &mut self,
+        id: u64,
+        parent: Option<u64>,
+        index: usize,
+    ) -> std::result::Result<(), SceneEditError> {
+        if id == self.scene_root_id() || parent == Some(self.scene_root_id()) {
+            return Err(SceneEditError::RootProtected);
+        }
+        let before = self.live.scene.clone();
+        let mut after = before.clone();
+        after.reparent_node(id, parent, index)?;
+        self.stage_scene_change(SceneOperation::ReparentWithIndex, before, after)
+    }
+
     fn execute(&mut self, change: Change) -> Result<()> {
         let mut next = self.live.clone();
         next.apply(&change, &self.assets)?;
@@ -477,6 +690,7 @@ impl Document {
                 self.live = next;
             }
             Change::Merge(_) => self.live = self.at(parent)?,
+            Change::Scene(change) => self.live = self.scene_snapshot(&change.before)?,
         }
         self.history.cursor = parent;
         Ok(true)
@@ -502,6 +716,12 @@ impl Document {
         for index in self.history.path(version) {
             live.apply(&self.history.entries[index - 1].change, &self.assets)?;
         }
+        Ok(live)
+    }
+
+    fn scene_snapshot(&self, scene: &Scene) -> Result<LiveScene> {
+        let mut live = LiveScene::build(scene.clone(), &self.assets)?;
+        live.maps = self.live.maps.clone();
         Ok(live)
     }
 
@@ -537,6 +757,15 @@ impl LiveScene {
                 validate_delta(state, &next, delta, points)?;
                 self.editors.insert(id, next);
                 self.sync(id)
+            }
+            Change::Scene(change) => {
+                if !change.valid() || self.scene != change.before {
+                    return Err("scene delta before");
+                }
+                let mut next = LiveScene::build(change.after.clone(), assets)?;
+                next.maps = self.maps.clone();
+                *self = next;
+                Ok(())
             }
         }
     }
@@ -636,4 +865,216 @@ pub fn branch_lineage(
         .lineage
         .ok_or("missing retrain lineage")?;
     Ok((seal, lineage))
+}
+
+#[cfg(test)]
+mod scene_commands_tests {
+    use super::*;
+
+    fn document() -> Document {
+        Document::new(
+            Scene {
+                id: 100,
+                nodes: vec![
+                    Node::new(1, None, "A", Kind::Group),
+                    Node::new(2, Some(1), "A-child", Kind::Group),
+                    Node::new(3, None, "B", Kind::Group),
+                    Node::new(4, Some(3), "B-child", Kind::Group),
+                    Node::new(5, Some(3), "B-sibling", Kind::Group),
+                ],
+                ..Default::default()
+            },
+            [],
+        )
+        .unwrap()
+    }
+
+    fn ids(document: &Document) -> Vec<u64> {
+        document
+            .live()
+            .scene()
+            .nodes
+            .iter()
+            .map(|node| node.id)
+            .collect()
+    }
+
+    #[test]
+    fn names_validate_unicode_scalar_boundaries_and_root_protection() {
+        let mut document = document();
+        assert_eq!(
+            document.rename(100, "root"),
+            Err(SceneEditError::RootProtected)
+        );
+        assert_eq!(
+            document.rename(1, " \u{3000} "),
+            Err(SceneEditError::InvalidName)
+        );
+        assert_eq!(
+            document.rename(1, "🙂".repeat(129)),
+            Err(SceneEditError::NameTooLong {
+                chars: 129,
+                max: 128
+            })
+        );
+        document.rename(1, "中🙂".repeat(64)).unwrap();
+        assert_eq!(document.history().cursor, 1);
+        assert!(document.undo().unwrap());
+        assert_eq!(document.live().node(1).unwrap().name, "A");
+        assert!(document.redo().unwrap());
+        assert_eq!(document.live().node(1).unwrap().name, "中🙂".repeat(64));
+    }
+
+    #[test]
+    fn visibility_inherits_effectively_without_mutating_children_and_is_reversible() {
+        let mut document = document();
+        document.set_visible(1, false).unwrap();
+        assert!(!document.live().world(2).unwrap().1);
+        assert!(document.live().node(2).unwrap().visible);
+        assert!(document.undo().unwrap());
+        assert!(document.live().world(2).unwrap().1);
+        assert!(document.redo().unwrap());
+        assert!(!document.live().world(2).unwrap().1);
+    }
+
+    #[test]
+    fn reorder_and_cross_group_move_round_trip_exactly() {
+        let mut document = document();
+        let original = document.live().scene().clone();
+        document.reorder(5, 0).unwrap();
+        assert_eq!(ids(&document), [1, 2, 3, 5, 4]);
+        document.reparent_with_index(2, Some(3), 0).unwrap();
+        assert_eq!(ids(&document), [1, 3, 2, 5, 4]);
+        assert!(document.undo().unwrap());
+        assert_eq!(ids(&document), [1, 2, 3, 5, 4]);
+        assert!(document.undo().unwrap());
+        assert_eq!(*document.live().scene(), original);
+        assert!(document.redo().unwrap());
+        assert!(document.redo().unwrap());
+        assert_eq!(ids(&document), [1, 3, 2, 5, 4]);
+    }
+
+    #[test]
+    fn cycles_indices_and_no_ops_leave_history_and_state_untouched() {
+        let mut document = document();
+        let before = document.live().scene().clone();
+        let cursor = document.history().cursor;
+        assert!(matches!(
+            document.reparent_with_index(1, Some(2), 0),
+            Err(SceneEditError::Cycle { .. })
+        ));
+        assert_eq!(document.reorder(2, 0), Err(SceneEditError::NoOp));
+        assert_eq!(document.rename(2, "A-child"), Err(SceneEditError::NoOp));
+        assert_eq!(document.history().cursor, cursor);
+        assert_eq!(*document.live().scene(), before);
+    }
+
+    #[test]
+    fn legacy_zero_order_keeps_input_order_and_new_encoding_is_explicit() {
+        let mut scene = Scene {
+            id: 100,
+            nodes: vec![
+                Node::new(9, None, "nine", Kind::Group),
+                Node::new(2, None, "two", Kind::Group),
+            ],
+            ..Default::default()
+        };
+        let canonical = scene.canonicalize().unwrap();
+        assert_eq!(
+            canonical
+                .nodes
+                .iter()
+                .map(|node| node.id)
+                .collect::<Vec<_>>(),
+            [9, 2]
+        );
+        assert_eq!(
+            canonical
+                .nodes
+                .iter()
+                .map(|node| node.order)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        scene.nodes = canonical.nodes;
+        let bytes = serde_json::to_vec(&scene).unwrap();
+        assert!(String::from_utf8(bytes).unwrap().contains("\"order\":1"));
+    }
+
+    #[test]
+    fn legacy_json_and_malformed_scene_graphs_are_handled_closed() {
+        let scene = document().root().clone();
+        let mut legacy = serde_json::to_value(&scene).unwrap();
+        for node in legacy["nodes"].as_array_mut().unwrap() {
+            node.as_object_mut().unwrap().remove("order");
+        }
+        let restored: Scene = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            restored
+                .canonicalize()
+                .unwrap()
+                .nodes
+                .iter()
+                .map(|node| node.id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5]
+        );
+
+        let mut duplicate = scene.clone();
+        duplicate.nodes.push(duplicate.nodes[0].clone());
+        assert_eq!(duplicate.canonicalize(), Err("duplicate scene node id"));
+
+        let mut unknown_parent = scene.clone();
+        unknown_parent.nodes[0].parent = Some(999);
+        assert_eq!(unknown_parent.canonicalize(), Err("unknown scene parent"));
+
+        let mut cycle = scene.clone();
+        cycle.nodes[0].parent = Some(2);
+        cycle.nodes[1].parent = Some(1);
+        assert_eq!(cycle.canonicalize(), Err("scene parent cycle"));
+
+        let mut duplicate_order = scene.clone();
+        duplicate_order.nodes[0].order = 1;
+        duplicate_order.nodes[2].order = 1;
+        assert_eq!(
+            duplicate_order.canonicalize(),
+            Err("duplicate scene sibling order")
+        );
+
+        let before = document().live().scene().clone();
+        let mut document = document();
+        let cursor = document.history().cursor;
+        assert_eq!(
+            document.reparent_with_index(1, Some(999), 0),
+            Err(SceneEditError::MissingNode(999))
+        );
+        assert_eq!(document.history().cursor, cursor);
+        assert_eq!(document.live().scene(), &before);
+    }
+
+    #[test]
+    fn composite_scene_commands_undo_and_redo_each_exact_snapshot() {
+        let mut document = document();
+        let snapshots = vec![document.live().scene().clone()];
+        document.rename(1, "renamed").unwrap();
+        let mut snapshots = snapshots;
+        snapshots.push(document.live().scene().clone());
+        document.set_visible(1, false).unwrap();
+        snapshots.push(document.live().scene().clone());
+        document.reorder(4, usize::MAX).unwrap();
+        snapshots.push(document.live().scene().clone());
+        document.reparent_with_index(2, Some(3), 0).unwrap();
+        snapshots.push(document.live().scene().clone());
+
+        for expected in snapshots[..snapshots.len() - 1].iter().rev() {
+            assert!(document.undo().unwrap());
+            assert_eq!(document.live().scene(), expected);
+        }
+        assert!(!document.undo().unwrap());
+        for expected in snapshots.iter().skip(1) {
+            assert!(document.redo().unwrap());
+            assert_eq!(document.live().scene(), expected);
+        }
+        assert!(!document.redo().unwrap());
+    }
 }

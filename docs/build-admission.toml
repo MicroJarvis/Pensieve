@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "02e16fb2c1674624b593a526476701f12fc930184b69432e0a22581312630511"
+inputs_sha256 = "af5d51130afe82bb9b3e177637c17816812e079befe58e7e880f037292498f4d"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -37,6 +37,28 @@ tests = [
   "pensieve-studio app::tests::modal_or_blocking_state_suppresses_drop_delivery",
   "pensieve-studio app::tests::drag_leave_has_no_preview_or_route",
   "pensieve-studio dialogs::native_rejects_headless_frame_before_rfd_construction",
+]
+
+# UI-P1-C3 (#219): scene structure deltas, explicit sibling order, visibility
+# inheritance, and legacy scene encoding compatibility.
+[ui_p1_c3]
+base_commit = "322ed8d878f4709611cfef387447639c03f90fc7"
+branch = "ui-p1-c3-scene-structure-ordering"
+source_inputs = [
+  "crates/pensieve-scene/src/lib.rs",
+  "crates/pensieve-editor/src/document/mod.rs",
+  "crates/pensieve-editor/src/document/scene.rs",
+  "crates/pensieve-project/src/scene.rs",
+]
+tests = [
+  "pensieve-scene explicit_sibling_order_reorders_and_cross_group_moves_atomically",
+  "pensieve-editor document::scene_commands_tests::names_validate_unicode_scalar_boundaries_and_root_protection",
+  "pensieve-editor document::scene_commands_tests::visibility_inherits_effectively_without_mutating_children_and_is_reversible",
+  "pensieve-editor document::scene_commands_tests::reorder_and_cross_group_move_round_trip_exactly",
+  "pensieve-editor document::scene_commands_tests::cycles_indices_and_no_ops_leave_history_and_state_untouched",
+  "pensieve-editor document::scene_commands_tests::legacy_zero_order_keeps_input_order_and_new_encoding_is_explicit",
+  "pensieve-editor document::scene_commands_tests::legacy_json_and_malformed_scene_graphs_are_handled_closed",
+  "pensieve-editor document::scene_commands_tests::composite_scene_commands_undo_and_redo_each_exact_snapshot",
 ]
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
