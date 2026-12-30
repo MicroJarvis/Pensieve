@@ -115,7 +115,7 @@ pub enum ReadProgress {
 impl std::fmt::Display for SogError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Cancelled => f.write_str("SOG write cancelled"),
+            Self::Cancelled => f.write_str("SOG operation cancelled"),
             Self::Io(e) => write!(f, "SOG I/O failed: {e}"),
             Self::Json(e) => write!(f, "SOG metadata JSON failed: {e}"),
             Self::Zip(e) => write!(f, "SOG ZIP failed: {e}"),

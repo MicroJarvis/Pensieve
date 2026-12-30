@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "5bf4e5f2cdc423de3580d70b131ab640e0d42fbbd764ee4720d61d199f022dc1"
+inputs_sha256 = "029033db3d9245f54976b0522361065922c2622ef15278d835d66b620408a1cd"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -51,11 +51,13 @@ source_inputs = [
   "apps/studio/src/jobs.rs",
   "crates/pensieve-ui/src/i18n.rs",
   "apps/studio/tests/loading_stages.rs",
+  "docs/build-admission.toml",
 ]
 tests = [
   "pensieve-studio loading_stages::four_stages_keep_point_and_byte_counters_and_card_delay",
   "pensieve-studio loading_stages::valid_sog_reports_reading_and_converting_before_upload_contract",
   "pensieve-studio loading_stages::failed_import_diagnostic_is_human_readable_and_debug_free",
+  "pensieve-studio loading_stages::floating_card_stays_compact_on_both_studio_sizes_and_uses_bilingual_loading_labels",
   "pensieve-application loading::tests::cancellation_failures_and_publication_on_metal",
   "pensieve-ui jobs::tests::six_states_stages_delay_and_publication_race",
 ]
@@ -229,9 +231,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "eeb41f465c65d7be5c05bafcdf6aea9a510e9901a799ff0ff134048dd264691f"
-test = "eeb41f465c65d7be5c05bafcdf6aea9a510e9901a799ff0ff134048dd264691f"
-clippy = "eeb41f465c65d7be5c05bafcdf6aea9a510e9901a799ff0ff134048dd264691f"
+all = "3d3bc94a0473ceed9b2ab010491fa4546816e3370454e636c5ee4dae1a5c40aa"
+test = "3d3bc94a0473ceed9b2ab010491fa4546816e3370454e636c5ee4dae1a5c40aa"
+clippy = "3d3bc94a0473ceed9b2ab010491fa4546816e3370454e636c5ee4dae1a5c40aa"
 
 [validation.replay]
 sample = "synthetic-105"

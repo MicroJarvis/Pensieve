@@ -81,7 +81,7 @@ impl std::fmt::Display for LoadError {
                 b.limit,
                 b.requested - b.available
             ),
-            Self::Read(e) => write!(f, "Cannot read PLY file. {e}"),
+            Self::Read(e) => write!(f, "Cannot read model file. {e}"),
             Self::Ply(e) => match e.as_ref() {
                 PlyError::Input {
                     field,
@@ -356,12 +356,13 @@ impl Job<'_> {
         self.state.progress.lock().unwrap().stage = Stage::Converting;
         self.pipeline(&input.bytes, &decoder, &mut input.upload)?;
         self.state.check()?;
-        let mut progress = self.state.progress.lock().unwrap();
-        progress.stage = Stage::Indexing;
-        progress.indexed = progress.points;
-        drop(progress);
+        let points = self.state.progress.lock().unwrap().points;
+        self.state.progress.lock().unwrap().stage = Stage::Indexing;
+        self.state.progress.lock().unwrap().indexed = 0;
         self.state.check()?;
-        Ok(input.upload.finish()?)
+        let staged = input.upload.finish()?;
+        self.state.progress.lock().unwrap().indexed = points;
+        Ok(staged)
     }
 
     fn prepare_sog(&self, path: PathBuf, interval: Duration) -> Result<StagedAsset, LoadError> {
@@ -436,9 +437,11 @@ impl Job<'_> {
         }
         self.state.check()?;
         self.state.progress.lock().unwrap().stage = Stage::Indexing;
-        self.state.progress.lock().unwrap().indexed = decoded.count;
+        self.state.progress.lock().unwrap().indexed = 0;
         self.state.check()?;
-        Ok(upload.finish()?)
+        let staged = upload.finish()?;
+        self.state.progress.lock().unwrap().indexed = decoded.count;
+        Ok(staged)
     }
 
     async fn read(&self, path: PathBuf, interval: Duration) -> Result<ReadFile, LoadError> {
