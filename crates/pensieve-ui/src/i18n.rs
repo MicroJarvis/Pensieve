@@ -167,6 +167,9 @@ entries![
     ("action.copy", "复制", "Copy"),
     ("action.language_zh", "中文", "Chinese"),
     ("action.language_en", "English", "English"),
+    ("numeric.mixed", "混合值", "Mixed values"),
+    ("numeric.invalid", "数值无效", "Invalid number"),
+    ("numeric.readonly", "只读值", "Read-only value"),
 ];
 
 pub fn entry(key: &str) -> Option<&'static Entry> {

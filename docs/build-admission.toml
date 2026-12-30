@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "3d55388e3ad229f4bebba773c7cbe007c0470fa953b72343ded0988a7a8c67ba"
+inputs_sha256 = "20c15020e9d77864794e8b2a775434eadda1d14cdd08d5ffdaa52415ff0a8287"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -37,6 +37,28 @@ tests = [
   "pensieve-studio app::tests::modal_or_blocking_state_suppresses_drop_delivery",
   "pensieve-studio app::tests::drag_leave_has_no_preview_or_route",
   "pensieve-studio dialogs::native_rejects_headless_frame_before_rfd_construction",
+]
+
+# UI-P1-A7 (#206): headless XYZ preview transactions and gesture controls.
+[ui_p1_a7]
+base_commit = "0f6625c12c330364057dbd260530ab09c4d92ded"
+branch = "ui-p1-a7-xyz-preview-transaction"
+spec = ["INSP-01", "VP-18"]
+source_inputs = [
+  "crates/pensieve-ui/src/numeric.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/gesture.rs",
+  "apps/studio/src/lib.rs",
+  "apps/studio/tests/numeric_gesture.rs",
+]
+tests = [
+  "pensieve-studio numeric_gesture::one_hundred_previews_publish_once",
+  "pensieve-studio numeric_gesture::unchanged_and_cancelled_gestures_publish_nothing",
+  "pensieve-studio numeric_gesture::parser_rejects_invalid_and_accepts_three_value_clipboard",
+  "pensieve-studio numeric_gesture::modifiers_and_scale_are_deterministic",
+  "pensieve-studio numeric_gesture::headless_xyz_paste_and_read_only_are_frame_deterministic",
+  "pensieve-studio numeric_gesture::escape_is_consumed_and_rolls_back_exactly",
 ]
 
 # UI-P1-C3 (#219): scene structure deltas, explicit sibling order, visibility
@@ -80,9 +102,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "038369ddb85e155f87ba7874afebc2f2c2f9afe0cb6936a64ad25ab290ba78fc"
-test = "038369ddb85e155f87ba7874afebc2f2c2f9afe0cb6936a64ad25ab290ba78fc"
-clippy = "038369ddb85e155f87ba7874afebc2f2c2f9afe0cb6936a64ad25ab290ba78fc"
+all = "87fe01593d86fd5c81670f0ad9eebc26d7f2051dfcd2ad0ede922ceac801d690"
+test = "87fe01593d86fd5c81670f0ad9eebc26d7f2051dfcd2ad0ede922ceac801d690"
+clippy = "87fe01593d86fd5c81670f0ad9eebc26d7f2051dfcd2ad0ede922ceac801d690"
 
 [code]
 internal = "workspace-checks"
