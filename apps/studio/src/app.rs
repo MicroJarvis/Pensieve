@@ -448,9 +448,14 @@ impl Studio {
         match self.exit_guard.request(intent, dirty, active) {
             GuardDecision::Allow => true,
             GuardDecision::Blocked(_) => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if matches!(intent, ExitIntent::CloseWindow) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
                 self.controls.cancel();
                 self.viewport.suspend();
+                if let Some(dispatch) = &mut self.input {
+                    dispatch.suspend();
+                }
                 true
             }
         }
@@ -462,7 +467,10 @@ impl Studio {
         ctx: &egui::Context,
     ) {
         match pending.intent {
-            ExitIntent::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            ExitIntent::CloseWindow => {
+                self.close_approved = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             ExitIntent::NewProject => self.leave(shell::Item::New),
             ExitIntent::Welcome => self.leave(shell::Item::Welcome),
             ExitIntent::OpenProject => self.leave(shell::Item::Open),
@@ -627,6 +635,7 @@ pub(crate) struct Studio {
     training: Option<training::Workspace>,
     pub(crate) input: Option<pensieve_studio::input::Dispatcher>,
     pub(crate) exit_guard: pensieve_ui::exit::ExitGuard,
+    close_approved: bool,
     controls: pensieve_ui::CameraControls,
     active: Option<AssetId>,
     #[cfg(test)]
@@ -703,6 +712,7 @@ impl Studio {
             training: None,
             input: None,
             exit_guard: Default::default(),
+            close_approved: false,
             controls: Default::default(),
             active: None,
             #[cfg(test)]
@@ -1301,20 +1311,21 @@ impl Studio {
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if self.exit_guard.pending().is_some() {
-            input.events.retain(|event| {
-                matches!(
-                    event,
-                    egui::Event::Key {
-                        key: egui::Key::Escape,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
+            self.controls.cancel();
+            if let Some(dispatch) = &mut self.input {
+                dispatch.suspend();
+            }
+            if input.viewport().close_requested() && !self.close_approved {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
             return;
         }
         if input.viewport().close_requested() {
-            self.request_exit(ExitIntent::CloseWindow, ctx);
+            if self.close_approved {
+                self.close_approved = false;
+            } else {
+                self.request_exit(ExitIntent::CloseWindow, ctx);
+            }
         }
         // The floating import card is rendered in the foreground, but it must
         // not become a viewport navigation owner. Keep its previous-frame
@@ -1461,9 +1472,6 @@ impl eframe::App for Studio {
                 }
             }
             ui.ctx().request_repaint();
-        }
-        if self.exit_guard.pending().is_some() {
-            return;
         }
         if let Some(preview) = &self.drop_preview {
             let painter = ui.ctx().layer_painter(egui::LayerId::new(

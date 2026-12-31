@@ -68,6 +68,52 @@ impl FrameHarness {
         output.textures_delta.clear();
         output
     }
+
+    fn label_center(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().contains(label) => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label} in frame output"))
+    }
+
+    fn click_label(&mut self, label: &str) -> egui::FullOutput {
+        let _ = self.draw(&[], &[]);
+        let output = self.draw(&[], &[]);
+        let pos = Self::label_center(&output, label);
+        self.draw(&[egui::Event::PointerMoved(pos)], &[]);
+        self.draw(
+            &[egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &[],
+        );
+        self.draw(
+            &[egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &[],
+        )
+    }
+
+    fn viewport_commands(output: &egui::FullOutput) -> Vec<egui::ViewportCommand> {
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands.clone())
+            .unwrap_or_default()
+    }
 }
 
 #[test]
@@ -123,5 +169,55 @@ fn native_metal_close_guard_covers_clean_and_dirty_frames() {
     assert!(h.studio.exit_guard.pending().is_none());
     println!(
         "Metal Native<Studio> frames N/N+1: stable modal with Save, Discard and Cancel actions"
+    );
+    let camera = h.studio.input.as_ref().unwrap().camera();
+    let deliveries = h.studio.input.as_ref().unwrap().deliveries.len();
+
+    h.studio
+        .exit_guard
+        .request(pensieve_ui::exit::ExitIntent::Welcome, true, false);
+    let output = h.click_label("Save and leave");
+    assert!(h.studio.exit_guard.pending().is_some());
+    assert!(FrameHarness::viewport_commands(&output).is_empty());
+    assert_eq!(h.studio.input.as_ref().unwrap().camera(), camera);
+    assert_eq!(
+        h.studio.input.as_ref().unwrap().deliveries.len(),
+        deliveries
+    );
+    println!("Metal Native<Studio> real Save and leave click: disabled save keeps dirty guard");
+
+    let output = h.click_label("Cancel");
+    assert!(h.studio.exit_guard.pending().is_none());
+    assert!(FrameHarness::viewport_commands(&output).is_empty());
+    assert_eq!(h.studio.input.as_ref().unwrap().camera(), camera);
+    assert_eq!(
+        h.studio.input.as_ref().unwrap().deliveries.len(),
+        deliveries
+    );
+    println!("Metal Native<Studio> real Cancel click: no scene or input penetration");
+
+    h.studio
+        .exit_guard
+        .request(pensieve_ui::exit::ExitIntent::Welcome, true, true);
+    let output = h.click_label("Discard and leave");
+    assert!(h.studio.exit_guard.pending().is_none());
+    assert!(FrameHarness::viewport_commands(&output).is_empty());
+    println!("Metal Native<Studio> active-task real Discard and leave click: task guard clears");
+
+    h.studio
+        .exit_guard
+        .request(pensieve_ui::exit::ExitIntent::CloseWindow, true, false);
+    let output = h.click_label("Discard and leave");
+    assert!(h.studio.exit_guard.pending().is_none());
+    assert!(FrameHarness::viewport_commands(&output).contains(&egui::ViewportCommand::Close));
+    let next = h.draw(&[], &[egui::ViewportEvent::Close]);
+    assert!(FrameHarness::viewport_commands(&next).is_empty());
+    assert!(h
+        .draw(&[], &[])
+        .shapes
+        .iter()
+        .all(|shape| !matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("Leave workbench"))));
+    println!(
+        "Metal Native<Studio> CloseWindow + Discard: one Close command and no next-frame re-prompt"
     );
 }
