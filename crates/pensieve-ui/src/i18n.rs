@@ -339,6 +339,17 @@ entries![
     ("scene.menu.new_group", "新建组", "New group"),
     ("scene.menu.duplicate", "复制", "Duplicate"),
     ("scene.menu.rename", "重命名", "Rename"),
+    (
+        "scene.rename_invalid",
+        "名称不能为空且最多 128 个字符。",
+        "Name must contain 1–128 characters."
+    ),
+    (
+        "scene.rename_protected",
+        "Scene Root 不能重命名。",
+        "Scene Root cannot be renamed."
+    ),
+    ("scene.drag_ghost", "移动：", "Move: "),
     ("scene.menu.merge_selected", "合并所选", "Merge selected"),
     (
         "scene.menu.merge_hint",
@@ -348,6 +359,11 @@ entries![
     ("scene.menu.export_selected", "导出所选", "Export selected"),
     ("scene.menu.delete", "删除  ·  Del", "Delete  ·  Del"),
     ("scene.menu.import_model", "导入模型", "Import model"),
+    (
+        "scene.menu.import_model_hint",
+        "导入 .ply 或 .sog 模型",
+        "Import a .ply or .sog model"
+    ),
     ("scene.menu.expand_all", "全部展开", "Expand all"),
     ("scene.menu.collapse_all", "全部折叠", "Collapse all"),
     (

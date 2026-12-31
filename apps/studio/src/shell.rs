@@ -157,6 +157,7 @@ pub(super) struct Shell {
     pub(super) scene_rect: Option<Rect>,
     pub(super) popup_buttons: Vec<egui::PointerButton>,
     vram: pensieve_ui::budget::CapsuleState,
+    pub(super) rename: Option<(pensieve_application::viewer::SceneNodeId, String)>,
 }
 
 impl Shell {
@@ -200,6 +201,19 @@ impl Shell {
 
     pub(super) fn open_import(&mut self) {
         self.dialog = Dialog::Import;
+        self.path.clear();
+    }
+
+    pub(super) fn begin_rename(
+        &mut self,
+        id: pensieve_application::viewer::SceneNodeId,
+        name: String,
+    ) {
+        self.rename = Some((id, name));
+    }
+
+    pub(super) fn cancel_rename(&mut self) {
+        self.rename = None;
     }
 
     pub(super) fn clear_filter(&mut self) {
@@ -293,13 +307,18 @@ impl Studio {
         }
     }
 
-    fn sync_shell(&mut self) {
+    pub(super) fn sync_shell(&mut self) {
+        let read_only = self.scene_read_only();
+        let can_undo = !read_only && self.scene_bridge.undo_len() > 0;
+        let can_redo = !read_only && self.scene_bridge.redo_len() > 0;
         let d = self.input.as_mut().unwrap();
         d.context.mode = self.shell.mode;
         d.selecting = self.selecting;
         d.zen = self.shell.chrome.focused();
         let tray = self.shell.chrome.layout.tray;
         d.context.timeline = tray.open && tray.tab == Drawer::Timeline;
+        d.context.can_undo = can_undo;
+        d.context.can_redo = can_redo;
     }
 
     pub(super) fn dispatch_shell(&mut self) {
@@ -369,6 +388,61 @@ impl Studio {
             } else {
                 self.begin_save(None, false);
             }
+            return;
+        }
+        if matches!(command, Undo | Redo) {
+            if self.scene_read_only() {
+                return;
+            }
+            let result = if command == Undo {
+                self.scene_bridge.undo(&mut self.viewer)
+            } else {
+                self.scene_bridge.redo(&mut self.viewer)
+            };
+            match result {
+                Ok(true) => self.targets.adopt_viewer_selection(&self.viewer),
+                Ok(false) => {}
+                Err(error) => self.error = Some(error.to_string()),
+            }
+            return;
+        }
+        if command == Rename {
+            let Some(id) = self.targets.selected().iter().next().copied() else {
+                return;
+            };
+            if self.scene_read_only()
+                || matches!(
+                    id,
+                    pensieve_application::viewer::SCENE_ROOT
+                        | pensieve_application::viewer::IMPORTS_ROOT
+                )
+            {
+                return;
+            }
+            let name = self
+                .viewer
+                .rows()
+                .into_iter()
+                .find(|row| row.id == id)
+                .map(|row| row.name.to_owned())
+                .unwrap_or_default();
+            self.shell.begin_rename(id, name);
+            return;
+        }
+        if command == Delete {
+            if self.scene_read_only() {
+                return;
+            }
+            let ids = self.targets.selected().iter().copied().collect::<Vec<_>>();
+            if let Err(error) = self.scene_bridge.delete_many(&mut self.viewer, ids) {
+                self.error = Some(error.to_string());
+            }
+            if self.viewer.selected().is_some() {
+                self.targets.adopt_viewer_selection(&self.viewer);
+            } else {
+                self.targets = Default::default();
+            }
+            self.sync_shell();
             return;
         }
         if !self.populated() {
@@ -467,6 +541,7 @@ impl Studio {
             }
         }
         self.viewer.clear_selected();
+        self.scene_bridge = super::scene_bridge::SceneBridge::new(&self.viewer);
         self.targets = Default::default();
         self.selections.clear();
         self.load = None;
@@ -479,6 +554,9 @@ impl Studio {
         if let Some(d) = &mut self.input {
             d.context.read_only = false;
             d.reset_view();
+        }
+        if self.input.is_some() {
+            self.sync_shell();
         }
         true
     }
@@ -1126,9 +1204,11 @@ impl Studio {
                 Page::Scene => {
                     let read_only = self.scene_read_only();
                     if !visible_filter.trim().is_empty()
-                        && !self.viewer.rows().iter().any(|row| {
-                            pensieve_ui::search::matches(&visible_filter, &row.node.name)
-                        })
+                        && !self
+                            .viewer
+                            .rows()
+                            .iter()
+                            .any(|row| pensieve_ui::search::matches(&visible_filter, row.name))
                     {
                         self.search_empty(ui, language, &visible_filter);
                         return;
@@ -1141,6 +1221,7 @@ impl Studio {
                         language,
                         &visible_filter,
                         &self.shell.collapsed_groups,
+                        &mut self.shell.rename,
                     ) {
                         Ok(actions) => self.apply_scene_actions(actions),
                         Err(error) => self.error = Some(error),
@@ -1316,7 +1397,7 @@ impl Studio {
         });
     }
 
-    fn dialogs(&mut self, ui: &Ui) {
+    fn dialogs(&mut self, ui: &Ui, frame: &eframe::Frame) {
         let dialog = self.shell.dialog;
         if dialog == Dialog::None {
             return;
@@ -1372,10 +1453,47 @@ impl Studio {
                     ui.heading(self.tr("scene.menu.import_model"));
                     ui.label(self.tr("menu.model_path"));
                     ui.text_edit_singleline(&mut self.shell.path);
-                    if ui.button(self.tr("menu.open")).clicked() {
-                        self.pending.push_back(self.shell.path.trim().into());
-                        ui.close();
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr("welcome.open")).clicked() {
+                            use pensieve_studio::dialogs::Native;
+                            let mut port = Native {
+                                frame,
+                                context: ui.ctx(),
+                                filter: Some((self.tr("picker.model"), &["ply", "sog"][..])),
+                            };
+                            self.dialog_active = true;
+                            self.dialog_card = Some(pensieve_ui::WelcomeCard::Model);
+                            self.shell.dialog = Dialog::None;
+                            if self.dialogs.pick_file(&mut port).is_none() {
+                                self.dialog_active = false;
+                                self.dialog_card = None;
+                                self.shell.dialog = Dialog::Import;
+                            }
+                        }
+                        if ui.button(self.tr("menu.open")).clicked() {
+                            let path = PathBuf::from(self.shell.path.trim());
+                            match super::classify_drop(&path) {
+                                super::DropTarget::Ply | super::DropTarget::Sog => {
+                                    self.pending.push_back(path);
+                                    self.shell.path.clear();
+                                    ui.close();
+                                }
+                                super::DropTarget::TrainingWorkspace => {
+                                    self.notice = Some(self.tr("picker.media_pending").into());
+                                }
+                                super::DropTarget::Project => {
+                                    self.notice = Some(self.tr("picker.model_error").into());
+                                }
+                                super::DropTarget::Unsupported => {
+                                    self.notice = Some(self.tr("picker.model_error").into());
+                                }
+                            }
+                        }
+                        if ui.button(self.tr("exit.cancel")).clicked() {
+                            self.shell.path.clear();
+                            ui.close();
+                        }
+                    });
                 }
                 Dialog::Export => {
                     ui.heading(self.tr("export.title"));
@@ -1453,7 +1571,12 @@ impl Studio {
         }
     }
 
-    pub(super) fn workspace(&mut self, ui: &mut Ui, current: &egui_wgpu::RenderState) {
+    pub(super) fn workspace(
+        &mut self,
+        ui: &mut Ui,
+        current: &egui_wgpu::RenderState,
+        frame: &eframe::Frame,
+    ) {
         let initial = self.preferences.clone();
         self.shell.scene_rect = None;
         let screen = ui.available_rect_before_wrap();
@@ -1530,7 +1653,7 @@ impl Studio {
         if self.shell.jobs.covered() {
             self.shell.jobs.dialog(ui);
         } else {
-            self.dialogs(ui);
+            self.dialogs(ui, frame);
         }
         if let Some(reason) = self.shell.warning {
             egui::Area::new(egui::Id::new("studio.preference.warning"))

@@ -7,14 +7,11 @@ use std::{
 mod merge;
 mod versions;
 pub use merge::{MergeHistory, MergeInput, MergeStorage, MergeTarget};
-use pensieve_scene::AssetId;
 pub use versions::{Origin, Target, Version};
 
 use pensieve_gpu::{AssetError, Gpu};
-use pensieve_scene::{
-    EvaluatedScene, GraphError, ObjectId, PointVersion, Project, SceneId, SceneNode,
-};
-pub use pensieve_scene::{NodeKind, SceneNodeId};
+pub use pensieve_scene::{AssetId, NodeKind, PointVersion, Project, SceneNode, SceneNodeId};
+use pensieve_scene::{EvaluatedScene, GraphError, ObjectId, SceneId};
 use pensieve_viewport::ModelRequest;
 
 /// The two graph nodes owned by the Studio document shell.
@@ -34,6 +31,7 @@ pub struct Viewer {
     selected: Option<SceneNodeId>,
     preview: Option<SceneNodeId>,
     hidden_groups: BTreeSet<SceneNodeId>,
+    scene_names: BTreeMap<SceneNodeId, String>,
 }
 
 /// Complete CPU state required by the Studio scene transaction layer.
@@ -48,12 +46,14 @@ pub struct SceneState {
     pub selected: Option<SceneNodeId>,
     pub preview: Option<SceneNodeId>,
     pub hidden_groups: BTreeSet<SceneNodeId>,
+    pub names: BTreeMap<SceneNodeId, String>,
     pub next_node: u64,
 }
 
 pub struct Row<'a> {
     pub id: SceneNodeId,
     pub node: &'a SceneNode,
+    pub name: &'a str,
     pub depth: usize,
     pub visible: bool,
     pub effective: bool,
@@ -81,6 +81,7 @@ impl Viewer {
             selected: None,
             preview: None,
             hidden_groups: BTreeSet::new(),
+            scene_names: BTreeMap::new(),
         }
     }
     pub fn gpu(&self) -> &Gpu {
@@ -94,6 +95,7 @@ impl Viewer {
             selected: self.selected,
             preview: self.preview,
             hidden_groups: self.hidden_groups.clone(),
+            names: self.scene_names.clone(),
             next_node: self.next_node,
         })
     }
@@ -121,6 +123,14 @@ impl Viewer {
             .iter()
             .copied()
             .filter(|id| ids.get(id).is_some_and(|node| node.kind == NodeKind::Group))
+            .collect();
+        self.scene_names = state
+            .names
+            .iter()
+            .filter(|(id, name)| {
+                ids.contains_key(id) && !name.is_empty() && name.chars().count() <= 128
+            })
+            .map(|(id, name)| (*id, name.clone()))
             .collect();
         self.next_node = self.next_node.max(state.next_node);
         Ok(())
@@ -311,6 +321,11 @@ impl Viewer {
             rows.push(Row {
                 id,
                 node,
+                name: self
+                    .scene_names
+                    .get(&id)
+                    .map(String::as_str)
+                    .unwrap_or(&node.name),
                 depth: ancestors.len(),
                 visible,
                 effective,

@@ -29,6 +29,8 @@ pub mod intent;
 mod macos;
 #[path = "photos.rs"]
 mod photos;
+#[path = "scene_bridge.rs"]
+mod scene_bridge;
 #[path = "shell.rs"]
 mod shell;
 #[path = "targets.rs"]
@@ -355,7 +357,7 @@ impl Studio {
             let mut node = Node::new(
                 row.id.0,
                 row.node.parent.map(|id| id.0),
-                &row.node.name,
+                row.name,
                 Kind::Group,
             );
             node.visible = row.visible;
@@ -635,6 +637,7 @@ pub(crate) struct Studio {
     renderer: Renderer,
     brush: BrushViewer,
     pub(crate) viewer: Viewer,
+    scene_bridge: scene_bridge::SceneBridge,
     pending: VecDeque<PathBuf>,
     viewport: Viewport,
     guides: bool,
@@ -704,11 +707,13 @@ impl Studio {
         let telemetry = telemetry::sampler_for_gpu(&gpu);
         let image = pensieve_ui::register_viewport(&mut renderer.write(), preview.startup());
         eprintln!("egui register image={image:?}");
+        let viewer = Viewer::new(gpu);
         Ok(Self {
             owner,
             renderer,
             brush,
-            viewer: Viewer::new(gpu),
+            scene_bridge: scene_bridge::SceneBridge::new(&viewer),
+            viewer,
             pending: Default::default(),
             viewport: Default::default(),
             guides: false,
@@ -905,8 +910,8 @@ impl Studio {
                     v.asset.0
                 )),
                 Some(Ok(v)) => self
-                    .viewer
-                    .import(*v, file.to_string())
+                    .scene_bridge
+                    .import(&mut self.viewer, *v, file.to_string())
                     .map(|()| {
                         self.targets.adopt_viewer_selection(&self.viewer);
                         if self.document.source.is_none() && !self.document.untitled {
@@ -1371,6 +1376,21 @@ impl eframe::App for Studio {
                 }
             )
         });
+        // Inline rename owns Escape at the L1 shell boundary. Clear the draft
+        // before global command arbitration sees the key so the original row
+        // name is restored without dispatching viewport or scene commands.
+        if escape && self.shell.rename.is_some() {
+            self.shell.cancel_rename();
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        ..
+                    }
+                )
+            });
+        }
         let drop_active = self.drop_preview.is_some()
             || !input.hovered_files.is_empty()
             || !input.dropped_files.is_empty();
@@ -1432,7 +1452,10 @@ impl eframe::App for Studio {
                 dispatch.context.selected_nodes = self.targets.selected().len();
                 let search_id = egui::Id::new("studio.filter");
                 let search_focused = ctx.memory(|memory| memory.focused() == Some(search_id));
-                if search_focused {
+                let rename_active = self.shell.rename.is_some();
+                if rename_active {
+                    dispatch.text = Some(pensieve_studio::input::Text::Rename);
+                } else if search_focused {
                     dispatch.text = Some(pensieve_studio::input::Text::Search {
                         nonempty: self.shell.search_nonempty(),
                     });
@@ -1448,7 +1471,9 @@ impl eframe::App for Studio {
                 {
                     load.cancel();
                 }
-                self.dispatch_shell();
+                if !rename_active {
+                    self.dispatch_shell();
+                }
                 restore_floating_events(input, scene_events);
                 restore_floating_events(input, popup_events);
                 restore_floating_events(input, floating_events);
@@ -1642,7 +1667,7 @@ impl eframe::App for Studio {
             return;
         }
         if self.input.is_some() && !self.shell.diagnostic {
-            self.workspace(ui, current);
+            self.workspace(ui, current, frame);
         } else {
             self.diagnostics(ui, current);
         }
@@ -1699,7 +1724,8 @@ impl Studio {
                     visible = !visible;
                 }
                 if (clicked || toggle) && !self.scene_read_only()
-                    && let Err(e) = self.viewer.set_visible(visible)
+                    && let Some(id) = self.viewer.preview()
+                    && let Err(e) = self.scene_bridge.set_visibility(&mut self.viewer, id, visible)
                 {
                     self.error = Some(e.to_string());
                 }
@@ -1722,6 +1748,7 @@ impl Studio {
                         compact_open: self.compact_scene,
                         collapsed: &self.shell.collapsed_groups,
                         rect: &mut self.shell.scene_rect,
+                        rename: &mut self.shell.rename,
                     },
                     self.targets.selected(),
                     self.targets.active(),
@@ -1975,6 +2002,7 @@ impl Studio {
     fn apply_scene_actions(&mut self, actions: Vec<pensieve_ui::scene::SceneAction>) {
         use pensieve_ui::scene::{MenuAction, SceneAction, menu_enabled, merge_available};
         let read_only = self.scene_read_only();
+        self.scene_bridge.set_read_only(read_only);
         for action in actions {
             match action {
                 SceneAction::Select { .. } | SceneAction::Clear => {
@@ -1996,17 +2024,59 @@ impl Studio {
                     }
                 }
                 SceneAction::ToggleVisibility(id, visible) => {
-                    if !read_only && let Err(error) = self.viewer.set_node_visible(id, visible) {
+                    if !read_only
+                        && let Err(error) =
+                            self.scene_bridge
+                                .set_visibility(&mut self.viewer, id, visible)
+                    {
                         self.error = Some(error.to_string());
                     }
                 }
                 SceneAction::ToggleFold(id) => self.shell.toggle_fold(id),
+                SceneAction::Reparent { id, parent, index } => {
+                    if let Err(error) =
+                        self.scene_bridge
+                            .reparent(&mut self.viewer, id, parent, index)
+                    {
+                        self.error = Some(error.to_string());
+                    } else {
+                        self.targets.adopt_viewer_selection(&self.viewer);
+                    }
+                }
+                SceneAction::RenameCommit { id, name } => {
+                    match self.scene_bridge.rename(&mut self.viewer, id, name) {
+                        Ok(()) => {
+                            self.shell.cancel_rename();
+                            self.targets.adopt_viewer_selection(&self.viewer);
+                        }
+                        Err(scene_bridge::SceneBridgeError::InvalidName) => {
+                            self.notice = Some(self.tr("scene.rename_invalid").to_owned());
+                        }
+                        Err(scene_bridge::SceneBridgeError::ProtectedNode(_)) => {
+                            self.notice = Some(self.tr("scene.rename_protected").to_owned());
+                        }
+                        Err(error) => self.error = Some(error.to_string()),
+                    }
+                }
+                SceneAction::RenameCancel(_) => self.shell.cancel_rename(),
                 SceneAction::Menu(menu) => {
                     if !menu_enabled(
                         menu,
                         read_only,
                         merge_available(&self.viewer, self.targets.selected()),
                     ) {
+                        continue;
+                    }
+                    if menu == MenuAction::Delete {
+                        let ids = self.targets.selected().iter().copied().collect::<Vec<_>>();
+                        if let Err(error) = self.scene_bridge.delete_many(&mut self.viewer, ids) {
+                            self.error = Some(error.to_string());
+                        }
+                        if self.viewer.selected().is_some() {
+                            self.targets.adopt_viewer_selection(&self.viewer);
+                        } else {
+                            self.targets = Default::default();
+                        }
                         continue;
                     }
                     match self
@@ -2023,7 +2093,7 @@ impl Studio {
                                 }
                             }
                             MenuAction::NewGroup => {
-                                if let Err(error) = self.viewer.add_group() {
+                                if let Err(error) = self.scene_bridge.new_group(&mut self.viewer) {
                                     self.error = Some(error.to_string());
                                 }
                                 self.targets.adopt_viewer_selection(&self.viewer);
@@ -2032,9 +2102,21 @@ impl Studio {
                             MenuAction::ImportModel => self.shell.open_import(),
                             MenuAction::ExpandAll => self.shell.expand_all(),
                             MenuAction::CollapseAll => self.shell.collapse_all(&self.viewer),
-                            MenuAction::Duplicate
-                            | MenuAction::Rename
-                            | MenuAction::MergeSelected => {
+                            MenuAction::Rename => {
+                                let Some(id) = self.targets.selected().iter().next().copied()
+                                else {
+                                    continue;
+                                };
+                                let name = self
+                                    .viewer
+                                    .rows()
+                                    .into_iter()
+                                    .find(|row| row.id == id)
+                                    .map(|row| row.name.to_owned())
+                                    .unwrap_or_default();
+                                self.shell.begin_rename(id, name);
+                            }
+                            MenuAction::Duplicate | MenuAction::MergeSelected => {
                                 self.notice = Some(
                                     pensieve_ui::i18n::text(
                                         "scene.action_unavailable",
@@ -2044,11 +2126,14 @@ impl Studio {
                                     .into(),
                                 );
                             }
-                            MenuAction::Delete => {}
+                            MenuAction::Delete => unreachable!("delete handled above"),
                         },
                     }
                 }
             }
+        }
+        if self.input.is_some() {
+            self.sync_shell();
         }
     }
 }

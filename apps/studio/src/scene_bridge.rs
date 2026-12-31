@@ -7,9 +7,11 @@
 //! API to exercise. The pending integration points are read-only state,
 //! localized i18n messages and the native file-dialog completion callback.
 
-use pensieve_application::viewer::{IMPORTS_ROOT, SCENE_ROOT, SceneNodeId, SceneState, Viewer};
+use pensieve_application::viewer::{
+    AssetId, IMPORTS_ROOT, NodeKind, PointVersion, Project, SCENE_ROOT, SceneNode, SceneNodeId,
+    SceneState, Viewer,
+};
 use pensieve_gpu::{AssetError, AssetPin, Holder};
-use pensieve_scene::{AssetId, NodeKind, Project, SceneNode};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SceneBridgeError {
@@ -42,34 +44,27 @@ impl std::fmt::Display for SceneBridgeError {
 
 impl std::error::Error for SceneBridgeError {}
 
-#[derive(Clone, Debug)]
+#[allow(dead_code)]
 struct Transaction {
     label: &'static str,
     before: SceneState,
     after: SceneState,
+    /// Pins belong to the history entry that needs them.  Keeping them on the
+    /// entry lets truncating a redo branch release exactly the discarded
+    /// resources instead of growing one process-wide pin ledger forever.
+    _pins: Vec<AssetPin>,
 }
 
 /// One undoable command stream for all scene-tree edits.
+#[derive(Default)]
 pub struct SceneBridge {
     history: Vec<Transaction>,
     cursor: usize,
     read_only: bool,
     fail_next_publish: bool,
-    history_pins: Vec<AssetPin>,
 }
 
-impl Default for SceneBridge {
-    fn default() -> Self {
-        Self {
-            history: Vec::new(),
-            cursor: 0,
-            read_only: false,
-            fail_next_publish: false,
-            history_pins: Vec::new(),
-        }
-    }
-}
-
+#[allow(dead_code)]
 impl SceneBridge {
     pub fn new(viewer: &Viewer) -> Self {
         let _ = viewer;
@@ -174,13 +169,66 @@ impl SceneBridge {
             label,
             before,
             after,
+            _pins: pins,
         });
-        self.history_pins.extend(pins);
         self.cursor += 1;
         Ok(result)
     }
 
-    fn node<'a>(project: &'a Project, id: SceneNodeId) -> Result<&'a SceneNode, SceneBridgeError> {
+    /// Publish a loader result and record its scene attachment as one history
+    /// entry. The loader owns the upload, while this bridge owns selection,
+    /// cursor and undo state.
+    pub fn import(
+        &mut self,
+        viewer: &mut Viewer,
+        version: PointVersion,
+        name: String,
+    ) -> Result<(), SceneBridgeError> {
+        self.ensure_writable()?;
+        if self.fail_next_publish {
+            self.fail_next_publish = false;
+            return Err(SceneBridgeError::InjectedFailure);
+        }
+        // The first imported asset creates the project itself. There is no
+        // pre-existing SceneState to restore, so establish the scene baseline
+        // through the viewer's loader path and start history with the next
+        // scene edit.
+        let Some(before) = viewer.scene_state() else {
+            viewer
+                .import(version, name)
+                .map_err(SceneBridgeError::from)?;
+            return Ok(());
+        };
+        viewer
+            .import(version, name)
+            .map_err(SceneBridgeError::from)?;
+        let after = Self::current(viewer)?;
+        if before == after {
+            return Err(SceneBridgeError::NoOp);
+        }
+        let pins = match Self::pin_states(viewer, &before, &after) {
+            Ok(pins) => pins,
+            Err(error) => {
+                // Import publishes the loader result before attaching it.  If
+                // history admission fails, restore the graph and selection in
+                // the same frame.  The uploaded source remains reusable in
+                // the asset store and is not physically destroyed.
+                let _ = viewer.apply_scene_state(&before);
+                return Err(error);
+            }
+        };
+        self.history.truncate(self.cursor);
+        self.history.push(Transaction {
+            label: "import-attach",
+            before,
+            after,
+            _pins: pins,
+        });
+        self.cursor += 1;
+        Ok(())
+    }
+
+    fn node(project: &Project, id: SceneNodeId) -> Result<&SceneNode, SceneBridgeError> {
         project
             .nodes()
             .get(&id)
@@ -238,14 +286,26 @@ impl SceneBridge {
         id: SceneNodeId,
         name: impl Into<String>,
     ) -> Result<(), SceneBridgeError> {
-        let _ = (viewer, id, name.into());
-        // The scene graph currently exposes read-only node records. The
-        // editor Document already has validated rename semantics, so app
-        // wiring should route this call through that document until the
-        // viewer graph gets the same narrow mutation method.
-        Err(SceneBridgeError::Graph(
-            "rename awaits the viewer graph mutation adapter".into(),
-        ))
+        self.commit(viewer, "rename", |state| {
+            if Self::protected(id) {
+                return Err(SceneBridgeError::ProtectedNode(id));
+            }
+            let original = Self::node(&state.project, id)?.name.clone();
+            let name = name.into();
+            if name.trim().is_empty() || name.chars().count() > 128 {
+                return Err(SceneBridgeError::InvalidName);
+            }
+            let current = state
+                .names
+                .get(&id)
+                .map(String::as_str)
+                .unwrap_or(original.as_str());
+            if current == name {
+                return Err(SceneBridgeError::NoOp);
+            }
+            state.names.insert(id, name);
+            Ok(())
+        })
     }
 
     pub fn reparent(
@@ -284,33 +344,129 @@ impl SceneBridge {
         })
     }
 
-    pub fn delete(&mut self, viewer: &mut Viewer, id: SceneNodeId) -> Result<(), SceneBridgeError> {
-        self.commit(viewer, "delete", |state| {
-            if Self::protected(id) {
-                return Err(SceneBridgeError::ProtectedNode(id));
+    pub fn set_visibility(
+        &mut self,
+        viewer: &mut Viewer,
+        id: SceneNodeId,
+        visible: bool,
+    ) -> Result<(), SceneBridgeError> {
+        self.commit(viewer, "visibility", |state| {
+            let node = Self::node(&state.project, id)?.clone();
+            match node.kind {
+                NodeKind::Group => {
+                    if visible {
+                        state.hidden_groups.remove(&id);
+                    } else {
+                        state.hidden_groups.insert(id);
+                    }
+                }
+                NodeKind::Instance(_) => {
+                    let mut instance = *state
+                        .project
+                        .instance(id)
+                        .map_err(|error| SceneBridgeError::Graph(error.to_string()))?;
+                    instance.visible = visible;
+                    state
+                        .project
+                        .set_instance(id, instance)
+                        .map_err(|error| SceneBridgeError::Graph(error.to_string()))?;
+                }
+                NodeKind::Camera | NodeKind::CropVolume => return Err(SceneBridgeError::NoOp),
             }
-            let parent = Self::node(&state.project, id)?.parent;
-            let mut descendants = state
-                .project
-                .nodes()
-                .iter()
-                .filter_map(|(&candidate, node)| (node.parent == Some(id)).then_some(candidate))
-                .collect::<Vec<_>>();
-            while let Some(candidate) = descendants.pop() {
-                descendants.extend(state.project.nodes().iter().filter_map(|(&child, node)| {
-                    (node.parent == Some(candidate)).then_some(child)
-                }));
+            Ok(())
+        })
+    }
+
+    pub fn delete(&mut self, viewer: &mut Viewer, id: SceneNodeId) -> Result<(), SceneBridgeError> {
+        self.delete_many(viewer, std::iter::once(id))
+    }
+
+    /// Delete a command selection as one scene transaction. Descendants of a
+    /// selected group are removed with that group, while an overlapping child
+    /// selection remains harmless and cannot create a second history entry.
+    pub fn delete_many(
+        &mut self,
+        viewer: &mut Viewer,
+        ids: impl IntoIterator<Item = SceneNodeId>,
+    ) -> Result<(), SceneBridgeError> {
+        let ids = ids.into_iter().collect::<std::collections::BTreeSet<_>>();
+        self.commit(viewer, "delete", |state| {
+            let mut roots = ids.iter().copied().collect::<Vec<_>>();
+            roots.sort_by_key(|id| {
+                let mut depth = 0;
+                let mut current = state.project.nodes().get(id).and_then(|node| node.parent);
+                while let Some(parent) = current {
+                    depth += 1;
+                    current = state
+                        .project
+                        .nodes()
+                        .get(&parent)
+                        .and_then(|node| node.parent);
+                }
+                depth
+            });
+            let mut delete = std::collections::BTreeSet::new();
+            for id in roots {
+                if Self::protected(id) {
+                    return Err(SceneBridgeError::ProtectedNode(id));
+                }
+                Self::node(&state.project, id)?;
+                let mut descendants = vec![id];
+                while let Some(ancestor) = descendants.pop() {
+                    let children = state
+                        .project
+                        .nodes()
+                        .iter()
+                        .filter_map(|(&candidate, node)| {
+                            (node.parent == Some(ancestor)).then_some(candidate)
+                        })
+                        .collect::<Vec<_>>();
+                    if children.iter().any(|candidate| !ids.contains(candidate)) {
+                        return Err(SceneBridgeError::Graph(format!(
+                            "Referenced descendant of node {}",
+                            id.0
+                        )));
+                    }
+                    descendants.extend(children);
+                }
+                delete.insert(id);
+                let mut descendants = vec![id];
+                while let Some(ancestor) = descendants.pop() {
+                    let children = state
+                        .project
+                        .nodes()
+                        .iter()
+                        .filter_map(|(&candidate, node)| {
+                            (node.parent == Some(ancestor)).then_some(candidate)
+                        })
+                        .collect::<Vec<_>>();
+                    delete.extend(children.iter().copied());
+                    descendants.extend(children);
+                }
+            }
+            let mut ordered = delete.into_iter().collect::<Vec<_>>();
+            ordered.sort_by_key(|id| {
+                std::cmp::Reverse(
+                    state
+                        .project
+                        .preorder()
+                        .position(|(candidate, _)| candidate == *id)
+                        .unwrap_or(0),
+                )
+            });
+            for id in ordered {
                 state
                     .project
-                    .remove_node(candidate)
+                    .remove_node(id)
                     .map_err(|error| SceneBridgeError::Graph(error.to_string()))?;
             }
             state
-                .project
-                .remove_node(id)
-                .map_err(|error| SceneBridgeError::Graph(error.to_string()))?;
-            state.selected =
-                parent.filter(|candidate| state.project.nodes().contains_key(candidate));
+                .names
+                .retain(|candidate, _| state.project.nodes().contains_key(candidate));
+            // Deletion clears the target selection. This matches the shell's
+            // multi-selection contract and avoids silently promoting a parent
+            // into a new active target after a destructive command.
+            state.selected = None;
             if state.preview.is_some_and(|candidate| {
                 !state.project.nodes().contains_key(&candidate)
                     || !matches!(
@@ -374,12 +530,17 @@ impl SceneBridge {
     }
 
     pub fn undo(&mut self, viewer: &mut Viewer) -> Result<bool, SceneBridgeError> {
+        self.ensure_writable()?;
         let Some(index) = self.cursor.checked_sub(1) else {
             return Ok(false);
         };
         let Some(transaction) = self.history.get(index) else {
             return Ok(false);
         };
+        if self.fail_next_publish {
+            self.fail_next_publish = false;
+            return Err(SceneBridgeError::InjectedFailure);
+        }
         viewer
             .apply_scene_state(&transaction.before)
             .map_err(|error| SceneBridgeError::Gpu(error.to_string()))?;
@@ -388,9 +549,14 @@ impl SceneBridge {
     }
 
     pub fn redo(&mut self, viewer: &mut Viewer) -> Result<bool, SceneBridgeError> {
+        self.ensure_writable()?;
         let Some(transaction) = self.history.get(self.cursor) else {
             return Ok(false);
         };
+        if self.fail_next_publish {
+            self.fail_next_publish = false;
+            return Err(SceneBridgeError::InjectedFailure);
+        }
         viewer
             .apply_scene_state(&transaction.after)
             .map_err(|error| SceneBridgeError::Gpu(error.to_string()))?;

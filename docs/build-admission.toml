@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "fa294a5b35e9101940809f1b7379c74d4e8551ca3b1bfb6277d87feece04f00a"
+inputs_sha256 = "e02106b9019860171371a66a43bc82766a18fca50f72d6891cf3199e48f8bbbc"
 
 
 # UI-P1-A6 (#205), item 589. Existing native device and local fixtures only.
@@ -226,6 +226,38 @@ tests = [
   "pensieve-editor document::scene_commands_tests::composite_scene_commands_undo_and_redo_each_exact_snapshot",
 ]
 
+# UI-P1-C4 (#220): scene-tree transactions, import attachment, rename and
+# deletion history. Native frame regressions remain platform-gated on Metal.
+[ui_p1_c4]
+base_commit = "9289c0f41a97735304dd80d41c6d3925b7e52f48"
+branch = "ui-p1-c4-import-group-delete-transactions"
+spec = ["LEFT-04", "LEFT-05", "LEFT-07", "LEFT-08"]
+source_inputs = [
+  "crates/pensieve-editor/src/document/mod.rs",
+  "crates/pensieve-editor/src/document/scene.rs",
+  "crates/pensieve-application/src/viewer.rs",
+  "crates/pensieve-application/src/viewer/versions.rs",
+  "crates/pensieve-ui/src/scene.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/scene_bridge.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/src/dialogs.rs",
+  "apps/studio/src/shell/tests.rs",
+  "apps/studio/tests/scene_transactions.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio scene_transactions::scene_bridge_reports_non_destructive_injected_failure",
+  "pensieve-studio scene_transactions::c4_scene_actions_and_catalog_are_bilingual",
+  "pensieve-studio scene_multiselect_menu::scene_multiselect_menu_native_metal_frames",
+  "pensieve-studio scene_tabs_search::headless_egui_renders_bilingual_tabs_and_search_empty_state",
+  "pensieve-studio scene_tabs_search::search_contract_covers_debounce_boundary_inputs",
+  "pensieve-studio loading_stages::four_stages_keep_point_and_byte_counters_and_card_delay",
+  "pensieve-studio exit_workbench_guard::native_metal_close_guard_covers_clean_and_dirty_frames",
+  "pensieve-studio top_menu_project_capsule::menu_and_capsule_native_metal",
+]
+
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [ui_p1_d3]
 base_commit = "4293594b52695f7395fcac6cf4daa41353aad605"
@@ -267,9 +299,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "b59da7268f5b072cba411f4085a72f23c40eb315213694a142e14d123915bd10"
-test = "b59da7268f5b072cba411f4085a72f23c40eb315213694a142e14d123915bd10"
-clippy = "b59da7268f5b072cba411f4085a72f23c40eb315213694a142e14d123915bd10"
+all = "0573a5af2301caca66b9f66f9eee440dff2058dc3814e67d5955a2b54de13ead"
+test = "0573a5af2301caca66b9f66f9eee440dff2058dc3814e67d5955a2b54de13ead"
+clippy = "0573a5af2301caca66b9f66f9eee440dff2058dc3814e67d5955a2b54de13ead"
 
 
 [code]

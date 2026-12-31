@@ -980,7 +980,7 @@ fn scene_label(d: &Desktop, id: pensieve_application::viewer::SceneNodeId) -> St
         .into_iter()
         .find(|row| row.id == id)
         .unwrap();
-    format!("#{}  {}", id.0, row.node.name)
+    format!("#{}  {}", id.0, row.name)
 }
 
 impl Desktop {
@@ -1131,7 +1131,8 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
     assert!(d.native.app.targets.selected().is_empty());
     d.label("Scene overview");
 
-    // A double click on a row still invokes focus after selecting it.
+    // A double click enters the inline rename editor without moving the
+    // camera. Focus remains available through the explicit Focus menu item.
     d.click(d.label(&model_label));
     let viewport = d.sample();
     d.drag(viewport.center(), viewport.center() + vec2(32., 12.));
@@ -1139,11 +1140,13 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
         d.native.app.input.as_ref().unwrap().camera(),
         pensieve_viewport::Navigation::default()
     );
+    let camera = d.native.app.input.as_ref().unwrap().camera();
     d.double_click(d.label(&model_label));
-    assert_eq!(
-        d.native.app.input.as_ref().unwrap().camera(),
-        pensieve_viewport::Navigation::default()
-    );
+    assert!(d.shell().rename.is_some());
+    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), camera);
+    d.press(Key::Escape, false);
+    d.draw(vec![]);
+    assert!(d.shell().rename.is_none());
 
     // Multi-selection is preserved when the selected row opens its menu.
     d.click(d.label(&model_label));
