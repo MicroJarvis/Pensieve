@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "d24eb4ba05efee4e4e3aa3ecd37264a1cbee1ea5fd61c7c9e3757d01fc3ec38b"
+inputs_sha256 = "1dced4afc51878a90d9429f41dba0e7d093d8516bbb7e4c0fa2629844b311f52"
 
 
 # UI-P1-A6 (#205), item 589. Existing native device and local fixtures only.
@@ -190,6 +190,7 @@ source_inputs = [
   "apps/studio/src/shell.rs",
   "apps/studio/src/shell/tests.rs",
   "apps/studio/tests/exit_workbench_guard.rs",
+  "apps/studio/tests/top_menu_project_capsule.rs",
   "docs/build-admission.toml",
 ]
 tests = [
