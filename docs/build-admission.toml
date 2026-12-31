@@ -549,6 +549,7 @@ tests = [
   "pensieve-viewport tests::projection_mode_defaults_to_perspective_and_has_distinct_orthographic_variant",
   "pensieve-viewport tests::orthographic_projection_has_parallel_rays_and_constant_jacobian",
   "pensieve-viewport tests::orthographic_matrix_maps_camera_axes_and_preserves_focus_scale",
+  "pensieve-viewport navigation::tests::orthographic_projection_keeps_authored_focal_y_on_wide_viewports",
   "pensieve-viewport tests::orthographic_invalid_fov_and_focus_are_finite",
   "pensieve-viewport tests::orthographic_signed_y_matrix_project_and_perspective_agree",
   "pensieve-viewport tests::orthographic_rejects_nonpositive_depth_and_keeps_unbounded_centers",

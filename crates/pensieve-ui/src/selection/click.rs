@@ -11,7 +11,7 @@ use pensieve_brush::BrushViewer;
 use pensieve_gpu::{BoxSelectQuery, Gpu, HostPoints, SphereSelectQuery};
 use pensieve_scene::{InstanceState, SceneNodeId, camera::Camera};
 use pensieve_viewport::{
-    DoubleBuffer, ModelRequest, OrthographicProjection, ProjectionMode, ReadFrame,
+    DoubleBuffer, ModelRequest, ProjectionMode, ReadFrame,
     click::{PixelBrush, PixelPolygon, PixelRect, PixelViewport},
 };
 use std::sync::Arc;
@@ -426,12 +426,10 @@ impl ClickViewport {
                 }
             }
             let bounds = pensieve_viewport::Navigation::bounds_from_points(bounds);
-            Some(OrthographicProjection::new(
+            Some(shown.request.navigation().orthographic_projection(
                 record.camera,
-                shown
-                    .request
-                    .navigation()
-                    .ortho_half_height_arrays(record.camera.intrinsics.size().to_array(), bounds),
+                bounds,
+                shown.request.uses_authored_camera(),
             ))
         } else {
             None

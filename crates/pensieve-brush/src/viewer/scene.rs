@@ -6,9 +6,7 @@ use pensieve_gpu::{
     picking::{Identity, Picks, composite},
 };
 use pensieve_scene::camera::Camera;
-use pensieve_viewport::{
-    OrthographicProjection, ProjectionMode, SceneInstance, picking::PickQuery,
-};
+use pensieve_viewport::{ProjectionMode, SceneInstance, picking::PickQuery};
 use std::sync::Arc;
 
 struct Batch<'a> {
@@ -216,13 +214,11 @@ impl BrushViewer {
                 .then_with(|| a.0.depth_order(&b.0))
         });
         if request.projection() == ProjectionMode::Orthographic {
-            let center = (min + max) * 0.5;
-            let distance = if request.uses_authored_camera() {
-                camera.pose.center().distance(center)
-            } else {
-                request.navigation().focus_distance(Some((min, max)))
-            };
-            let ortho = OrthographicProjection::from_camera(camera, distance);
+            let ortho = request.navigation().orthographic_projection(
+                camera,
+                Some((min.to_array(), max.to_array())),
+                request.uses_authored_camera(),
+            );
             let mut packed = Vec::with_capacity(order.len() * 9);
             let mut ids = Vec::with_capacity(order.len());
             for (id, source, i) in &order {

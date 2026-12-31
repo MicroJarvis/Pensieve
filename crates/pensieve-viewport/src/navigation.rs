@@ -287,6 +287,27 @@ impl Navigation {
         )
     }
 
+    /// Build the orthographic projection shared by display and picking.
+    /// Authored cameras retain their focal_y. Navigation cameras retain the
+    /// current focus distance. Both paths use the same world-space bounds.
+    pub fn orthographic_projection(
+        self,
+        camera: Camera,
+        bounds: Option<([f64; 3], [f64; 3])>,
+        authored_camera: bool,
+    ) -> OrthographicProjection {
+        let center = bounds
+            .map(|(min, max)| (DVec3::from_array(min) + DVec3::from_array(max)) * 0.5)
+            .unwrap_or(DVec3::ZERO);
+        let bounds = bounds.map(|(min, max)| (DVec3::from_array(min), DVec3::from_array(max)));
+        let distance = if authored_camera {
+            camera.pose.center().distance(center)
+        } else {
+            self.focus_distance(bounds)
+        };
+        OrthographicProjection::from_camera(camera, distance)
+    }
+
     /// World axes projected into screen coordinates for the UI overlay.
     pub fn axes(self) -> [[f32; 2]; 3] {
         [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| {
@@ -386,6 +407,28 @@ mod tests {
         let expected = OrthographicProjection::half_height_for(view.focus_distance(bounds), fov_y);
         assert_eq!(view.ortho_half_height(size, bounds), expected);
         assert!(view.ortho_half_height(size, bounds).is_finite());
+    }
+
+    #[test]
+    fn orthographic_projection_keeps_authored_focal_y_on_wide_viewports() {
+        let camera = Camera {
+            intrinsics: Intrinsics::new(
+                glam::UVec2::new(1600, 900),
+                DVec2::new(700.0, 1100.0),
+                DVec2::new(800.0, 450.0),
+                pensieve_scene::camera::Distortion::None,
+            )
+            .unwrap(),
+            pose: Pose::new(glam::DQuat::IDENTITY, DVec3::new(0.0, 0.0, 8.0)).unwrap(),
+            clip: ClipPlanes::new(0.1, 100.0).unwrap(),
+        };
+        let bounds = Some(([-1.0, -2.0, -1.0], [3.0, 2.0, 1.0]));
+        let center = DVec3::new(1.0, 0.0, 0.0);
+        let distance = camera.pose.center().distance(center);
+        let expected = OrthographicProjection::from_camera(camera, distance);
+        let actual = Navigation::default().orthographic_projection(camera, bounds, true);
+        assert_eq!(actual, expected);
+        assert!((actual.half_height() - distance * 900.0_f64 / (2.0 * 1100.0)).abs() < 1e-12);
     }
 
     #[test]
