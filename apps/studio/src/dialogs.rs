@@ -123,6 +123,11 @@ impl DialogPort for Scripted {
     }
 }
 
+pub const IMPORT_EXTENSIONS: &[&str] = &[
+    "ply", "sog", "pensieve", "jpg", "jpeg", "png", "webp", "tif", "tiff", "heic", "mp4", "mov",
+    "m4v", "mkv", "webm", "avi",
+];
+
 /// Borrow the current UI frame only while launching from eframe's App::ui.
 /// A headless frame cannot launch a picker. Filters are hints, never authority.
 pub struct Native<'a> {

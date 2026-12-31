@@ -204,6 +204,16 @@ impl Shell {
         self.path.clear();
     }
 
+    pub(super) fn reveal_group(
+        &mut self,
+        parent: Option<pensieve_application::viewer::SceneNodeId>,
+    ) {
+        self.clear_filter();
+        if let Some(parent) = parent {
+            self.collapsed_groups.remove(&parent);
+        }
+    }
+
     pub(super) fn begin_rename(
         &mut self,
         id: pensieve_application::viewer::SceneNodeId,
@@ -309,6 +319,7 @@ impl Studio {
 
     pub(super) fn sync_shell(&mut self) {
         let read_only = self.scene_read_only();
+        self.scene_bridge.set_read_only(read_only);
         let can_undo = !read_only && self.scene_bridge.undo_len() > 0;
         let can_redo = !read_only && self.scene_bridge.redo_len() > 0;
         let d = self.input.as_mut().unwrap();
@@ -400,9 +411,12 @@ impl Studio {
                 self.scene_bridge.redo(&mut self.viewer)
             };
             match result {
-                Ok(true) => self.targets.adopt_viewer_selection(&self.viewer),
+                Ok(true) => {
+                    self.targets = Default::default();
+                    self.targets.adopt_viewer_selection(&self.viewer);
+                }
                 Ok(false) => {}
-                Err(error) => self.error = Some(error.to_string()),
+                Err(error) => self.scene_error(error),
             }
             return;
         }
@@ -435,9 +449,8 @@ impl Studio {
             }
             let ids = self.targets.selected().iter().copied().collect::<Vec<_>>();
             if let Err(error) = self.scene_bridge.delete_many(&mut self.viewer, ids) {
-                self.error = Some(error.to_string());
-            }
-            if self.viewer.selected().is_some() {
+                self.scene_error(error);
+            } else if self.viewer.selected().is_some() {
                 self.targets.adopt_viewer_selection(&self.viewer);
             } else {
                 self.targets = Default::default();

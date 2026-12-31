@@ -3,10 +3,6 @@
 //!
 //! The shell is intentionally not imported here. `SceneBridge` only receives a
 //! mutable Viewer and owns one before/after history entry per accepted edit.
-//! This keeps the later app/shell wiring small and gives Metal tests a single
-//! API to exercise. The pending integration points are read-only state,
-//! localized i18n messages and the native file-dialog completion callback.
-
 use pensieve_application::viewer::{
     AssetId, IMPORTS_ROOT, NodeKind, PointVersion, Project, SCENE_ROOT, SceneNode, SceneNodeId,
     SceneState, Viewer,
@@ -52,7 +48,7 @@ struct Transaction {
     /// Pins belong to the history entry that needs them.  Keeping them on the
     /// entry lets truncating a redo branch release exactly the discarded
     /// resources instead of growing one process-wide pin ledger forever.
-    _pins: Vec<AssetPin>,
+    pins: Vec<AssetPin>,
 }
 
 /// One undoable command stream for all scene-tree edits.
@@ -66,8 +62,7 @@ pub struct SceneBridge {
 
 #[allow(dead_code)]
 impl SceneBridge {
-    pub fn new(viewer: &Viewer) -> Self {
-        let _ = viewer;
+    pub fn new(_viewer: &Viewer) -> Self {
         Self::default()
     }
 
@@ -117,16 +112,37 @@ impl SceneBridge {
         }
     }
 
-    fn pin_states(
+    fn publish(
+        viewer: &mut Viewer,
+        reject: &mut bool,
+        write: impl FnOnce(&mut Viewer) -> Result<(), AssetError>,
+    ) -> Result<(), SceneBridgeError> {
+        // A test lease uses the same exclusive GPU binding check as training.
+        let lease = std::mem::take(reject).then(|| viewer.share_gpu());
+        write(viewer).map_err(|error| {
+            if lease.is_some() {
+                SceneBridgeError::InjectedFailure
+            } else {
+                error.into()
+            }
+        })
+    }
+
+    fn pin_detached(
         viewer: &Viewer,
         before: &SceneState,
         after: &SceneState,
     ) -> Result<Vec<AssetPin>, SceneBridgeError> {
         let mut pins = Vec::new();
+        // Only the last detached edge needs a history pin.
+        let live = after
+            .project
+            .referenced_assets()
+            .collect::<std::collections::BTreeSet<_>>();
         let assets = before
             .project
             .referenced_assets()
-            .chain(after.project.referenced_assets())
+            .filter(|asset| !live.contains(asset))
             .collect::<std::collections::BTreeSet<_>>();
         for asset in assets {
             let version = viewer.versions().get(&asset).ok_or_else(|| {
@@ -156,20 +172,16 @@ impl SceneBridge {
         if before == after {
             return Err(SceneBridgeError::NoOp);
         }
-        if self.fail_next_publish {
-            self.fail_next_publish = false;
-            return Err(SceneBridgeError::InjectedFailure);
-        }
-        let pins = Self::pin_states(viewer, &before, &after)?;
-        viewer
-            .apply_scene_state(&after)
-            .map_err(|error| SceneBridgeError::Gpu(error.to_string()))?;
+        let pins = Self::pin_detached(viewer, &before, &after)?;
+        Self::publish(viewer, &mut self.fail_next_publish, |viewer| {
+            viewer.apply_scene_state(&after)
+        })?;
         self.history.truncate(self.cursor);
         self.history.push(Transaction {
             label,
             before,
             after,
-            _pins: pins,
+            pins,
         });
         self.cursor += 1;
         Ok(result)
@@ -185,44 +197,32 @@ impl SceneBridge {
         name: String,
     ) -> Result<(), SceneBridgeError> {
         self.ensure_writable()?;
-        if self.fail_next_publish {
-            self.fail_next_publish = false;
-            return Err(SceneBridgeError::InjectedFailure);
-        }
-        // The first imported asset creates the project itself. There is no
-        // pre-existing SceneState to restore, so establish the scene baseline
-        // through the viewer's loader path and start history with the next
-        // scene edit.
-        let Some(before) = viewer.scene_state() else {
-            viewer
-                .import(version, name)
-                .map_err(SceneBridgeError::from)?;
-            return Ok(());
-        };
-        viewer
-            .import(version, name)
-            .map_err(SceneBridgeError::from)?;
-        let after = Self::current(viewer)?;
-        if before == after {
+        let previous = viewer.scene_state();
+        if viewer.versions().contains_key(&version.asset) {
             return Err(SceneBridgeError::NoOp);
         }
-        let pins = match Self::pin_states(viewer, &before, &after) {
-            Ok(pins) => pins,
-            Err(error) => {
-                // Import publishes the loader result before attaching it.  If
-                // history admission fails, restore the graph and selection in
-                // the same frame.  The uploaded source remains reusable in
-                // the asset store and is not physically destroyed.
-                let _ = viewer.apply_scene_state(&before);
-                return Err(error);
-            }
-        };
+        Self::publish(viewer, &mut self.fail_next_publish, |viewer| {
+            viewer.import(version, name)
+        })?;
+        // Import only adds edges. No historical ownership is needed until undo.
+        let after = viewer.scene_state().expect("import mounted the scene");
+        let before = previous.unwrap_or_else(|| {
+            let mut empty = after.clone();
+            empty
+                .project
+                .remove_node(after.selected.expect("import selects its instance"))
+                .expect("new instance has no children");
+            empty.selected = None;
+            empty.preview = None;
+            empty
+        });
+        let pins = Vec::new();
         self.history.truncate(self.cursor);
         self.history.push(Transaction {
             label: "import-attach",
             before,
             after,
-            _pins: pins,
+            pins,
         });
         self.cursor += 1;
         Ok(())
@@ -315,6 +315,13 @@ impl SceneBridge {
         parent: SceneNodeId,
         index: usize,
     ) -> Result<(), SceneBridgeError> {
+        if viewer
+            .project()
+            .and_then(|p| p.nodes().get(&id))
+            .is_some_and(|n| n.parent == Some(parent))
+        {
+            return self.reorder(viewer, id, index);
+        }
         self.commit(viewer, "reparent", |state| {
             if Self::protected(id) {
                 return Err(SceneBridgeError::ProtectedNode(id));
@@ -390,75 +397,42 @@ impl SceneBridge {
         ids: impl IntoIterator<Item = SceneNodeId>,
     ) -> Result<(), SceneBridgeError> {
         let ids = ids.into_iter().collect::<std::collections::BTreeSet<_>>();
+        if ids.is_empty() {
+            return Err(SceneBridgeError::NoOp);
+        }
         self.commit(viewer, "delete", |state| {
-            let mut roots = ids.iter().copied().collect::<Vec<_>>();
-            roots.sort_by_key(|id| {
-                let mut depth = 0;
-                let mut current = state.project.nodes().get(id).and_then(|node| node.parent);
-                while let Some(parent) = current {
-                    depth += 1;
-                    current = state
-                        .project
-                        .nodes()
-                        .get(&parent)
-                        .and_then(|node| node.parent);
-                }
-                depth
-            });
-            let mut delete = std::collections::BTreeSet::new();
-            for id in roots {
+            let mut delete = ids.clone();
+            for &id in &ids {
                 if Self::protected(id) {
                     return Err(SceneBridgeError::ProtectedNode(id));
                 }
                 Self::node(&state.project, id)?;
-                let mut descendants = vec![id];
-                while let Some(ancestor) = descendants.pop() {
-                    let children = state
-                        .project
-                        .nodes()
-                        .iter()
-                        .filter_map(|(&candidate, node)| {
-                            (node.parent == Some(ancestor)).then_some(candidate)
-                        })
-                        .collect::<Vec<_>>();
-                    if children.iter().any(|candidate| !ids.contains(candidate)) {
+            }
+            // Single groups own their subtree. Multi-selection deletes only
+            // explicitly selected nodes, preserving the selection contract.
+            let mut ordered = Vec::new();
+            for (id, node) in state.project.preorder() {
+                if node.parent.is_some_and(|parent| delete.contains(&parent))
+                    && !delete.contains(&id)
+                {
+                    if ids.len() > 1 {
                         return Err(SceneBridgeError::Graph(format!(
-                            "Referenced descendant of node {}",
+                            "Referenced descendant {}",
                             id.0
                         )));
                     }
-                    descendants.extend(children);
+                    delete.insert(id);
                 }
-                delete.insert(id);
-                let mut descendants = vec![id];
-                while let Some(ancestor) = descendants.pop() {
-                    let children = state
-                        .project
-                        .nodes()
-                        .iter()
-                        .filter_map(|(&candidate, node)| {
-                            (node.parent == Some(ancestor)).then_some(candidate)
-                        })
-                        .collect::<Vec<_>>();
-                    delete.extend(children.iter().copied());
-                    descendants.extend(children);
+                if delete.contains(&id) {
+                    ordered.push(id);
                 }
             }
-            let mut ordered = delete.into_iter().collect::<Vec<_>>();
-            ordered.sort_by_key(|id| {
-                std::cmp::Reverse(
-                    state
-                        .project
-                        .preorder()
-                        .position(|(candidate, _)| candidate == *id)
-                        .unwrap_or(0),
-                )
-            });
-            for id in ordered {
+            for id in ordered.into_iter().rev() {
                 state
                     .project
                     .remove_node(id)
                     .map_err(|error| SceneBridgeError::Graph(error.to_string()))?;
+                state.hidden_groups.remove(&id);
             }
             state
                 .names
@@ -534,32 +508,28 @@ impl SceneBridge {
         let Some(index) = self.cursor.checked_sub(1) else {
             return Ok(false);
         };
-        let Some(transaction) = self.history.get(index) else {
+        let Some(transaction) = self.history.get_mut(index) else {
             return Ok(false);
         };
-        if self.fail_next_publish {
-            self.fail_next_publish = false;
-            return Err(SceneBridgeError::InjectedFailure);
-        }
-        viewer
-            .apply_scene_state(&transaction.before)
-            .map_err(|error| SceneBridgeError::Gpu(error.to_string()))?;
+        let pins = Self::pin_detached(viewer, &transaction.after, &transaction.before)?;
+        Self::publish(viewer, &mut self.fail_next_publish, |viewer| {
+            viewer.apply_scene_state(&transaction.before)
+        })?;
+        transaction.pins = pins;
         self.cursor -= 1;
         Ok(true)
     }
 
     pub fn redo(&mut self, viewer: &mut Viewer) -> Result<bool, SceneBridgeError> {
         self.ensure_writable()?;
-        let Some(transaction) = self.history.get(self.cursor) else {
+        let Some(transaction) = self.history.get_mut(self.cursor) else {
             return Ok(false);
         };
-        if self.fail_next_publish {
-            self.fail_next_publish = false;
-            return Err(SceneBridgeError::InjectedFailure);
-        }
-        viewer
-            .apply_scene_state(&transaction.after)
-            .map_err(|error| SceneBridgeError::Gpu(error.to_string()))?;
+        let pins = Self::pin_detached(viewer, &transaction.before, &transaction.after)?;
+        Self::publish(viewer, &mut self.fail_next_publish, |viewer| {
+            viewer.apply_scene_state(&transaction.after)
+        })?;
+        transaction.pins = pins;
         self.cursor += 1;
         Ok(true)
     }

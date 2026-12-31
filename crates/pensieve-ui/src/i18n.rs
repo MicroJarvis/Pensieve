@@ -349,6 +349,18 @@ entries![
         "Scene Root 不能重命名。",
         "Scene Root cannot be renamed."
     ),
+    ("scene.add_group", "+ 新建组", "+ New group"),
+    ("scene.import", "+ 导入", "+ Import"),
+    (
+        "scene.import_filter",
+        "模型、项目、照片和视频",
+        "Models, projects, photos and videos"
+    ),
+    (
+        "scene.vram_warning",
+        "显存使用已超过 95%，导入可能失败。",
+        "VRAM usage exceeds 95%. Import may fail."
+    ),
     ("scene.drag_ghost", "移动：", "Move: "),
     ("scene.menu.merge_selected", "合并所选", "Merge selected"),
     (

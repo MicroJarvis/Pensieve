@@ -279,7 +279,7 @@ impl Desktop {
         }
     }
 
-    fn snapshot(&self, name: &str) {
+    pub(crate) fn snapshot(&self, name: &str) {
         let Some(root) = std::env::var_os("PENSIEVE_SHELL_CAPTURE") else {
             return;
         };
@@ -406,7 +406,7 @@ impl Desktop {
             modifiers: Modifiers::NONE,
         }]);
     }
-    fn double_click(&mut self, p: Pos2) {
+    pub(crate) fn double_click(&mut self, p: Pos2) {
         self.draw(vec![
             Event::PointerMoved(p),
             button(p, true),
@@ -1058,6 +1058,10 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
     d.draw(vec![]);
     let version = d.native.app.viewer.target(model).unwrap().expected;
     let other = d.native.app.viewer.instantiate(version, sibling).unwrap();
+    // The fixture was built outside Studio history. Treat that complete graph
+    // as the baseline for the selection and menu isolation assertions below.
+    assert_eq!(d.native.app.scene_bridge.undo_len(), 1);
+    d.native.app.scene_bridge = Default::default();
     let other_label = scene_label(&d, other);
     d.draw(vec![]);
     let sibling_label = scene_label(&d, sibling);
@@ -1147,6 +1151,13 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
     d.press(Key::Escape, false);
     d.draw(vec![]);
     assert!(d.shell().rename.is_none());
+
+    d.open_menu(d.label(&model_label));
+    d.choose("Focus");
+    assert_eq!(
+        d.native.app.input.as_ref().unwrap().camera(),
+        pensieve_viewport::Navigation::default()
+    );
 
     // Multi-selection is preserved when the selected row opens its menu.
     d.click(d.label(&model_label));
@@ -1344,6 +1355,9 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
         d.native.app.viewer.project().unwrap().nodes()[&created].parent,
         Some(sibling)
     );
+    assert!(d.native.app.scene_draft().is_some());
+    d.press(Key::Escape, false);
+    d.draw(vec![]);
     d.click(d.label(&sibling_label));
     d.click_with(d.label(&scene_label(&d, created)), Modifiers::COMMAND);
     let graph = d.native.app.viewer.project().unwrap().clone();
@@ -1630,6 +1644,8 @@ impl Desktop {
         self.top_gestures();
         let original = self.native.app.viewer.project().unwrap().clone();
         let status = self.native.app.project_status();
+        let history = self.native.app.scene_bridge.cursor();
+        assert_eq!(history, 1);
         let rect = self.sample();
         self.drag(rect.left_center(), rect.left_center() + vec2(30., 0.));
         self.drag(rect.right_center(), rect.right_center() - vec2(36., 0.));
@@ -1670,7 +1686,8 @@ impl Desktop {
         assert_eq!(self.native.app.project_status(), status);
         assert_eq!(self.native.app.viewer.project(), Some(&original));
         let d = self.native.app.input.as_ref().unwrap();
-        assert!(!d.context.can_undo && !d.context.can_redo);
+        assert_eq!(self.native.app.scene_bridge.cursor(), history);
+        assert!(d.context.can_undo && !d.context.can_redo);
         println!(
             "TOP-01 widths {resized:?} -> {rect:?} cleared, ZH/EN, zoom 90/115/125/100 persisted + reloaded, unchanged graph/status/history"
         );

@@ -145,6 +145,7 @@ impl Viewer {
         let old = self.edit()?.remove_node(scene, id)?;
         self.replacements.remove(&id);
         self.hidden_groups.remove(&id);
+        self.scene_names.remove(&id);
         if self.preview == Some(id) {
             self.preview = self
                 .project()

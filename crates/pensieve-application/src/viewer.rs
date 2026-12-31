@@ -111,7 +111,17 @@ impl Viewer {
                 return Err(AssetError::Missing(asset));
             }
         }
-        self.edit()?.replace_scene(state.project.clone())?;
+        // Version metadata outlives individual attachments, including imports
+        // added after this history snapshot was taken.
+        let mut graph = state.project.clone();
+        if let Some(current) = self.project() {
+            for (&id, asset) in current.assets() {
+                if !graph.assets().contains_key(&id) {
+                    graph.add_asset(id, asset.name.clone())?;
+                }
+            }
+        }
+        self.edit()?.replace_scene(graph)?;
         let ids = state.project.nodes();
         self.selected = state.selected.filter(|id| ids.contains_key(id));
         self.preview = state.preview.filter(|id| {

@@ -30,7 +30,7 @@ mod macos;
 #[path = "photos.rs"]
 mod photos;
 #[path = "scene_bridge.rs"]
-mod scene_bridge;
+pub(crate) mod scene_bridge;
 #[path = "shell.rs"]
 mod shell;
 #[path = "targets.rs"]
@@ -409,7 +409,7 @@ impl Studio {
         }
     }
 
-    fn exit_dirty(&self) -> bool {
+    pub(crate) fn exit_dirty(&self) -> bool {
         self.has_document()
             && matches!(
                 self.project_status(),
@@ -637,7 +637,7 @@ pub(crate) struct Studio {
     renderer: Renderer,
     brush: BrushViewer,
     pub(crate) viewer: Viewer,
-    scene_bridge: scene_bridge::SceneBridge,
+    pub(crate) scene_bridge: scene_bridge::SceneBridge,
     pending: VecDeque<PathBuf>,
     viewport: Viewport,
     guides: bool,
@@ -679,9 +679,12 @@ pub(crate) struct Studio {
     path: Option<PathBuf>,
     next: u64,
     error: Option<String>,
-    notice: Option<String>,
+    pub(crate) notice: Option<String>,
     toast: Option<(String, Instant)>,
     dialogs: pensieve_studio::dialogs::Dialogs,
+    rejected_import: Option<AssetId>,
+    #[cfg(test)]
+    pub(crate) test_picker: Option<(pensieve_studio::dialogs::Outcome, Vec<String>)>,
     dialog_active: bool,
     dialog_card: Option<pensieve_ui::WelcomeCard>,
     drop_preview: Option<self::intent::DropPreview>,
@@ -762,6 +765,9 @@ impl Studio {
             notice: None,
             toast: None,
             dialogs: Default::default(),
+            rejected_import: None,
+            #[cfg(test)]
+            test_picker: None,
             dialog_active: false,
             dialog_card: None,
             drop_preview: None,
@@ -812,6 +818,7 @@ impl Studio {
 
     fn imports(&mut self, ui: &mut egui::Ui) -> (bool, Option<(String, egui::RichText)>) {
         let language = self.preferences.language;
+        self.scene_bridge.set_read_only(self.scene_read_only());
         let progress = self.load.as_ref().map(Load::progress);
         // Drain raw events once, then classify the whole drop before any task
         // is queued. This keeps mixed and unsupported drops observable.
@@ -909,6 +916,9 @@ impl Studio {
                         .unwrap_or("Import complete"),
                     v.asset.0
                 )),
+                Some(Ok(v)) if self.rejected_import == Some(v.asset) => {
+                    Err("Scene attachment failed".into())
+                }
                 Some(Ok(v)) => self
                     .scene_bridge
                     .import(&mut self.viewer, *v, file.to_string())
@@ -933,7 +943,13 @@ impl Studio {
                         ));
                         format!("Loaded asset {}", v.asset.0)
                     })
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| {
+                        // A completed Load is polled again on every frame. Reject
+                        // exactly once and release its unmounted upload.
+                        self.rejected_import = Some(v.asset);
+                        let _ = self.viewer.gpu().release_asset(v.asset);
+                        e.to_string()
+                    }),
                 Some(Err(e)) => Err(e.to_string()),
             };
             let text = match status {
@@ -1254,7 +1270,11 @@ impl Studio {
             Some(pensieve_ui::WelcomeCard::Project) => {
                 Some((self.tr("picker.project"), &["pensieve", "json"][..]))
             }
-            Some(pensieve_ui::WelcomeCard::Media) | None => None,
+            Some(pensieve_ui::WelcomeCard::Media) => None,
+            None => Some((
+                self.tr("scene.import_filter"),
+                pensieve_studio::dialogs::IMPORT_EXTENSIONS,
+            )),
             Some(pensieve_ui::WelcomeCard::MediaVideo) => Some((
                 self.tr("picker.video"),
                 &["mp4", "mov", "m4v", "mkv", "webm", "avi"][..],
@@ -1267,9 +1287,35 @@ impl Studio {
         };
         self.dialog_active = true;
         self.dialog_card = card;
+        #[allow(unused_mut)]
+        let mut port: &mut dyn pensieve_studio::dialogs::DialogPort = &mut port;
+        #[cfg(test)]
+        let mut mock;
+        #[cfg(test)]
+        if let Some((outcome, seen)) = self.test_picker.as_mut() {
+            struct Picker(pensieve_studio::dialogs::Outcome);
+            impl pensieve_studio::dialogs::DialogPort for Picker {
+                fn start(
+                    &mut self,
+                    operation: Operation,
+                    completion: pensieve_studio::dialogs::Completion,
+                ) {
+                    assert_eq!(operation, Operation::PickFile);
+                    completion.deliver(self.0.clone());
+                }
+            }
+            *seen = filter
+                .unwrap()
+                .1
+                .iter()
+                .map(|ext| ext.to_string())
+                .collect();
+            mock = Picker(outcome.clone());
+            port = &mut mock;
+        }
         let request = match operation {
-            Operation::PickFile => self.dialogs.pick_file(&mut port),
-            Operation::PickFolder => self.dialogs.pick_folder(&mut port),
+            Operation::PickFile => self.dialogs.pick_file(port),
+            Operation::PickFolder => self.dialogs.pick_folder(port),
             Operation::SaveFile => None,
         };
         if request.is_none() {
@@ -1284,6 +1330,27 @@ impl Studio {
             let card = self.dialog_card.take();
             match outcome {
                 pensieve_studio::dialogs::Outcome::Selected(path) => {
+                    let photo = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "jpg" | "jpeg" | "png" | "webp" | "tif" | "tiff" | "heic"
+                            )
+                        });
+                    if card.is_none()
+                        && (photo || classify_drop(&path) == DropTarget::TrainingWorkspace)
+                    {
+                        let input = if photo {
+                            path.parent().unwrap_or(&path)
+                        } else {
+                            &path
+                        };
+                        self.photos.get_or_insert_default().drop_path(input);
+                        ctx.request_repaint();
+                        return;
+                    }
                     let valid = match card {
                         Some(pensieve_ui::WelcomeCard::Model) => {
                             matches!(classify_drop(&path), DropTarget::Ply | DropTarget::Sog)
@@ -1320,6 +1387,16 @@ impl Studio {
                         self.notice = Some(self.tr("picker.media_pending").into());
                     } else {
                         self.notice = None;
+                        if matches!(classify_drop(&path), DropTarget::Ply | DropTarget::Sog) && {
+                            let ledger = self.viewer.gpu().ledger();
+                            let budget = ledger.budget().bytes();
+                            let current = ledger.snapshot();
+                            budget != 0
+                                && u128::from(current.active.saturating_add(current.reserved)) * 100
+                                    > u128::from(budget) * 95
+                        } {
+                            self.shell.warning = Some("scene.vram_warning");
+                        }
                         self.pending.push_back(path);
                     }
                     ctx.request_repaint();
@@ -1379,7 +1456,7 @@ impl eframe::App for Studio {
         // Inline rename owns Escape at the L1 shell boundary. Clear the draft
         // before global command arbitration sees the key so the original row
         // name is restored without dispatching viewport or scene commands.
-        if escape && self.shell.rename.is_some() {
+        if escape && (self.shell.rename.is_some() || pensieve_ui::scene::cancel_drag(ctx)) {
             self.shell.cancel_rename();
             input.events.retain(|event| {
                 !matches!(
@@ -1461,7 +1538,10 @@ impl eframe::App for Studio {
                     });
                 } else if matches!(
                     dispatch.text,
-                    Some(pensieve_studio::input::Text::Search { .. })
+                    Some(
+                        pensieve_studio::input::Text::Search { .. }
+                            | pensieve_studio::input::Text::Rename
+                    )
                 ) {
                     dispatch.text = None;
                 }
@@ -1989,6 +2069,17 @@ impl Studio {
         ));
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)] // Only the standalone Native transaction fixture sets a save point.
+    pub(crate) fn mark_scene_saved(&mut self) {
+        self.document.saved = Some(self.viewer_scene());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scene_draft(&self) -> Option<&str> {
+        self.shell.rename.as_ref().map(|(_, name)| name.as_str())
+    }
+
     fn scene_read_only(&self) -> bool {
         self.document.mounted.as_ref().is_some_and(|m| m.reader)
             || self.input.as_ref().is_some_and(|d| d.context.read_only)
@@ -1997,6 +2088,17 @@ impl Studio {
                 .as_ref()
                 .and_then(|project| project.report())
                 .is_some_and(|report| report.read_only())
+    }
+
+    fn scene_error(&mut self, error: scene_bridge::SceneBridgeError) {
+        match error {
+            scene_bridge::SceneBridgeError::Gpu(_)
+            | scene_bridge::SceneBridgeError::InjectedFailure => {
+                self.notice = Some(error.to_string())
+            }
+            scene_bridge::SceneBridgeError::NoOp => (),
+            _ => self.error = Some(error.to_string()),
+        }
     }
 
     fn apply_scene_actions(&mut self, actions: Vec<pensieve_ui::scene::SceneAction>) {
@@ -2029,7 +2131,7 @@ impl Studio {
                             self.scene_bridge
                                 .set_visibility(&mut self.viewer, id, visible)
                     {
-                        self.error = Some(error.to_string());
+                        self.scene_error(error);
                     }
                 }
                 SceneAction::ToggleFold(id) => self.shell.toggle_fold(id),
@@ -2038,7 +2140,7 @@ impl Studio {
                         self.scene_bridge
                             .reparent(&mut self.viewer, id, parent, index)
                     {
-                        self.error = Some(error.to_string());
+                        self.scene_error(error);
                     } else {
                         self.targets.adopt_viewer_selection(&self.viewer);
                     }
@@ -2049,13 +2151,14 @@ impl Studio {
                             self.shell.cancel_rename();
                             self.targets.adopt_viewer_selection(&self.viewer);
                         }
+                        Err(scene_bridge::SceneBridgeError::NoOp) => self.shell.cancel_rename(),
                         Err(scene_bridge::SceneBridgeError::InvalidName) => {
                             self.notice = Some(self.tr("scene.rename_invalid").to_owned());
                         }
                         Err(scene_bridge::SceneBridgeError::ProtectedNode(_)) => {
                             self.notice = Some(self.tr("scene.rename_protected").to_owned());
                         }
-                        Err(error) => self.error = Some(error.to_string()),
+                        Err(error) => self.scene_error(error),
                     }
                 }
                 SceneAction::RenameCancel(_) => self.shell.cancel_rename(),
@@ -2070,9 +2173,8 @@ impl Studio {
                     if menu == MenuAction::Delete {
                         let ids = self.targets.selected().iter().copied().collect::<Vec<_>>();
                         if let Err(error) = self.scene_bridge.delete_many(&mut self.viewer, ids) {
-                            self.error = Some(error.to_string());
-                        }
-                        if self.viewer.selected().is_some() {
+                            self.scene_error(error);
+                        } else if self.viewer.selected().is_some() {
                             self.targets.adopt_viewer_selection(&self.viewer);
                         } else {
                             self.targets = Default::default();
@@ -2093,13 +2195,20 @@ impl Studio {
                                 }
                             }
                             MenuAction::NewGroup => {
-                                if let Err(error) = self.scene_bridge.new_group(&mut self.viewer) {
-                                    self.error = Some(error.to_string());
+                                match self.scene_bridge.new_group(&mut self.viewer) {
+                                    Ok(id) => {
+                                        self.targets.adopt_viewer_selection(&self.viewer);
+                                        let node = &self.viewer.project().unwrap().nodes()[&id];
+                                        self.shell.reveal_group(node.parent);
+                                        self.shell.begin_rename(id, node.name.clone());
+                                    }
+                                    Err(error) => self.scene_error(error),
                                 }
-                                self.targets.adopt_viewer_selection(&self.viewer);
                             }
                             MenuAction::ExportSelected => self.shell.open_export(),
-                            MenuAction::ImportModel => self.shell.open_import(),
+                            MenuAction::ImportModel => {
+                                self.welcome_action = Some(pensieve_ui::WelcomeAction::OpenFile)
+                            }
                             MenuAction::ExpandAll => self.shell.expand_all(),
                             MenuAction::CollapseAll => self.shell.collapse_all(&self.viewer),
                             MenuAction::Rename => {
@@ -2107,6 +2216,15 @@ impl Studio {
                                 else {
                                     continue;
                                 };
+                                if matches!(
+                                    id,
+                                    pensieve_application::viewer::SCENE_ROOT
+                                        | pensieve_application::viewer::IMPORTS_ROOT
+                                ) {
+                                    self.notice =
+                                        Some(self.tr("scene.rename_protected").to_owned());
+                                    continue;
+                                }
                                 let name = self
                                     .viewer
                                     .rows()

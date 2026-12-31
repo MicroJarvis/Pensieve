@@ -157,6 +157,15 @@ pub fn merge_available(viewer: &Viewer, selected: &BTreeSet<SceneNodeId>) -> boo
         .is_some()
 }
 
+pub fn cancel_drag(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| {
+        let key = egui::Id::new("scene.tree.drag");
+        let was_dragging = data.get_temp::<(SceneNodeId, egui::Pos2)>(key).is_some();
+        data.remove::<(SceneNodeId, egui::Pos2)>(key);
+        was_dragging
+    })
+}
+
 fn is_descendant(viewer: &Viewer, ancestor: SceneNodeId, candidate: SceneNodeId) -> bool {
     let parents: BTreeMap<_, _> = viewer
         .rows()
@@ -315,21 +324,39 @@ pub fn scene_tree(
 ) -> Result<Vec<SceneAction>, String> {
     let mut actions = Vec::new();
     ui.heading(text("dock.scene", language));
-    if ui
-        .add_enabled(!read_only, Button::new(text("dock.add_group", language)))
-        .on_hover_text(text("dock.add_group_hint", language))
-        .clicked()
-    {
-        actions.push(SceneAction::Menu(MenuAction::NewGroup));
-    }
     let mut select = None;
     let mut toggle = None;
     let mut fold = None;
     let mut rename_requested = false;
     let drag_id = egui::Id::new("scene.tree.drag");
-    let drag = ui
+    let mut drag = ui
         .ctx()
         .data(|data| data.get_temp::<(SceneNodeId, egui::Pos2)>(drag_id));
+    let pointer = ui.input(|input| input.pointer.interact_pos());
+    let bounds = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    if read_only
+        || rename.is_some()
+        || !pointer.is_some_and(|pos| bounds.contains(pos))
+        || ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        drag = None;
+        cancel_drag(ui.ctx());
+    }
+    let moving =
+        drag.and_then(|(id, start)| pointer.filter(|p| p.distance(start) > 5.).map(|p| (id, p)));
+    if let Some((id, pos)) = moving
+        && let Some(row) = viewer.rows().into_iter().find(|r| r.id == id)
+    {
+        ui.ctx()
+            .layer_painter(egui::LayerId::new(egui::Order::Tooltip, drag_id))
+            .text(
+                pos + egui::vec2(10., 10.),
+                egui::Align2::LEFT_TOP,
+                format!("{}{}", text("scene.drag_ghost", language), row.name),
+                egui::TextStyle::Body.resolve(ui.style()),
+                egui::Color32::WHITE,
+            );
+    }
     for VisibleRow { row, folded } in visible_scene_rows(viewer, query, collapsed) {
         ui.push_id(row.id, |ui| {
             ui.horizontal(|ui| {
@@ -367,7 +394,7 @@ pub fn scene_tree(
                             .id(egui::Id::new(("scene.rename", row.id.0)))
                             .desired_width(f32::INFINITY),
                     );
-                    if response.gained_focus() {
+                    if !response.has_focus() && !response.lost_focus() {
                         let mut edit_state =
                             TextEdit::load_state(&response.ctx, response.id).unwrap_or_default();
                         edit_state
@@ -381,17 +408,13 @@ pub fn scene_tree(
                             .ctx
                             .memory_mut(|memory| memory.request_focus(response.id));
                     }
-                    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         actions.push(SceneAction::RenameCancel(row.id));
-                    } else if response.lost_focus()
-                        || ui.input(|input| input.key_pressed(egui::Key::Enter))
-                    {
+                    } else if response.lost_focus() {
                         actions.push(SceneAction::RenameCommit {
                             id: row.id,
                             name: value.clone(),
                         });
-                    } else if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                        actions.push(SceneAction::RenameCancel(row.id));
                     }
                     response
                 } else {
@@ -410,96 +433,83 @@ pub fn scene_tree(
                     )
                     .on_hover_text(format!("{prefix}{}", row.name))
                 };
+                let fixed = matches!(
+                    row.id,
+                    pensieve_application::viewer::SCENE_ROOT
+                        | pensieve_application::viewer::IMPORTS_ROOT
+                );
                 if !read_only
-                    && !renaming
-                    && response.drag_started()
-                    && let Some(pos) = response.interact_pointer_pos()
+                    && !fixed
+                    && rename.is_none()
+                    && response.is_pointer_button_down_on()
+                    && ui.input(|i| i.pointer.primary_pressed())
+                    && let Some(start) = pointer
                 {
                     ui.ctx()
-                        .data_mut(|data| data.insert_temp(drag_id, (row.id, pos)));
+                        .data_mut(|data| data.insert_temp(drag_id, (row.id, start)));
                 }
-                if let Some((dragged, start)) = drag
-                    && !renaming
-                    && let Some(pointer) = ui.input(|input| input.pointer.interact_pos())
-                    && pointer.distance(start) > 5.0
+                if let Some((dragged, pos)) = moving
+                    && response.rect.contains(pos)
                 {
-                    let dragged_name = viewer
-                        .rows()
-                        .into_iter()
-                        .find(|candidate| candidate.id == dragged)
-                        .map(|candidate| candidate.name)
-                        .unwrap_or(row.name);
-                    ui.painter().text(
-                        pointer + egui::vec2(10.0, 10.0),
-                        egui::Align2::LEFT_TOP,
-                        format!("{}{}", text("scene.drag_ghost", language), dragged_name),
-                        egui::TextStyle::Body.resolve(ui.style()),
-                        egui::Color32::WHITE,
-                    );
-                    let protected = matches!(
-                        dragged,
-                        pensieve_application::viewer::SCENE_ROOT
-                            | pensieve_application::viewer::IMPORTS_ROOT
-                    );
-                    let cyclic = dragged == row.id || is_descendant(viewer, dragged, row.id);
-                    let forbidden = protected || cyclic || read_only;
-                    if response.rect.contains(pointer) {
-                        let target_group = matches!(row.node.kind, NodeKind::Group);
-                        let Some(parent) = (if target_group {
-                            Some(row.id)
+                    let group = row.node.kind == NodeKind::Group
+                        && (pos.y - response.rect.center().y).abs() < response.rect.height() * 0.32;
+                    let Some(parent) = (if group { Some(row.id) } else { row.node.parent }) else {
+                        return;
+                    };
+                    let invalid = dragged == row.id
+                        || dragged == parent
+                        || is_descendant(viewer, dragged, parent);
+                    let color = if invalid {
+                        egui::Color32::from_rgb(239, 68, 68)
+                    } else {
+                        egui::Color32::from_rgb(59, 130, 246)
+                    };
+                    let stroke = egui::Stroke::new(2., color);
+                    let below = pos.y > response.rect.center().y;
+                    if group {
+                        ui.painter().rect_stroke(
+                            response.rect,
+                            3.,
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    } else {
+                        let y = if below {
+                            response.rect.bottom()
                         } else {
-                            row.node.parent
-                        }) else {
-                            return;
+                            response.rect.top()
                         };
-                        let mut index = viewer
-                            .rows()
-                            .into_iter()
-                            .filter(|candidate| candidate.node.parent == Some(parent))
-                            .position(|candidate| candidate.id == row.id)
-                            .unwrap_or(0);
-                        if !target_group && pointer.y > response.rect.center().y {
-                            index += 1;
-                        }
-                        let color = if forbidden {
-                            egui::Color32::from_rgb(239, 68, 68)
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(response.rect.left(), y),
+                                egui::pos2(response.rect.right(), y),
+                            ],
+                            stroke,
+                        );
+                    }
+                    if !invalid && ui.input(|i| i.pointer.primary_released()) {
+                        let index = if group {
+                            usize::MAX
                         } else {
-                            egui::Color32::from_rgb(59, 130, 246)
+                            viewer
+                                .rows()
+                                .into_iter()
+                                .filter(|r| r.id != dragged && r.node.parent == Some(parent))
+                                .position(|r| r.id == row.id)
+                                .unwrap_or_default()
+                                + usize::from(below)
                         };
-                        if target_group {
-                            ui.painter().rect_stroke(
-                                response.rect,
-                                0.0,
-                                egui::Stroke::new(2.0, color),
-                                egui::StrokeKind::Inside,
-                            );
-                        } else {
-                            let y = if pointer.y <= response.rect.center().y {
-                                response.rect.top()
-                            } else {
-                                response.rect.bottom()
-                            };
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(response.rect.left(), y),
-                                    egui::pos2(response.rect.right(), y),
-                                ],
-                                egui::Stroke::new(2.0, color),
-                            );
-                        }
-                        if response.drag_stopped() && !forbidden {
-                            actions.push(SceneAction::Reparent {
-                                id: dragged,
-                                parent,
-                                index,
-                            });
-                        }
+                        actions.push(SceneAction::Reparent {
+                            id: dragged,
+                            parent,
+                            index,
+                        });
                     }
                 }
-                if response.clicked() {
+                if response.clicked() && !renaming && moving.is_none() {
                     select = Some((row.id, ui.input(|input| input.modifiers)));
                 }
-                if response.double_clicked() && !read_only {
+                if response.double_clicked() && !read_only && !renaming && !fixed {
                     actions.push(SceneAction::Select {
                         id: row.id,
                         modifiers: egui::Modifiers::NONE,
@@ -508,6 +518,10 @@ pub fn scene_tree(
                 }
                 if is_selected
                     && !renaming
+                    && !read_only
+                    && !fixed
+                    && rename.is_none()
+                    && !ui.ctx().egui_wants_keyboard_input()
                     && !rename_requested
                     && ui.input(|input| {
                         input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::F2)
@@ -544,32 +558,31 @@ pub fn scene_tree(
     if let Some(id) = fold {
         actions.push(SceneAction::ToggleFold(id));
     }
+    let footer_height = ui.spacing().interact_size.y + 3. * ui.spacing().item_spacing.y + 8.;
+    let gap = (ui.clip_rect().bottom() - ui.cursor().top() - footer_height).max(0.);
+    let blank = ui.allocate_response(egui::vec2(ui.available_width(), gap), Sense::click());
+    if blank.clicked() {
+        actions.push(SceneAction::Clear);
+    }
+    let popup = blank.context_menu(|menu| blank_menu(menu, read_only, language, &mut actions));
+    remember_menu(&blank, popup);
     ui.separator();
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(!read_only, Button::new(text("dock.add_group", language)))
+            .add_enabled(!read_only, Button::new(text("scene.add_group", language)))
             .on_hover_text(text("dock.add_group_hint", language))
             .clicked()
         {
             actions.push(SceneAction::Menu(MenuAction::NewGroup));
         }
         if ui
-            .add_enabled(
-                !read_only,
-                Button::new(text("scene.menu.import_model", language)),
-            )
+            .add_enabled(!read_only, Button::new(text("scene.import", language)))
             .on_hover_text(text("scene.menu.import_model_hint", language))
             .clicked()
         {
             actions.push(SceneAction::Menu(MenuAction::ImportModel));
         }
     });
-    let blank = ui.allocate_response(ui.available_size(), Sense::click());
-    if blank.clicked() {
-        actions.push(SceneAction::Clear);
-    }
-    let popup = blank.context_menu(|menu| blank_menu(menu, read_only, language, &mut actions));
-    remember_menu(&blank, popup);
     if ui.input(|input| input.pointer.any_released() || input.key_pressed(egui::Key::Escape)) {
         ui.ctx()
             .data_mut(|data| data.remove::<(SceneNodeId, egui::Pos2)>(drag_id));

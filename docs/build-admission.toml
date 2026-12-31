@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "e02106b9019860171371a66a43bc82766a18fca50f72d6891cf3199e48f8bbbc"
+inputs_sha256 = "02df3a6e0b94257876cef3a5150d6858163aef02e222db97511570ed0bf53b5e"
 
 
 # UI-P1-A6 (#205), item 589. Existing native device and local fixtures only.
@@ -233,8 +233,6 @@ base_commit = "9289c0f41a97735304dd80d41c6d3925b7e52f48"
 branch = "ui-p1-c4-import-group-delete-transactions"
 spec = ["LEFT-04", "LEFT-05", "LEFT-07", "LEFT-08"]
 source_inputs = [
-  "crates/pensieve-editor/src/document/mod.rs",
-  "crates/pensieve-editor/src/document/scene.rs",
   "crates/pensieve-application/src/viewer.rs",
   "crates/pensieve-application/src/viewer/versions.rs",
   "crates/pensieve-ui/src/scene.rs",
@@ -248,6 +246,7 @@ source_inputs = [
   "docs/build-admission.toml",
 ]
 tests = [
+  "pensieve-studio scene_transactions::c4_native_scene_transactions",
   "pensieve-studio scene_transactions::scene_bridge_reports_non_destructive_injected_failure",
   "pensieve-studio scene_transactions::c4_scene_actions_and_catalog_are_bilingual",
   "pensieve-studio scene_multiselect_menu::scene_multiselect_menu_native_metal_frames",
@@ -428,9 +427,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "a73b26757b89a4005e79f52c811783480a9d251b33bdc1b6e96b191064705e10"
-test = "a73b26757b89a4005e79f52c811783480a9d251b33bdc1b6e96b191064705e10"
-clippy = "a73b26757b89a4005e79f52c811783480a9d251b33bdc1b6e96b191064705e10"
+all = "fb786d87ae3361568c35525db922e80fc3ce7eb1b74a291bd87f9a7a74a7836f"
+test = "fb786d87ae3361568c35525db922e80fc3ce7eb1b74a291bd87f9a7a74a7836f"
+clippy = "fb786d87ae3361568c35525db922e80fc3ce7eb1b74a291bd87f9a7a74a7836f"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.
