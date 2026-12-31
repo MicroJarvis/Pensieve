@@ -53,6 +53,17 @@ entries![
     ("dock.scene", "场景", "Scene"),
     ("dock.assets", "资产", "Assets"),
     ("dock.history", "历史", "History"),
+    ("dock.search_placeholder", "筛选场景", "Filter scene"),
+    ("dock.clear_search", "清空搜索", "Clear search"),
+    (
+        "dock.search_empty",
+        "没有找到“{query}”",
+        "No results for “{query}”"
+    ),
+    ("dock.history_empty", "暂无历史记录", "No history yet"),
+    ("dock.add_group", "添加组", "Add group"),
+    ("dock.project_history", "工程历史", "Project history"),
+    ("dock.edit_run", "编辑运行", "Edit Run"),
     ("drawer.timeline", "时间轴", "Timeline"),
     ("drawer.histogram", "数据直方图", "Splat Data"),
     ("drawer.jobs", "任务与训练曲线", "Jobs & Curves"),

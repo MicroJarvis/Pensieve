@@ -2,7 +2,11 @@
 //! draw_view. A mode change never reopens an asset or rebuilds a Viewer.
 use super::telemetry::TelemetryReadout;
 use super::{Studio, egui, egui_wgpu, photos};
-use egui::{Button, Event, Key, Rect, ScrollArea, Ui};
+use egui::{
+    Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui,
+    text::{LayoutJob, TextFormat},
+    vec2,
+};
 use pensieve_studio::input::Action;
 use pensieve_ui::{
     chrome::{self, Chrome, Side, tool},
@@ -10,6 +14,10 @@ use pensieve_ui::{
     drawer::Drawer,
     icons::Icon,
     theme,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
 };
 
 #[path = "jobs.rs"]
@@ -49,6 +57,9 @@ pub(super) struct Shell {
     playhead: f64,
     page: Page,
     filter: String,
+    pending_filter: String,
+    filter_since: Option<f64>,
+    collapsed_groups: BTreeSet<pensieve_application::viewer::SceneNodeId>,
     dialog: Dialog,
     queued: Option<&'static str>,
     path: String,
@@ -60,9 +71,117 @@ pub(super) struct Shell {
 }
 
 impl Shell {
+    pub(super) fn clear_filter(&mut self) {
+        self.filter.clear();
+        self.pending_filter.clear();
+        self.filter_since = None;
+    }
+
+    pub(super) fn search_nonempty(&self) -> bool {
+        !self.filter.is_empty() || !self.pending_filter.is_empty()
+    }
+
+    fn submit_filter_if_ready(&mut self, ctx: &egui::Context) {
+        let Some(since) = self.filter_since else {
+            return;
+        };
+        let now = ctx.input(|input| input.time);
+        if now - since >= 0.05 {
+            self.filter.clone_from(&self.pending_filter);
+            self.filter_since = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_secs_f64((0.05 - (now - since)).max(0.001)));
+        }
+    }
+
+    pub(super) fn filter_changed(&mut self, ctx: &egui::Context) {
+        self.filter_since = Some(ctx.input(|input| input.time));
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
     pub(super) fn covered(&self) -> bool {
         self.jobs.covered() || self.dialog != Dialog::None || self.chrome.layout.overlay.is_some()
     }
+}
+
+fn highlighted_job(ui: &Ui, text: &str, query: &str, color: egui::Color32) -> LayoutJob {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let normal = TextFormat::simple(font.clone(), color);
+    let highlight = TextFormat::simple(font, theme::FOCUS);
+    let spans = pensieve_ui::search::match_spans(query, text);
+    let mut job = LayoutJob::default();
+    let mut cursor = 0;
+    for span in spans {
+        if span.start > cursor {
+            job.append(&text[cursor..span.start], 0., normal.clone());
+        }
+        job.append(&text[span.start..span.end], 0., highlight.clone());
+        cursor = span.end;
+    }
+    if cursor < text.len() {
+        job.append(&text[cursor..], 0., normal);
+    }
+    if text.is_empty() {
+        job.append("", 0., highlight);
+    }
+    job
+}
+
+fn prefixed_highlighted_job(
+    ui: &Ui,
+    prefix: &str,
+    text: &str,
+    query: &str,
+    color: egui::Color32,
+) -> LayoutJob {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let normal = TextFormat::simple(font.clone(), color);
+    let mut job = LayoutJob::default();
+    job.append(prefix, 0., normal.clone());
+    let body = highlighted_job(ui, text, query, color);
+    for section in body.sections {
+        let start = section.byte_range.start.0;
+        let end = section.byte_range.end.0;
+        job.append(&body.text[start..end], 0., section.format);
+    }
+    job
+}
+
+fn collapsed_by_ancestor(
+    row: &pensieve_application::viewer::Row<'_>,
+    parents: &BTreeMap<
+        pensieve_application::viewer::SceneNodeId,
+        Option<pensieve_application::viewer::SceneNodeId>,
+    >,
+    collapsed: &BTreeSet<pensieve_application::viewer::SceneNodeId>,
+    expanded: &BTreeSet<pensieve_application::viewer::SceneNodeId>,
+) -> bool {
+    let mut parent = row.node.parent;
+    while let Some(id) = parent {
+        if collapsed.contains(&id) && !expanded.contains(&id) {
+            return true;
+        }
+        parent = parents.get(&id).copied().flatten();
+    }
+    false
+}
+
+fn matching_ancestors(
+    direct: &BTreeSet<pensieve_application::viewer::SceneNodeId>,
+    parents: &BTreeMap<
+        pensieve_application::viewer::SceneNodeId,
+        Option<pensieve_application::viewer::SceneNodeId>,
+    >,
+) -> BTreeSet<pensieve_application::viewer::SceneNodeId> {
+    let mut expanded = BTreeSet::new();
+    for id in direct {
+        let mut parent = parents.get(id).copied().flatten();
+        while let Some(ancestor) = parent {
+            expanded.insert(ancestor);
+            parent = parents.get(&ancestor).copied().flatten();
+        }
+    }
+    expanded
 }
 
 impl Studio {
@@ -133,20 +252,31 @@ impl Studio {
             return;
         }
         let populated = self.populated();
-        let d = self.input.as_mut().unwrap();
         let mut commands = Vec::new();
-        for delivery in &mut d.deliveries {
-            if let Some(Action::Command(intent)) = &delivery.action {
-                if !populated && intent.command == Command::Train {
-                    // Phase 1 welcome screen is stricter than TOP-06.
-                    delivery.action = Some(Action::Disabled(Command::Train, Disabled::EmptyScene));
-                } else {
-                    commands.push(intent.command);
+        let mut clear_search = false;
+        {
+            let d = self.input.as_mut().unwrap();
+            for delivery in &mut d.deliveries {
+                match &delivery.action {
+                    Some(Action::ClearSearch) => clear_search = true,
+                    Some(Action::Command(intent)) => {
+                        if !populated && intent.command == Command::Train {
+                            // Phase 1 welcome screen is stricter than TOP-06.
+                            delivery.action =
+                                Some(Action::Disabled(Command::Train, Disabled::EmptyScene));
+                        } else {
+                            commands.push(intent.command);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         for c in commands {
             self.execute_shell(c);
+        }
+        if clear_search {
+            self.shell.clear_filter();
         }
         self.sync_shell();
     }
@@ -443,90 +573,316 @@ impl Studio {
             });
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.;
-            ui.spacing_mut().button_padding.x = 3.;
-            for (page, label) in [
-                (Page::Scene, "Scene"),
-                (Page::Assets, "Assets"),
-                (Page::History, "History"),
-            ] {
-                ui.selectable_value(&mut self.shell.page, page, label);
+        let language = self.preferences.language;
+        self.shell.submit_filter_if_ready(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            let tab_width = (ui.available_width() / 3.).max(1.);
+            let tabs = [
+                (Page::Scene, "dock.scene"),
+                (Page::Assets, "dock.assets"),
+                (Page::History, "dock.history"),
+            ];
+            for (page, key) in tabs {
+                let label = pensieve_ui::i18n::text(key, language).unwrap_or(key);
+                let (id, rect) = ui.allocate_space(vec2(tab_width, 30.));
+                let response = ui.interact(rect, id, Sense::click());
+                if response.clicked() {
+                    self.shell.page = page;
+                }
+                let active = self.shell.page == page;
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    if active {
+                        theme::PRIMARY
+                    } else if response.hovered() {
+                        egui::Color32::from_rgb(190, 196, 207)
+                    } else {
+                        theme::SECONDARY
+                    },
+                );
+                if active {
+                    ui.painter().rect_filled(
+                        Rect::from_min_max(
+                            egui::pos2(rect.left(), rect.bottom() - 2.),
+                            egui::pos2(rect.right(), rect.bottom()),
+                        ),
+                        0.,
+                        theme::ACCENT,
+                    );
+                }
             }
         });
         ui.separator();
+        ui.horizontal(|ui| {
+            let clear_width =
+                if self.shell.pending_filter.is_empty() && self.shell.filter.is_empty() {
+                    0.
+                } else {
+                    28.
+                };
+            let edit_width = (ui.available_width() - clear_width - 4.).max(40.);
+            let response = ui.add_sized(
+                vec2(edit_width, theme::CONTROL_HEIGHT),
+                TextEdit::singleline(&mut self.shell.pending_filter)
+                    .id(egui::Id::new("studio.filter"))
+                    .hint_text(
+                        pensieve_ui::i18n::text("dock.search_placeholder", language)
+                            .unwrap_or("Search"),
+                    ),
+            );
+            if response.changed() {
+                self.shell.filter_changed(ui.ctx());
+            }
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    response.rect,
+                    theme::CONTROL_RADIUS,
+                    egui::Stroke::new(2., theme::FOCUS),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if clear_width > 0.
+                && ui
+                    .add_sized(
+                        vec2(clear_width, theme::CONTROL_HEIGHT),
+                        Button::new("×").sense(Sense::click()),
+                    )
+                    .on_hover_text(
+                        pensieve_ui::i18n::text("dock.clear_search", language)
+                            .unwrap_or("Clear search"),
+                    )
+                    .clicked()
+            {
+                self.shell.clear_filter();
+                ui.ctx().request_repaint();
+            }
+        });
+        let visible_filter = self.shell.filter.clone();
         ScrollArea::vertical()
             .id_salt(self.shell.page as u8)
             .show(ui, |ui| match self.shell.page {
                 Page::Scene => {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.shell.filter)
-                            .id(egui::Id::new("studio.filter"))
-                            .hint_text("Filter scene")
-                            .desired_width(f32::INFINITY),
-                    );
-                    if ui.button("+ Group").clicked()
+                    let (visible, direct) =
+                        pensieve_ui::scene::filtered_scene_ids(&self.viewer, &visible_filter);
+                    if !visible_filter.trim().is_empty() && visible.is_empty() {
+                        self.search_empty(ui, language, &visible_filter);
+                        return;
+                    }
+                    if ui
+                        .button(
+                            pensieve_ui::i18n::text("dock.add_group", language)
+                                .unwrap_or("Add group"),
+                        )
+                        .clicked()
                         && let Err(e) = self.viewer.add_group()
                     {
                         self.error = Some(e.to_string());
                     }
+                    let rows = self.viewer.rows();
+                    let parents: BTreeMap<_, _> =
+                        rows.iter().map(|row| (row.id, row.node.parent)).collect();
+                    let expanded = matching_ancestors(&direct, &parents);
                     let mut select = None;
                     let mut toggle = None;
-                    let filter = self.shell.filter.to_lowercase();
-                    for row in self.viewer.rows() {
-                        if !row.node.name.to_lowercase().contains(&filter) {
+                    let mut fold = None;
+                    for row in &rows {
+                        if !visible.contains(&row.id)
+                            || collapsed_by_ancestor(
+                                row,
+                                &parents,
+                                &self.shell.collapsed_groups,
+                                &expanded,
+                            )
+                        {
                             continue;
                         }
+                        let has_children =
+                            rows.iter().any(|child| child.node.parent == Some(row.id));
+                        let group =
+                            matches!(row.node.kind, pensieve_application::viewer::NodeKind::Group);
+                        let folded = self.shell.collapsed_groups.contains(&row.id)
+                            && !expanded.contains(&row.id);
                         ui.push_id(row.id, |ui| {
                             ui.horizontal(|ui| {
                                 ui.add_space((row.depth as f32 * 10.).min(48.));
-                                let mut visible = row.visible;
-                                if ui.add(egui::Checkbox::without_text(&mut visible)).changed() {
-                                    toggle = Some((row.id, visible));
+                                if group && has_children {
+                                    if ui.small_button(if folded { "▸" } else { "▾" }).clicked()
+                                    {
+                                        fold = Some(row.id);
+                                    }
+                                } else {
+                                    ui.add_space(18.);
                                 }
-                                let name = format!("#{}  {}", row.id.0, row.node.name);
-                                let label = egui::RichText::new(&name);
-                                let label = if row.effective { label } else { label.weak() };
+                                let mut visible_state = row.visible;
+                                if ui
+                                    .add(egui::Checkbox::without_text(&mut visible_state))
+                                    .changed()
+                                {
+                                    toggle = Some((row.id, visible_state));
+                                }
+                                let prefix = format!("#{}  ", row.id.0);
                                 if ui
                                     .add(
                                         Button::selectable(
                                             self.viewer.selected() == Some(row.id),
-                                            label,
+                                            prefixed_highlighted_job(
+                                                ui,
+                                                &prefix,
+                                                &row.node.name,
+                                                &visible_filter,
+                                                if row.effective {
+                                                    theme::PRIMARY
+                                                } else {
+                                                    theme::MUTED
+                                                },
+                                            ),
                                         )
                                         .truncate(),
                                     )
-                                    .on_hover_text(name)
+                                    .on_hover_text(format!("{prefix}{}", row.node.name))
                                     .clicked()
                                 {
                                     select = Some(row.id);
                                 }
-                            })
+                            });
                         });
+                    }
+                    if let Some(id) = fold
+                        && !self.shell.collapsed_groups.insert(id)
+                    {
+                        self.shell.collapsed_groups.remove(&id);
                     }
                     if let Some(id) = select
                         && let Err(e) = self.viewer.select(id)
                     {
                         self.error = Some(e.to_string());
                     }
-                    if let Some((id, visible)) = toggle
-                        && let Err(e) = self.viewer.set_node_visible(id, visible)
+                    if let Some((id, visible_state)) = toggle
+                        && let Err(e) = self.viewer.set_node_visible(id, visible_state)
                     {
                         self.error = Some(e.to_string());
                     }
                 }
                 Page::Assets => {
-                    self.asset_panel
-                        .show(ui, &mut self.viewer, &self.brush, &mut self.next)
+                    if visible_filter.trim().is_empty() {
+                        self.asset_panel
+                            .show(ui, &mut self.viewer, &self.brush, &mut self.next);
+                    } else {
+                        let mut found = false;
+                        if let Some(project) = self.viewer.project() {
+                            for (&id, version) in self.viewer.versions() {
+                                let Some(asset) = project.assets().get(&id) else {
+                                    continue;
+                                };
+                                let lineage = format!("{} {:?}", asset.name, version.origin);
+                                if pensieve_ui::search::matches(&visible_filter, &lineage) {
+                                    found = true;
+                                    let prefix = format!("#{}  ", id.0);
+                                    ui.add(Label::new(prefixed_highlighted_job(
+                                        ui,
+                                        &prefix,
+                                        &asset.name,
+                                        &visible_filter,
+                                        theme::PRIMARY,
+                                    )));
+                                    let details = format!(
+                                        "#{} v{}.{}",
+                                        id.0, version.version.topology, version.version.data
+                                    );
+                                    ui.add(Label::new(highlighted_job(
+                                        ui,
+                                        &details,
+                                        &visible_filter,
+                                        theme::SECONDARY,
+                                    )));
+                                }
+                            }
+                        }
+                        if !found {
+                            self.search_empty(ui, language, &visible_filter);
+                        }
+                    }
                 }
                 Page::History => {
-                    if ui.button("Project history").clicked() {
+                    let mut found = false;
+                    if let Some(report) = self.project.as_ref().and_then(|project| project.report())
+                    {
+                        for candidate in &report.candidates {
+                            let name = candidate.name.as_deref().unwrap_or_else(|| {
+                                pensieve_ui::i18n::text("dock.history", language)
+                                    .unwrap_or("History")
+                            });
+                            if visible_filter.trim().is_empty()
+                                || pensieve_ui::search::matches(&visible_filter, name)
+                            {
+                                found = true;
+                                let prefix = format!("#{}  ", candidate.generation);
+                                ui.add(Label::new(prefixed_highlighted_job(
+                                    ui,
+                                    &prefix,
+                                    name,
+                                    &visible_filter,
+                                    theme::PRIMARY,
+                                )));
+                            }
+                        }
+                    }
+                    if !found {
+                        if visible_filter.trim().is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    pensieve_ui::i18n::text("dock.history_empty", language)
+                                        .unwrap_or("No history yet"),
+                                );
+                            });
+                        } else {
+                            self.search_empty(ui, language, &visible_filter);
+                            return;
+                        }
+                    }
+                    if ui
+                        .button(
+                            pensieve_ui::i18n::text("dock.project_history", language)
+                                .unwrap_or("Project history"),
+                        )
+                        .clicked()
+                    {
                         self.project = Some(Default::default());
                     }
-                    if ui.button("Edit Run").clicked() {
+                    if ui
+                        .button(
+                            pensieve_ui::i18n::text("dock.edit_run", language)
+                                .unwrap_or("Edit Run"),
+                        )
+                        .clicked()
+                    {
                         self.editor = Some(Default::default());
                     }
                 }
             });
+    }
+
+    fn search_empty(&mut self, ui: &mut Ui, language: pensieve_ui::i18n::Language, query: &str) {
+        let text = pensieve_ui::i18n::format("dock.search_empty", language, &[("query", query)])
+            .unwrap_or_else(|| format!("No results for “{query}”"));
+        ui.add_space(24.);
+        ui.vertical_centered(|ui| {
+            ui.add(Label::new(text));
+            if ui
+                .button(
+                    pensieve_ui::i18n::text("dock.clear_search", language)
+                        .unwrap_or("Clear search"),
+                )
+                .clicked()
+            {
+                self.shell.clear_filter();
+                ui.ctx().request_repaint();
+            }
+        });
     }
 
     fn tray(&mut self, ui: &mut Ui, tab: Drawer) {
@@ -681,9 +1037,15 @@ impl Studio {
                     continue;
                 }
                 let mut preference = layout.widths[index];
+                if side == Side::Left && preference.is_none() {
+                    preference = Some(240.);
+                }
                 chrome::dock(ui, side, width, &mut preference, fraction, |ui| {
                     self.sidebar(ui, side)
                 });
+                if side == Side::Left && preference.is_none() {
+                    preference = Some(240.);
+                }
                 self.shell.chrome.layout.widths[index] = preference;
             }
         }
@@ -760,6 +1122,7 @@ mod r2_vram_tests {
     use eframe::{App, egui_wgpu, wgpu};
     use egui::{Event, Key, PointerButton, Pos2, RawInput, Rect, vec2};
     use pensieve_studio::input::Action;
+    use std::time::Duration;
 
     #[test]
     fn native_studio_dispatcher_keeps_fly_through_vram_popup_dismissal() {

@@ -75,7 +75,7 @@ pub mod commands;
 mod navigation;
 pub use navigation::CameraControls;
 
-mod scene;
+pub mod scene;
 pub use scene::scene_panels;
 mod assets;
 pub use assets::AssetPanel;
@@ -100,6 +100,7 @@ pub mod drawer;
 pub mod i18n;
 pub mod jobs;
 pub mod numeric;
+pub mod search;
 
 pub mod welcome;
 pub use welcome::{WelcomeAction, WelcomeCard, show as show_welcome};

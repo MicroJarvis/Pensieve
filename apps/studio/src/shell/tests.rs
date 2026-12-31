@@ -100,7 +100,7 @@ impl Desktop {
             frame,
             size: vec2(960., 640.),
             dpi: 1.,
-            zoom:1.,
+            zoom: 1.,
             labels: vec![],
             drop: None,
             target: None,
@@ -117,7 +117,7 @@ impl Desktop {
             .viewports
             .get_mut(&egui::ViewportId::ROOT)
             .unwrap()
-            .native_pixels_per_point = Some(self.dpi/self.zoom);
+            .native_pixels_per_point = Some(self.dpi / self.zoom);
         if let Some(file) = self.drop.take() {
             input.dropped_files.push(file);
         }
@@ -513,6 +513,68 @@ impl Desktop {
         println!("ENTRY history=Project palette=Train modalTab=blocked");
     }
 
+    fn r3_history_and_folded_search(&mut self) {
+        self.native.app.project = None;
+        self.native.app.shell.page = Page::History;
+        self.native.app.shell.clear_filter();
+        self.draw(vec![]);
+        assert!(self.labels.iter().any(|(label, _)| label == "No history yet"));
+        assert!(self.labels.iter().any(|(label, _)| label == "Project history"));
+        assert!(self.labels.iter().any(|(label, _)| label == "Edit Run"));
+
+        self.native.app.shell.filter = "history-missing".to_owned();
+        self.native.app.shell.pending_filter.clear();
+        self.draw(vec![]);
+        assert!(self
+            .labels
+            .iter()
+            .any(|(label, _)| label.contains("history-missing")));
+        assert!(!self.labels.iter().any(|(label, _)| label == "Project history"));
+        assert!(!self.labels.iter().any(|(label, _)| label == "Edit Run"));
+
+        self.native.app.viewer.add_group().unwrap();
+        let outer = self.native.app.viewer.selected().unwrap();
+        self.native.app.viewer.add_group().unwrap();
+        let inner = self.native.app.viewer.selected().unwrap();
+        assert_ne!(outer, inner);
+        self.native.app.shell.page = Page::Scene;
+        self.native.app.shell.clear_filter();
+        self.native.app.shell.collapsed_groups.insert(outer);
+        self.draw(vec![]);
+        let inner_name = format!("Group {}", inner.0);
+        assert!(!self.labels.iter().any(|(label, _)| label.contains(&inner_name)));
+        assert!(self.labels.iter().any(|(label, _)| label == "▸"));
+
+        self.native.app.shell.filter = inner_name.clone();
+        self.native.app.shell.pending_filter.clear();
+        self.draw(vec![]);
+        assert!(self.labels.iter().any(|(label, _)| label.contains(&inner_name)));
+        assert!(self.labels.iter().any(|(label, _)| label == "▾"));
+        assert!(self.native.app.shell.collapsed_groups.contains(&outer));
+
+        self.native.app.shell.clear_filter();
+        self.draw(vec![]);
+        assert!(!self.labels.iter().any(|(label, _)| label.contains(&inner_name)));
+        assert!(self.labels.iter().any(|(label, _)| label == "▸"));
+        assert!(self.native.app.shell.collapsed_groups.contains(&outer));
+        let model = self
+            .native
+            .app
+            .viewer
+            .rows()
+            .into_iter()
+            .find(|row| {
+                matches!(
+                    row.node.kind,
+                    pensieve_application::viewer::NodeKind::Instance(_)
+                )
+            })
+            .unwrap()
+            .id;
+        self.native.app.viewer.select(model).unwrap();
+        println!("R3 HISTORY empty/search-return and folded-group search expansion verified");
+    }
+
     fn matrix(&mut self) {
         let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
         let selected = self.native.app.viewer.selected().unwrap();
@@ -569,40 +631,47 @@ impl Desktop {
     }
 
     fn zoom_and_resize(&mut self) {
-        let rect=self.sample();
-        self.drag(rect.left_center(),rect.left_center()+vec2(48.5,0.));
-        self.drag(rect.right_center(),rect.right_center()-vec2(26.5,0.));
-        let resized=self.sample();
-        assert_eq!((resized.left(),resized.right()),(276.5,1137.5));
-        self.tool("Inspector"); self.sample();
-        let saved=self.shell().chrome.layout;
+        let rect = self.sample();
+        self.drag(rect.left_center(), rect.left_center() + vec2(48.5, 0.));
+        self.drag(rect.right_center(), rect.right_center() - vec2(26.5, 0.));
+        let resized = self.sample();
+        assert_eq!((resized.left(), resized.right()), (288.5, 1137.5));
+        self.tool("Inspector");
+        self.sample();
+        let saved = self.shell().chrome.layout;
         self.tool("Focus");
         self.sample();
-        self.zoom=2.;
+        self.zoom = 2.;
         self.ctx.set_zoom_factor(self.zoom);
-        self.size=vec2(720.,450.);
-        self.dpi=4.;
+        self.size = vec2(720., 450.);
+        self.dpi = 4.;
         self.draw(vec![]);
-        assert_eq!(self.sample(),Rect::from_min_max(pos2(0.,40.),pos2(720.,422.)));
-        self.press(Key::Tab,false);
+        assert_eq!(
+            self.sample(),
+            Rect::from_min_max(pos2(0., 40.), pos2(720., 422.))
+        );
+        self.press(Key::Tab, false);
         self.draw(vec![]);
-        assert_eq!(self.shell().chrome.layout,saved);
-        self.zoom=1.;
+        assert_eq!(self.shell().chrome.layout, saved);
+        self.zoom = 1.;
         self.ctx.set_zoom_factor(self.zoom);
-        self.size=vec2(1440.,900.);
-        self.dpi=2.;
+        self.size = vec2(1440., 900.);
+        self.dpi = 2.;
         self.draw(vec![]);
-        let returned=self.sample();
-        assert_eq!((returned.left(),returned.right()),(276.5,1440.));
-        self.tool("Inspector"); assert_eq!(self.sample(),resized);
-        self.size=vec2(960.,640.);
-        let rect=self.sample();
-        self.drag(rect.left_center(),pos2(520.,200.));
-        let max=self.sample();
-        assert_eq!(max.left(),307.);
-        self.drag(max.left_center(),pos2(10.,250.));
-        assert_eq!(self.sample().left(),180.);
-        println!("ZOOM 1->2->1 half-point restore={resized:?} collapsed-right={returned:?} 960 left clamp=180..307");
+        let returned = self.sample();
+        assert_eq!((returned.left(), returned.right()), (288.5, 1440.));
+        self.tool("Inspector");
+        assert_eq!(self.sample(), resized);
+        self.size = vec2(960., 640.);
+        let rect = self.sample();
+        self.drag(rect.left_center(), pos2(520., 200.));
+        let max = self.sample();
+        assert_eq!(max.left(), 307.);
+        self.drag(max.left_center(), pos2(10., 250.));
+        assert_eq!(self.sample().left(), 180.);
+        println!(
+            "ZOOM 1->2->1 half-point restore={resized:?} collapsed-right={returned:?} 960 left clamp=180..307"
+        );
     }
 
     fn layout(&mut self) {
@@ -612,9 +681,9 @@ impl Desktop {
         let (l, r) = if narrow {
             (0., 0.)
         } else if w < 1440. {
-            (204., 252.)
+            (240., 252.)
         } else {
-            (228., 276.)
+            (240., 276.)
         };
         let rect = self.sample();
         assert_eq!(rect, Rect::from_min_max(pos2(l, 40.), pos2(w - r, h - 28.)));
@@ -659,7 +728,7 @@ impl Desktop {
         assert!(self.ctx.text_edit_focused());
         self.press(Key::Tab, false);
         let d = &self.native.app.input.as_ref().unwrap().deliveries[0];
-        assert_eq!(d.owner, Owner::Text(Text::Other));
+        assert_eq!(d.owner, Owner::Text(Text::Search { nonempty: false }));
         assert!(d.forwarded);
         self.draw(vec![]);
         let next = self.ctx.memory(|m| m.focused()).unwrap();
@@ -759,6 +828,7 @@ pub(super) fn exercise() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     d.entries(root.path());
+    d.r3_history_and_folded_search();
     let rect = d.sample();
     d.drag(rect.center(), rect.center() + vec2(15., 0.));
     d.press(Key::Num2, false);

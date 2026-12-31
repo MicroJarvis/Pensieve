@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "77926606a5d7a7469e6e4dd8c2e96e8ffe5cfdffa8d85e6b3b5d6b2e066a830a"
+inputs_sha256 = "2e9f6d46052ff29f86a081fd23183209d462cac7d09bfa35aa3244b787ff7bb4"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -174,9 +174,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "43f4ff7d77678c45ab40a4738018cbcd43f2f403973fa725ad7f6186b7d59f34"
-test = "43f4ff7d77678c45ab40a4738018cbcd43f2f403973fa725ad7f6186b7d59f34"
-clippy = "43f4ff7d77678c45ab40a4738018cbcd43f2f403973fa725ad7f6186b7d59f34"
+all = "7b27152cd7a092bf15b5a8d256e59c19b112dcde5e4afef67d0273ee60c7e12f"
+test = "7b27152cd7a092bf15b5a8d256e59c19b112dcde5e4afef67d0273ee60c7e12f"
+clippy = "7b27152cd7a092bf15b5a8d256e59c19b112dcde5e4afef67d0273ee60c7e12f"
 
 
 [code]
@@ -303,9 +303,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "a810f2e1e7c6a1c87c56bf6674a67f4ba2a33f33babe142f18316b566de7042b"
-test = "a810f2e1e7c6a1c87c56bf6674a67f4ba2a33f33babe142f18316b566de7042b"
-clippy = "a810f2e1e7c6a1c87c56bf6674a67f4ba2a33f33babe142f18316b566de7042b"
+all = "21f2cf403d8b7294ef9f5ef17a3074986e76892378074a3b2aa20cf6fc6c3ba4"
+test = "21f2cf403d8b7294ef9f5ef17a3074986e76892378074a3b2aa20cf6fc6c3ba4"
+clippy = "21f2cf403d8b7294ef9f5ef17a3074986e76892378074a3b2aa20cf6fc6c3ba4"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.
@@ -373,7 +373,7 @@ tests = [
 # UI-P1-D3 (#226): orthographic projection parity for viewport and Brush,
 # including the real headless Metal replacement case and CPU/GPU ledger closure.
 [ui_p1_d3]
-base_commit = "6ce2e27cffc39524d80c8aabfd5133d84121a6f8"
+base_commit = "4293594b52695f7395fcac6cf4daa41353aad605"
 branch = "ui-p1-d3-orthographic-projection"
 spec = ["UI-P1-D3"]
 source_inputs = [
