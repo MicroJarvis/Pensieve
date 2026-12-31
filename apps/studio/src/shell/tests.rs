@@ -51,14 +51,17 @@ fn button_with(pos: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
     }
 }
 
-struct Desktop {
-    ctx: egui::Context,
-    native: Native<Studio>,
+type TextRuns = Vec<(String, egui::Color32)>;
+
+pub(crate) struct Desktop {
+    pub(crate) ctx: egui::Context,
+    pub(crate) native: Native<Studio>,
     frame: eframe::Frame,
     size: egui::Vec2,
     dpi: f32,
     zoom: f32,
     labels: Vec<(String, Pos2)>,
+    runs: Vec<(String, TextRuns)>,
     drop: Option<Arc<File>>,
     target: Option<Texture>,
 }
@@ -106,11 +109,12 @@ impl Desktop {
             dpi: 1.,
             zoom: 1.,
             labels: vec![],
+            runs: vec![],
             drop: None,
             target: None,
         }
     }
-    fn draw(&mut self, events: Vec<Event>) {
+    pub(crate) fn draw(&mut self, events: Vec<Event>) {
         let mut input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.ctx.cumulative_frame_nr() as f64 * 0.16),
@@ -130,6 +134,29 @@ impl Desktop {
             .ctx
             .run_ui(input, |ui| self.native.ui(ui, &mut self.frame));
         assert_eq!(output.pixels_per_point, self.dpi);
+        self.runs = output
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                let egui::Shape::Text(t) = &s.shape else {
+                    return None;
+                };
+                let job = &t.galley.job;
+                Some((
+                    job.text.clone(),
+                    job.sections
+                        .iter()
+                        .map(|section| {
+                            let range = &section.byte_range;
+                            (
+                                job.text[range.start.0..range.end.0].to_owned(),
+                                section.format.color,
+                            )
+                        })
+                        .collect(),
+                ))
+            })
+            .collect();
         self.labels = output
             .shapes
             .iter()
@@ -285,21 +312,52 @@ impl Desktop {
         }
         panic!("no model sample {:?}", self.labels);
     }
-    fn label(&self, s: &str) -> Pos2 {
+    pub(crate) fn language(&mut self, language: pensieve_ui::i18n::Language) {
+        self.native.app.preferences.language = language;
+        self.draw(vec![]);
+    }
+    pub(crate) fn has(&self, text: &str) -> bool {
+        self.labels.iter().any(|(label, _)| label == text)
+    }
+    pub(crate) fn colors(&self, text: &str) -> &[(String, egui::Color32)] {
+        &self.runs.iter().find(|(name, _)| name == text).unwrap().1
+    }
+    pub(crate) fn open_menu(&mut self, pos: Pos2) {
+        self.secondary_click(pos);
+        assert!(egui::Popup::is_any_open(&self.ctx));
+        self.draw(vec![]);
+        assert!(pensieve_ui::scene::menu_rect(&self.ctx).is_some());
+    }
+    pub(crate) fn item(&self, text: &str) -> Pos2 {
+        let rect = pensieve_ui::scene::menu_rect(&self.ctx).unwrap();
+        self.labels
+            .iter()
+            .find(|(name, pos)| name == text && rect.contains(*pos))
+            .unwrap_or_else(|| panic!("missing menu item {text} in {:?}", self.labels))
+            .1
+    }
+    pub(crate) fn choose(&mut self, text: &str) {
+        let pos = self.item(text);
+        self.draw(vec![Event::PointerMoved(pos), button(pos, true)]);
+        self.draw(vec![button(pos, false)]);
+        self.draw(vec![]);
+        assert!(!egui::Popup::is_any_open(&self.ctx));
+    }
+    pub(crate) fn label(&self, s: &str) -> Pos2 {
         self.labels
             .iter()
             .find(|(name, _)| name == s)
             .unwrap_or_else(|| panic!("missing {s} in {:?}", self.labels))
             .1
     }
-    fn click(&mut self, p: Pos2) {
+    pub(crate) fn click(&mut self, p: Pos2) {
         self.draw(vec![
             Event::PointerMoved(p),
             button(p, true),
             button(p, false),
         ]);
     }
-    fn click_with(&mut self, p: Pos2, modifiers: Modifiers) {
+    pub(crate) fn click_with(&mut self, p: Pos2, modifiers: Modifiers) {
         self.draw(vec![
             Event::ModifiersChanged(modifiers),
             Event::PointerMoved(p),
@@ -337,7 +395,7 @@ impl Desktop {
             button(p, false),
         ]);
     }
-    fn press(&mut self, key: Key, primary: bool) {
+    pub(crate) fn press(&mut self, key: Key, primary: bool) {
         let modifiers = Modifiers {
             command: primary,
             ..Default::default()
@@ -366,7 +424,7 @@ impl Desktop {
         );
         self.click(rect.center());
     }
-    fn drag(&mut self, p: Pos2, q: Pos2) {
+    pub(crate) fn drag(&mut self, p: Pos2, q: Pos2) {
         self.draw(vec![Event::PointerMoved(p)]);
         self.draw(vec![button(p, true)]);
         self.draw(vec![Event::PointerMoved(q)]);
@@ -902,28 +960,30 @@ fn scene_label(d: &Desktop, id: pensieve_application::viewer::SceneNodeId) -> St
     format!("#{}  {}", id.0, row.node.name)
 }
 
-fn scene_snapshot(d: &Desktop) -> Vec<(u64, String, Option<u64>, bool, bool)> {
-    d.native
-        .app
-        .viewer
-        .rows()
-        .into_iter()
-        .map(|row| {
-            (
-                row.id.0,
-                row.node.name.clone(),
-                row.node.parent.map(|id| id.0),
-                row.visible,
-                row.effective,
-            )
-        })
-        .collect()
+impl Desktop {
+    fn check_navigation(&mut self, p: Pos2) {
+        let before = self.native.app.input.as_ref().unwrap().camera();
+        self.drag(p, p + vec2(50., 30.));
+        assert_ne!(self.native.app.input.as_ref().unwrap().camera(), before);
+        for pressed in [true, false] {
+            self.draw(vec![
+                Event::PointerMoved(p),
+                Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            assert_eq!(self.native.app.input.as_ref().unwrap().flying(), pressed);
+        }
+    }
 }
 
 /// Real Native<Studio> frame-level coverage for scene targets and menus.
 /// This is called by the standalone integration target as well as retained in
 /// the shell regression binary so the same Metal fixture exercises both paths.
-pub(crate) fn exercise_scene_multiselect() {
+pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, &str, Pos2)) {
     let source = pollster::block_on(Source::request(Backends::METAL)).unwrap();
     let h = pollster::block_on(source.open()).unwrap();
     let mut d = Desktop::new(h.clone());
@@ -931,7 +991,10 @@ pub(crate) fn exercise_scene_multiselect() {
     d.drop = Some(fixture(root.path()));
     wait_for_load(&mut d);
 
-    // Add two groups through the real Viewer, then redraw the actual shell.
+    d.size = vec2(1280., 800.);
+    // Build an outer group, a child and a sibling beneath Models.
+    let root_id = d.native.app.viewer.rows()[0].id;
+    d.native.app.viewer.select(root_id).unwrap();
     d.native.app.viewer.add_group().unwrap();
     d.native
         .app
@@ -962,6 +1025,20 @@ pub(crate) fn exercise_scene_multiselect() {
         .filter(|id| id.0 > 2)
         .collect();
     assert_eq!(groups.len(), 2);
+    d.native.app.viewer.select(root_id).unwrap();
+    d.native.app.viewer.add_group().unwrap();
+    let sibling = d.native.app.viewer.selected().unwrap();
+    d.native
+        .app
+        .targets
+        .adopt_viewer_selection(&d.native.app.viewer);
+    d.draw(vec![]);
+    let version = d.native.app.viewer.target(model).unwrap().expected;
+    let other = d.native.app.viewer.instantiate(version, sibling).unwrap();
+    let other_label = scene_label(&d, other);
+    d.draw(vec![]);
+    let sibling_label = scene_label(&d, sibling);
+    let root_label = scene_label(&d, root_id);
     let first_group = groups[0];
     let second_group = groups[1];
     let model_label = scene_label(&d, model);
@@ -972,6 +1049,7 @@ pub(crate) fn exercise_scene_multiselect() {
     d.label(&second_group_label);
 
     let versions = d.native.app.viewer.versions().len();
+    let original = d.native.app.viewer.project().unwrap().clone();
     d.click(d.label(&model_label));
     assert_eq!(d.native.app.targets.selected().len(), 1);
     assert!(d.native.app.targets.selected().contains(&model));
@@ -1007,6 +1085,7 @@ pub(crate) fn exercise_scene_multiselect() {
     );
     assert_eq!(d.native.app.targets.selected().len(), 1);
     assert!(d.native.app.targets.selected().contains(&model));
+    assert_eq!(d.native.app.viewer.project(), Some(&original));
     d.native.app.viewer.set_node_visible(model, false).unwrap();
     d.draw(vec![]);
     d.click(d.label(&model_label));
@@ -1021,7 +1100,7 @@ pub(crate) fn exercise_scene_multiselect() {
             .unwrap()
             .effective
     );
-    let before = scene_snapshot(&d);
+    let before = d.native.app.viewer.project().unwrap().clone();
 
     // Empty tree space clears all targets and switches the inspector to overview.
     let blank = pos2(20., 580.);
@@ -1033,6 +1112,10 @@ pub(crate) fn exercise_scene_multiselect() {
     d.click(d.label(&model_label));
     let viewport = d.sample();
     d.drag(viewport.center(), viewport.center() + vec2(32., 12.));
+    assert_ne!(
+        d.native.app.input.as_ref().unwrap().camera(),
+        pensieve_viewport::Navigation::default()
+    );
     d.double_click(d.label(&model_label));
     assert_eq!(
         d.native.app.input.as_ref().unwrap().camera(),
@@ -1048,83 +1131,215 @@ pub(crate) fn exercise_scene_multiselect() {
             ..Modifiers::NONE
         },
     );
-    let selected_before_menu = d.native.app.targets.selected().clone();
-    d.secondary_click(d.label(&model_label));
-    d.draw(vec![]);
-    assert_eq!(*d.native.app.targets.selected(), selected_before_menu);
-    let camera = d.native.app.input.as_ref().unwrap().camera();
+    let selection = d.native.app.targets.selected().clone();
+    d.label("2 nodes selected");
+    d.open_menu(d.label(&model_label));
+    assert_eq!(*d.native.app.targets.selected(), selection);
     d.press(Key::Escape, false);
-    assert_eq!(*d.native.app.targets.selected(), selected_before_menu);
-    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), camera);
-
-    // A click outside an open menu closes it without reaching the viewport.
-    d.secondary_click(d.label(&model_label));
-    d.draw(vec![]);
-    let camera = d.native.app.input.as_ref().unwrap().camera();
-    let viewport = d.sample();
-    d.click(viewport.center());
-    assert_eq!(*d.native.app.targets.selected(), selected_before_menu);
-    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), camera);
-
-    // The blank context menu has four entries and the fold actions mutate the
-    // actual shell collapse set.
-    d.secondary_click(blank);
-    d.draw(vec![]);
-    d.native
-        .app
-        .apply_scene_actions(vec![pensieve_ui::scene::SceneAction::Menu(
-            pensieve_ui::scene::MenuAction::CollapseAll,
-        )]);
-    assert!(d.native.app.shell.collapsed_groups.contains(&first_group));
-    d.secondary_click(blank);
-    d.draw(vec![]);
-    d.native
-        .app
-        .apply_scene_actions(vec![pensieve_ui::scene::SceneAction::Menu(
-            pensieve_ui::scene::MenuAction::ExpandAll,
-        )]);
-    assert!(d.native.app.shell.collapsed_groups.is_empty());
-
-    // The enabled policy is shared by the renderer and this frame-level
-    // assertion. Five write actions are disabled, Focus and Export remain.
-    use pensieve_ui::scene::{MenuAction, menu_enabled};
-    let disabled = [
-        MenuAction::NewGroup,
-        MenuAction::Duplicate,
-        MenuAction::Rename,
-        MenuAction::MergeSelected,
-        MenuAction::Delete,
-    ];
-    assert!(
-        disabled
-            .iter()
-            .all(|action| !menu_enabled(*action, true, true))
+    assert!(!egui::Popup::is_any_open(&d.ctx));
+    assert_eq!(*d.native.app.targets.selected(), selection);
+    println!(
+        "LEFT-03 single, command add/remove, Shift, hidden model, clear, double focus, context multi preserved"
     );
-    assert!(menu_enabled(MenuAction::Focus, true, false));
-    assert!(menu_enabled(MenuAction::ExportSelected, true, false));
-    for language in [
-        pensieve_ui::i18n::Language::En,
-        pensieve_ui::i18n::Language::Zh,
-    ] {
-        assert!(pensieve_ui::i18n::text("scene.menu.focus", language).is_some());
-        assert!(
-            pensieve_ui::i18n::text("scene.menu.delete", language)
-                .unwrap()
-                .contains("Del")
-        );
-        assert!(pensieve_ui::i18n::text("scene.menu.merge_hint", language).is_some());
-    }
-    d.native.app.preferences.language = pensieve_ui::i18n::Language::Zh;
-    d.draw(vec![]);
-    d.label("场景");
-    d.native.app.preferences.language = pensieve_ui::i18n::Language::En;
-    d.draw(vec![]);
-    d.label("Scene");
 
-    // Selection and menu traffic did not mutate scene rows or load history.
-    assert_eq!(scene_snapshot(&d), before);
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let y = d.label(&first_group_label).y;
+    let arrow = d
+        .labels
+        .iter()
+        .find(|(name, p)| name == "▾" && (p.y - y).abs() < 9.)
+        .unwrap()
+        .1;
+    d.click(arrow);
+    d.draw(vec![]);
+    assert!(!d.has(&second_group_label));
+    d.click(d.label(&first_group_label));
+    d.click_with(d.label(&sibling_label), shift);
+    assert_eq!(
+        *d.native.app.targets.selected(),
+        BTreeSet::from([first_group, sibling])
+    );
+    d.click(d.label("Filter scene"));
+    d.draw(vec![Event::Text("rou".into())]);
+    assert!(d.has(&model_label));
+    d.draw(vec![]);
+    assert!(d.has(&second_group_label) && !d.has(&model_label));
+    d.click(d.label(&root_label));
+    d.click_with(d.label(&first_group_label), shift);
+    assert_eq!(
+        *d.native.app.targets.selected(),
+        BTreeSet::from([root_id, first_group])
+    );
+    assert!(d.shell().collapsed_groups.contains(&first_group));
+    let normal = egui::Color32::from_rgb(230, 232, 236);
+    assert_eq!(
+        d.colors(&first_group_label),
+        &[
+            (format!("#{}  G", first_group.0), normal),
+            ("rou".into(), theme::FOCUS),
+            (format!("p {}", first_group.0), normal)
+        ]
+    );
+    d.click(d.label("×"));
+    d.draw(vec![]);
+    assert!(!d.has(&second_group_label));
+    println!(
+        "P0-2 P2-1 fold and debounced search select only visible rows, FOCUS covers rou alone"
+    );
+
+    check(&mut d, &model_label, &other_label, blank);
+    assert!(d.shell().collapsed_groups.is_empty() && d.has(&second_group_label));
+    for key in [true, false] {
+        if key {
+            d.press(Key::Tab, false);
+        } else {
+            d.tool("Navigation");
+        }
+        for _ in 0..3 {
+            d.draw(vec![]);
+        }
+        assert!(d.shell().scene_rect.is_none());
+        d.check_navigation(pos2(120., 300.));
+        if key {
+            d.press(Key::Tab, false);
+        } else {
+            d.tool("Navigation");
+        }
+        for _ in 0..3 {
+            d.draw(vec![]);
+        }
+        assert!(d.shell().scene_rect.is_some());
+    }
+    println!("P0-3 Zen and collapsed Navigation restore x=120 Orbit and temporary Fly");
+    d.click(d.shell().vram.capsule_rect.unwrap().center());
+    d.draw(vec![]);
+    assert!(d.shell().vram.open);
+    // The menu overlaps the viewport. An item or outside capsule click
+    // must not toggle TOP-09, move the camera or leak the press to Fly.
+    let edge = pos2(210., d.label(&model_label).y);
+    d.open_menu(edge);
+    let camera = d.native.app.input.as_ref().unwrap().camera();
+    assert!(d.item("Merge selected").x > d.shell().scene_rect.unwrap().right());
+    d.choose("Merge selected");
+    assert!(d.shell().vram.open && !d.native.app.input.as_ref().unwrap().flying());
+    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), camera);
+    d.open_menu(edge);
+    d.click(d.shell().vram.capsule_rect.unwrap().center());
+    assert!(d.shell().vram.open && !egui::Popup::is_any_open(&d.ctx));
+    d.native.app.input.as_mut().unwrap().set_fly(true);
+    d.open_menu(d.label(&model_label));
+    d.press(Key::Escape, false);
+    assert!(!egui::Popup::is_any_open(&d.ctx));
+    assert!(d.shell().vram.open && d.native.app.input.as_ref().unwrap().flying());
+    d.press(Key::Escape, false);
+    assert!(!d.shell().vram.open && d.native.app.input.as_ref().unwrap().flying());
+    d.press(Key::Escape, false);
+    assert!(!d.native.app.input.as_ref().unwrap().flying());
+    println!("P0-4 Esc dismisses only scene menu then TOP-09 then Fly");
+    let ctx = &d.native.app.input.as_ref().unwrap().context;
+    assert!(!ctx.can_undo && !ctx.can_redo);
+    assert!(d.native.app.project.is_none() && d.native.app.editor.is_none());
+    assert_eq!(d.native.app.viewer.project(), Some(&before));
     assert_eq!(d.native.app.viewer.versions().len(), versions);
-    assert!(d.native.app.project.is_none());
+    println!(
+        "LEFT-03 unchanged Project graph, version count, no editor or save session, undo/redo unavailable"
+    );
+
+    d.native.app.input.as_mut().unwrap().context.read_only = true;
+    d.click(d.label(&model_label));
+    d.click_with(d.label(&other_label), Modifiers::COMMAND);
+    for item in [
+        "New group",
+        "Duplicate",
+        "Rename",
+        "Merge selected",
+        "Delete  ·  Del",
+    ] {
+        d.open_menu(d.label(&model_label));
+        d.choose(item);
+        assert_eq!(d.native.app.viewer.project(), Some(&before));
+        assert_eq!(d.shell().dialog, Dialog::None);
+        assert!(d.native.app.notice.is_none());
+    }
+    for item in ["New group", "Import model"] {
+        d.open_menu(blank);
+        d.choose(item);
+        assert_eq!(d.native.app.viewer.project(), Some(&before));
+        assert_eq!(d.shell().dialog, Dialog::None);
+    }
+    for (item, folded) in [("Collapse all", true), ("Expand all", false)] {
+        d.open_menu(blank);
+        d.choose(item);
+        assert_eq!(d.shell().collapsed_groups.contains(&first_group), folded);
+    }
+    d.drag(viewport.center(), viewport.center() + vec2(60., 30.));
+    assert_ne!(
+        d.native.app.input.as_ref().unwrap().camera(),
+        pensieve_viewport::Navigation::default()
+    );
+    d.open_menu(d.label(&model_label));
+    d.choose("Focus");
+    assert_eq!(
+        d.native.app.input.as_ref().unwrap().camera(),
+        pensieve_viewport::Navigation::default()
+    );
+    d.open_menu(d.label(&model_label));
+    d.choose("Export selected");
+    assert_eq!(d.shell().dialog, Dialog::Export);
+    d.click(d.label("Close"));
+    d.draw(vec![]);
+    println!("P1-2 read-only rejects five writes + import, allows Focus, Export and folds");
+    d.native.app.input.as_mut().unwrap().context.read_only = false;
+    d.click(d.label(&model_label));
+    d.click_with(d.label(&other_label), Modifiers::COMMAND);
+    d.open_menu(d.label(&model_label));
+    d.choose("Merge selected");
+    assert_eq!(
+        d.native.app.notice.as_deref(),
+        pensieve_ui::i18n::text("scene.action_unavailable", pensieve_ui::i18n::Language::En)
+    );
+    assert_eq!(d.native.app.viewer.project(), Some(&before));
+    println!("P1-1 two model instances enable Merge, explicit unavailable notice, graph untouched");
+    d.click(d.label(&first_group_label));
+    d.click_with(d.label(&second_group_label), shift);
+    d.open_menu(d.label(&first_group_label));
+    d.choose("Delete  ·  Del");
+    assert!(!d.has(&first_group_label) && !d.has(&second_group_label) && d.has(&sibling_label));
+    assert!(d.native.app.targets.selected().is_empty() && d.native.app.viewer.selected().is_none());
+    assert!(d.native.app.error.is_none());
+    println!("P1-2 selected parent + child removed via Delete, sibling intact");
+    d.open_menu(d.label(&sibling_label));
+    d.choose("New group");
+    let created = d.native.app.viewer.selected().unwrap();
+    assert_eq!(
+        d.native.app.viewer.project().unwrap().nodes()[&created].parent,
+        Some(sibling)
+    );
+    d.click(d.label(&sibling_label));
+    d.click_with(d.label(&scene_label(&d, created)), Modifiers::COMMAND);
+    let graph = d.native.app.viewer.project().unwrap().clone();
+    d.open_menu(d.label(&sibling_label));
+    assert_eq!(
+        *d.native.app.targets.selected(),
+        BTreeSet::from([sibling, created])
+    );
+    // The following job frame consumes the error to open its diagnostics.
+    d.click(d.item("Delete  ·  Del"));
+    assert!(
+        d.native
+            .app
+            .error
+            .as_deref()
+            .is_some_and(|s| s.contains("Referenced"))
+    );
+    d.draw(vec![]);
+    assert_eq!(d.native.app.viewer.project(), Some(&graph));
+    println!(
+        "P1-2 New group works, unselected descendant blocks entire delete before any mutation"
+    );
     drop(d);
     h.wait(None).unwrap();
 }

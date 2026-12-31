@@ -2,17 +2,14 @@
 //! draw_view. A mode change never reopens an asset or rebuilds a Viewer.
 use super::telemetry::TelemetryReadout;
 use super::{Studio, egui, egui_wgpu, photos};
-use egui::{
-    Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui,
-    text::{LayoutJob, TextFormat},
-    vec2,
-};
+use egui::{Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui, vec2};
 use pensieve_studio::input::Action;
 use pensieve_ui::{
     chrome::{self, Chrome, Side, tool},
     commands::{Command, Disabled, Mode},
     drawer::Drawer,
     icons::Icon,
+    scene::prefixed_highlighted_job,
     theme,
 };
 use std::{collections::BTreeSet, time::Duration};
@@ -61,7 +58,7 @@ pub(super) struct Shell {
     filter: String,
     pending_filter: String,
     filter_since: Option<f64>,
-    collapsed_groups: BTreeSet<pensieve_application::viewer::SceneNodeId>,
+    pub(super) collapsed_groups: BTreeSet<pensieve_application::viewer::SceneNodeId>,
     dialog: Dialog,
     queued: Option<&'static str>,
     path: String,
@@ -70,10 +67,26 @@ pub(super) struct Shell {
     center: Option<Rect>,
     overlay: Option<Rect>,
     pub(super) scene_rect: Option<Rect>,
+    pub(super) popup_buttons: Vec<egui::PointerButton>,
     vram: pensieve_ui::budget::CapsuleState,
 }
 
 impl Shell {
+    pub(super) fn scene_order(
+        &self,
+        viewer: &pensieve_application::viewer::Viewer,
+        diagnostic: bool,
+    ) -> Vec<pensieve_application::viewer::SceneNodeId> {
+        pensieve_ui::scene::visible_scene_rows(
+            viewer,
+            if diagnostic { "" } else { &self.filter },
+            &self.collapsed_groups,
+        )
+        .into_iter()
+        .map(|entry| entry.row.id)
+        .collect()
+    }
+
     pub(super) fn toggle_fold(&mut self, id: pensieve_application::viewer::SceneNodeId) {
         if !self.collapsed_groups.insert(id) {
             self.collapsed_groups.remove(&id);
@@ -132,49 +145,6 @@ impl Shell {
     pub(super) fn covered(&self) -> bool {
         self.jobs.covered() || self.dialog != Dialog::None || self.chrome.layout.overlay.is_some()
     }
-}
-
-fn highlighted_job(ui: &Ui, text: &str, query: &str, color: egui::Color32) -> LayoutJob {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let normal = TextFormat::simple(font.clone(), color);
-    let highlight = TextFormat::simple(font, theme::FOCUS);
-    let spans = pensieve_ui::search::match_spans(query, text);
-    let mut job = LayoutJob::default();
-    let mut cursor = 0;
-    for span in spans {
-        if span.start > cursor {
-            job.append(&text[cursor..span.start], 0., normal.clone());
-        }
-        job.append(&text[span.start..span.end], 0., highlight.clone());
-        cursor = span.end;
-    }
-    if cursor < text.len() {
-        job.append(&text[cursor..], 0., normal);
-    }
-    if text.is_empty() {
-        job.append("", 0., highlight);
-    }
-    job
-}
-
-fn prefixed_highlighted_job(
-    ui: &Ui,
-    prefix: &str,
-    text: &str,
-    query: &str,
-    color: egui::Color32,
-) -> LayoutJob {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let normal = TextFormat::simple(font.clone(), color);
-    let mut job = LayoutJob::default();
-    job.append(prefix, 0., normal.clone());
-    let body = highlighted_job(ui, text, query, color);
-    for section in body.sections {
-        let start = section.byte_range.start.0;
-        let end = section.byte_range.end.0;
-        job.append(&body.text[start..end], 0., section.format);
-    }
-    job
 }
 
 impl Studio {
@@ -668,14 +638,12 @@ impl Studio {
             .id_salt(self.shell.page as u8)
             .show(ui, |ui| match self.shell.page {
                 Page::Scene => {
-                    let read_only = self
-                        .project
-                        .as_ref()
-                        .and_then(|project| project.report())
-                        .is_some_and(|report| report.read_only());
-                    let (visible, _) =
-                        pensieve_ui::scene::filtered_scene_ids(&self.viewer, &visible_filter);
-                    if !visible_filter.trim().is_empty() && visible.is_empty() {
+                    let read_only = self.scene_read_only();
+                    if !visible_filter.trim().is_empty()
+                        && !self.viewer.rows().iter().any(|row| {
+                            pensieve_ui::search::matches(&visible_filter, &row.node.name)
+                        })
+                    {
                         self.search_empty(ui, language, &visible_filter);
                         return;
                     }
@@ -718,8 +686,9 @@ impl Studio {
                                         "#{} v{}.{}",
                                         id.0, version.version.topology, version.version.data
                                     );
-                                    ui.add(Label::new(highlighted_job(
+                                    ui.add(Label::new(prefixed_highlighted_job(
                                         ui,
+                                        "",
                                         &details,
                                         &visible_filter,
                                         theme::SECONDARY,
@@ -931,6 +900,7 @@ impl Studio {
     }
 
     pub(super) fn workspace(&mut self, ui: &mut Ui, current: &egui_wgpu::RenderState) {
+        self.shell.scene_rect = None;
         let screen = ui.available_rect_before_wrap();
         let width = screen.width();
         let narrow = width < 960.;

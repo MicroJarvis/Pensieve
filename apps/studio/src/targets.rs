@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use pensieve_application::viewer::{SceneNodeId, Viewer};
-use pensieve_ui::scene::{MenuAction, SceneAction};
+use pensieve_ui::scene::{MenuAction, SceneAction, menu_enabled, merge_available};
 
 #[derive(Default)]
 pub(crate) struct Targets {
@@ -73,30 +73,20 @@ impl Targets {
                 self.selected.clear();
                 self.active = None;
                 self.anchor = None;
-                viewer.clear_selected();
             }
             _ => return,
         }
         self.sync_viewer(viewer);
     }
 
-    pub(crate) fn remove(&mut self, viewer: &mut Viewer, id: SceneNodeId) {
-        self.selected.remove(&id);
-        if self.active == Some(id) {
-            self.active = self.selected.iter().next_back().copied();
-        }
-        if self.anchor == Some(id) {
-            self.anchor = self.active;
-        }
-        self.sync_viewer(viewer);
-    }
-
-    pub(crate) fn sync_viewer(&mut self, viewer: &mut Viewer) {
+    fn sync_viewer(&mut self, viewer: &mut Viewer) {
         self.selected
-            .retain(|id| viewer.rows().iter().any(|row| row.id == *id));
+            .retain(|id| viewer.project().is_some_and(|p| p.nodes().contains_key(id)));
         self.active = self.active.filter(|id| self.selected.contains(id));
         if let Some(id) = self.active {
             let _ = viewer.select(id);
+        } else {
+            viewer.clear_selected();
         }
     }
 
@@ -104,14 +94,18 @@ impl Targets {
         &mut self,
         viewer: &mut Viewer,
         action: MenuAction,
+        read_only: bool,
     ) -> Result<Option<MenuAction>, String> {
+        if !menu_enabled(action, read_only, merge_available(viewer, &self.selected)) {
+            return Ok(None);
+        }
         match action {
             MenuAction::Delete => {
-                let ids: Vec<_> = self.selected.iter().copied().collect();
-                for id in ids {
-                    viewer.remove(id).map_err(|e| e.to_string())?;
-                    self.remove(viewer, id);
-                }
+                viewer
+                    .remove_selected(&self.selected)
+                    .map_err(|error| error.to_string())?;
+                *self = Self::default();
+                viewer.clear_selected();
                 Ok(None)
             }
             other => Ok(Some(other)),

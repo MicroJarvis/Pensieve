@@ -94,6 +94,33 @@ impl Viewer {
         self.preview
     }
 
+    /// Preflight the complete deletion against a copy of the scene graph.
+    /// A fixed node or an unselected child must not leave a partial edit.
+    pub fn remove_selected(&mut self, ids: &BTreeSet<SceneNodeId>) -> Result<(), AssetError> {
+        for &id in ids {
+            self.node(id)?;
+            if matches!(id, ROOT | IMPORTS) {
+                return Err(AssetError::Upload("system group is fixed".into()));
+            }
+        }
+        if let Some(mut graph) = self.project().cloned() {
+            let order: Vec<_> = self
+                .rows()
+                .into_iter()
+                .rev()
+                .map(|row| row.id)
+                .filter(|id| ids.contains(id))
+                .collect();
+            for &id in &order {
+                graph.remove_node(id)?;
+            }
+            for id in order {
+                self.remove(id)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn activate(&mut self, version: PointVersion) -> Result<(), AssetError> {
         self.import(version, format!("PLY {}", version.asset.0))
     }

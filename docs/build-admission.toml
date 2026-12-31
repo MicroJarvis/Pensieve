@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "c6f7a3c150cbf9d4f3257c8d9ac6cf7ca57d358f5cfac93a786709d557884c6b"
+inputs_sha256 = "ae5ffb7804e3bcc8b92395d1b4e724e2d6fe9678b9d6ca823eab92b4b9f202aa"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -50,7 +50,6 @@ source_inputs = [
   "crates/pensieve-ui/src/scene.rs",
   "crates/pensieve-ui/src/i18n.rs",
   "apps/studio/src/targets.rs",
-  "apps/studio/src/lib.rs",
   "apps/studio/src/shell.rs",
   "apps/studio/src/app.rs",
   "apps/studio/src/shell/tests.rs",
