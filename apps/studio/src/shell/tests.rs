@@ -62,6 +62,9 @@ pub(crate) struct Desktop {
     zoom: f32,
     labels: Vec<(String, Pos2)>,
     runs: Vec<(String, TextRuns)>,
+    fills: Vec<(Rect, egui::Color32)>,
+    pub(crate) copied: Option<String>,
+    pub(crate) dots: Vec<(Pos2, egui::Color32)>,
     drop: Option<Arc<File>>,
     target: Option<Texture>,
 }
@@ -110,6 +113,9 @@ impl Desktop {
             zoom: 1.,
             labels: vec![],
             runs: vec![],
+            fills: vec![],
+            copied: None,
+            dots: vec![],
             drop: None,
             target: None,
         }
@@ -134,6 +140,23 @@ impl Desktop {
             .ctx
             .run_ui(input, |ui| self.native.ui(ui, &mut self.frame));
         assert_eq!(output.pixels_per_point, self.dpi);
+        self.copied = output
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            });
+        self.dots.clear();
+        self.fills.clear();
+        for shape in &output.shapes {
+            match &shape.shape {
+                egui::Shape::Circle(c) if c.center.y < 40. => self.dots.push((c.center, c.fill)),
+                egui::Shape::Rect(r) => self.fills.push((r.rect, r.fill)),
+                _ => (),
+            }
+        }
         self.runs = output
             .shapes
             .iter()
@@ -1404,4 +1427,267 @@ pub(super) fn exercise() {
         (host.active, host.reserved, gpu.active, gpu.reserved),
         (0, 0, 0, 0)
     );
+}
+
+impl Desktop {
+    pub(crate) fn main_menu(&mut self) {
+        let p = self.label("Pensieve");
+        self.draw(vec![Event::PointerMoved(p)]);
+        assert!(
+            self.fills
+                .iter()
+                .any(|(r, c)| r.contains(p) && *c == egui::Color32::from_rgb(39, 42, 48))
+        );
+        self.click(p);
+        assert!(egui::Popup::is_any_open(&self.ctx));
+        self.draw(vec![]);
+        let r = self.shell().popup_rect(&self.ctx).unwrap();
+        assert!((r.width() - 220.).abs() < 6., "{r:?}");
+        self.label("ZH");
+    }
+    pub(crate) fn navigate(&mut self, key: Key, expected: &str) {
+        self.press(key, false);
+        let p = self.label(expected);
+        assert!(
+            self.fills
+                .iter()
+                .any(|(r, c)| r.contains(p) && *c == theme::MODE_FILL),
+            "no highlight {expected}"
+        );
+        println!("TOP-01 {key:?} -> {expected} {p:?}");
+    }
+    pub(crate) fn dwell(&mut self, p: Pos2) {
+        self.draw(vec![Event::PointerMoved(p)]);
+        for _ in 0..9 {
+            self.draw(vec![]);
+        }
+    }
+    pub(crate) fn top_item(&mut self, name: &str) {
+        self.main_menu();
+        self.click(self.label(name));
+        self.draw(vec![]);
+    }
+    pub(crate) fn check_reason(&mut self, item: &str, key: &str) {
+        self.dwell(self.label(item));
+        let hint = self.native.app.tr(key);
+        self.label(hint);
+        println!("disabled hover {item} -> {hint}");
+    }
+    pub(crate) fn status(&self, text: &str, rgb: [u8; 3]) {
+        let p = self.label(text);
+        let [r, g, b] = rgb;
+        assert!(
+            self.dots
+                .iter()
+                .any(|(center, c)| center.x < p.x && *c == egui::Color32::from_rgb(r, g, b)),
+            "{text} {:?}",
+            self.dots
+        );
+        println!("TOP-02 {text} {rgb:?} {p:?}");
+    }
+    pub(crate) fn wait_save(&mut self) {
+        let start = std::time::Instant::now();
+        while self.native.app.document.saving.is_some() {
+            assert!(start.elapsed().as_secs() < 30);
+            self.draw(vec![]);
+        }
+        self.draw(vec![]);
+    }
+    pub(crate) fn enter_path(&mut self, path: &Path, button: &str) {
+        self.draw(vec![]);
+        self.draw(vec![]);
+        let edit = self
+            .ctx
+            .read_response(Id::new("studio.project.path"))
+            .unwrap()
+            .rect;
+        self.click(edit.center());
+        self.draw(vec![Event::Text(path.to_str().unwrap().into())]);
+        self.draw(vec![]);
+        self.click(self.label(button));
+        self.draw(vec![]);
+    }
+    pub(crate) fn capsule(&mut self, name: &str) {
+        let p = self.label(name);
+        assert!(p.y < 40., "{name} {p:?}");
+        self.click(p);
+        self.draw(vec![]);
+        assert!(self.shell().popup_rect(&self.ctx).is_some());
+    }
+    pub(crate) fn no_debug(&self) {
+        for (s, _) in &self.runs {
+            for bad in ["Err(", "Os { code:", "Custom { kind:"] {
+                assert!(!s.contains(bad), "{s}");
+            }
+        }
+    }
+    pub(crate) fn save_as_shortcut(&mut self) {
+        let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+        self.draw(
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key: Key::S,
+                    physical_key: Some(Key::S),
+                    pressed,
+                    modifiers,
+                    repeat: false,
+                })
+                .to_vec(),
+        );
+        self.draw(vec![]);
+    }
+    pub(crate) fn scene_fixture(&mut self, root: &Path) {
+        self.size = vec2(959., 640.);
+        self.draw(vec![]);
+        self.drop = Some(fixture(root));
+        self.draw(vec![]);
+        let start = std::time::Instant::now();
+        while self.native.app.viewer.preview().is_none() {
+            assert!(start.elapsed().as_secs() < 20);
+            self.draw(vec![]);
+        }
+        self.sample();
+        self.draw(vec![]);
+        let toast = self.label("Import complete shell.ply · 1 points");
+        assert!(toast.x < 959. && toast.y > 40.);
+        println!("TOP-02 959pt import toast {toast:?} below top bar");
+        self.size = vec2(1440., 900.);
+        self.sample();
+    }
+
+    fn top_gestures(&mut self) {
+        let p = self.sample().center();
+        for info in [false, true] {
+            let show = |d: &mut Self| {
+                if info {
+                    d.capsule("shell.ply")
+                } else {
+                    d.main_menu()
+                }
+            };
+            let camera = self.native.app.input.as_ref().unwrap().camera();
+            let idle = |d: &Self| {
+                let input = d.native.app.input.as_ref().unwrap();
+                assert_eq!(input.capture, None);
+                assert!(!input.flying() && !d.shell().vram.open);
+                assert_eq!(input.camera(), camera);
+                assert!(
+                    !input
+                        .deliveries
+                        .iter()
+                        .any(|x| x.action == Some(Action::ClearSelection))
+                );
+            };
+            show(self);
+            let inside = self.shell().popup_rect(&self.ctx).unwrap().left_top() + vec2(4., 4.);
+            self.click(inside);
+            idle(self);
+            self.press(Key::Escape, false);
+            assert!(!egui::Popup::is_any_open(&self.ctx));
+            idle(self);
+            for outside in [p, self.shell().vram.capsule_rect.unwrap().center()] {
+                show(self);
+                self.click(outside);
+                idle(self);
+                assert!(!egui::Popup::is_any_open(&self.ctx));
+                for button in [PointerButton::Primary, PointerButton::Secondary] {
+                    show(self);
+                    let event = |pos, pressed| Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    self.draw(vec![Event::PointerMoved(outside), event(outside, true)]);
+                    idle(self);
+                    assert!(!egui::Popup::is_any_open(&self.ctx));
+                    self.draw(vec![Event::PointerMoved(p + vec2(51., 25.))]);
+                    idle(self);
+                    self.draw(vec![event(p, false)]);
+                    idle(self);
+                    assert!(self.shell().popup_buttons.is_empty());
+                }
+            }
+            println!(
+                "TOP info={info} inside, Esc, external click + primary/secondary press-move-release viewport/VRAM idle"
+            );
+        }
+        self.check_navigation(p);
+        let vram = self.shell().vram.capsule_rect.unwrap().center();
+        self.click(vram);
+        assert!(self.shell().vram.open);
+        self.press(Key::Escape, false);
+        assert!(!self.shell().vram.open);
+    }
+    pub(crate) fn preferences_and_gestures(&mut self, path: &Path) {
+        use pensieve_studio::preferences::UiPreferences;
+        self.top_gestures();
+        let original = self.native.app.viewer.project().unwrap().clone();
+        let status = self.native.app.project_status();
+        let rect = self.sample();
+        self.drag(rect.left_center(), rect.left_center() + vec2(30., 0.));
+        self.drag(rect.right_center(), rect.right_center() - vec2(36., 0.));
+        let resized = self.sample();
+        let prefs = UiPreferences::load(path).preferences;
+        assert_eq!(prefs.left_panel_width, Some(resized.left()));
+        assert_eq!(prefs.right_panel_width, Some(self.size.x - resized.right()));
+        self.top_item("Reset panel widths");
+        assert_eq!(self.sample(), rect);
+        assert_eq!(self.shell().chrome.layout.widths, [None; 2]);
+        self.top_item("ZH");
+        self.draw(vec![]);
+        for name in ["浏览", "场景", "检查器", "导出", "任务"] {
+            self.label(name);
+        }
+        assert_eq!(UiPreferences::load(path).preferences.language, Language::Zh);
+        self.top_item("EN");
+        self.draw(vec![]);
+        for factor in [90u8, 115, 125, 100] {
+            self.main_menu();
+            self.click(self.label(&format!("{factor}%")));
+            self.zoom = f32::from(factor) / 100.;
+            self.dpi = self.zoom;
+            self.draw(vec![]);
+            self.draw(vec![]);
+            assert_eq!(self.ctx.zoom_factor(), self.zoom);
+            let prefs = UiPreferences::load(path).preferences;
+            assert_eq!(prefs.interface_scale, self.zoom);
+            assert_eq!([prefs.left_panel_width, prefs.right_panel_width], [None; 2]);
+            let fresh = egui::Context::default();
+            self.native.app.load_preferences(path.to_owned(), &fresh);
+            fresh
+                .run_ui(Default::default(), |_| {})
+                .textures_delta
+                .clear();
+            assert_eq!(fresh.zoom_factor(), self.zoom);
+        }
+        assert_eq!(self.native.app.project_status(), status);
+        assert_eq!(self.native.app.viewer.project(), Some(&original));
+        let d = self.native.app.input.as_ref().unwrap();
+        assert!(!d.context.can_undo && !d.context.can_redo);
+        println!(
+            "TOP-01 widths {resized:?} -> {rect:?} cleared, ZH/EN, zoom 90/115/125/100 persisted + reloaded, unchanged graph/status/history"
+        );
+    }
+}
+
+pub(crate) fn exercise_top(check: impl FnOnce(&mut Desktop, &Path)) {
+    let source = pollster::block_on(Source::request(Backends::METAL)).unwrap();
+    let h = pollster::block_on(source.open()).unwrap();
+    assert_eq!(h.adapter().get_info().backend, Backend::Metal);
+    println!(
+        "TOP-01 Native<Studio> {} Metal",
+        h.adapter().get_info().name
+    );
+    let mut d = Desktop::new(h.clone());
+    let root = tempfile::tempdir().unwrap();
+    d.native
+        .app
+        .load_preferences(root.path().join("ui.json"), &d.ctx);
+    d.size = vec2(1440., 900.);
+    d.draw(vec![]);
+    d.draw(vec![]);
+    check(&mut d, root.path());
+    drop(d);
+    h.wait(None).unwrap();
 }

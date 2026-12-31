@@ -250,6 +250,23 @@ pub fn preference_path(config_dir: &Path) -> PathBuf {
     config_dir.join("pensieve-ui.json")
 }
 
+/// Use a user configuration directory even when Studio starts in a project.
+pub fn user_preferences() -> Option<PathBuf> {
+    let home = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let base = if cfg!(target_os = "macos") {
+        home("HOME")?.join("Library/Application Support")
+    } else if cfg!(windows) {
+        home("APPDATA")?
+    } else {
+        home("XDG_CONFIG_HOME").or_else(|| home("HOME").map(|p| p.join(".config")))?
+    };
+    Some(preference_path(&base.join("Pensieve")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
