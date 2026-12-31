@@ -2155,10 +2155,15 @@ impl Studio {
                         Err(scene_bridge::SceneBridgeError::InvalidName) => {
                             self.notice = Some(self.tr("scene.rename_invalid").to_owned());
                         }
-                        Err(scene_bridge::SceneBridgeError::ProtectedNode(_)) => {
-                            self.notice = Some(self.tr("scene.rename_protected").to_owned());
+                        Err(error) => {
+                            // A rejected draft must not submit again on the next lost-focus frame.
+                            self.shell.cancel_rename();
+                            if matches!(error, scene_bridge::SceneBridgeError::ProtectedNode(_)) {
+                                self.notice = Some(self.tr("scene.rename_protected").to_owned());
+                            } else {
+                                self.scene_error(error);
+                            }
                         }
-                        Err(error) => self.scene_error(error),
                     }
                 }
                 SceneAction::RenameCancel(_) => self.shell.cancel_rename(),

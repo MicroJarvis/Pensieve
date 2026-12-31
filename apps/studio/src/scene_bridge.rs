@@ -246,17 +246,18 @@ impl SceneBridge {
             .or(Some(SCENE_ROOT)))
     }
 
-    fn next_group_name(project: &Project) -> String {
+    fn next_group_name(state: &SceneState) -> String {
         let mut next = 0_u64;
-        for node in project.nodes().values() {
-            let Some(number) = node.name.strip_prefix("Group ") else {
+        let originals = state.project.nodes().values().map(|node| &node.name);
+        for name in originals.chain(state.names.values()) {
+            let Some(number) = name.strip_prefix("Group ") else {
                 continue;
             };
             if let Ok(number) = number.parse::<u64>() {
                 next = next.max(number);
             }
         }
-        format!("Group {}", next + 1)
+        format!("Group {}", u128::from(next) + 1)
     }
 
     pub fn new_group(&mut self, viewer: &mut Viewer) -> Result<SceneNodeId, SceneBridgeError> {
@@ -269,7 +270,7 @@ impl SceneBridge {
                 .add_node(
                     id,
                     SceneNode {
-                        name: Self::next_group_name(&state.project),
+                        name: Self::next_group_name(state),
                         parent,
                         kind: NodeKind::Group,
                     },

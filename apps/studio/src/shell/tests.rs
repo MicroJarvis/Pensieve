@@ -65,6 +65,7 @@ pub(crate) struct Desktop {
     fills: Vec<(Rect, egui::Color32)>,
     pub(crate) copied: Option<String>,
     pub(crate) dots: Vec<(Pos2, egui::Color32)>,
+    pub(crate) lines: Vec<([Pos2; 2], egui::Stroke)>,
     drop: Option<Arc<File>>,
     target: Option<Texture>,
 }
@@ -116,6 +117,7 @@ impl Desktop {
             fills: vec![],
             copied: None,
             dots: vec![],
+            lines: vec![],
             drop: None,
             target: None,
         }
@@ -149,9 +151,11 @@ impl Desktop {
                 _ => None,
             });
         self.dots.clear();
+        self.lines.clear();
         self.fills.clear();
         for shape in &output.shapes {
             match &shape.shape {
+                egui::Shape::LineSegment { points, stroke } => self.lines.push((*points, *stroke)),
                 egui::Shape::Circle(c) if c.center.y < 40. => self.dots.push((c.center, c.fill)),
                 egui::Shape::Rect(r) => self.fills.push((r.rect, r.fill)),
                 _ => (),

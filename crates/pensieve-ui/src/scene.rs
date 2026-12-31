@@ -453,12 +453,11 @@ pub fn scene_tree(
                 {
                     let group = row.node.kind == NodeKind::Group
                         && (pos.y - response.rect.center().y).abs() < response.rect.height() * 0.32;
-                    let Some(parent) = (if group { Some(row.id) } else { row.node.parent }) else {
-                        return;
-                    };
+                    let parent = if group { Some(row.id) } else { row.node.parent };
                     let invalid = dragged == row.id
-                        || dragged == parent
-                        || is_descendant(viewer, dragged, parent);
+                        || parent.is_none_or(|parent| {
+                            dragged == parent || is_descendant(viewer, dragged, parent)
+                        });
                     let color = if invalid {
                         egui::Color32::from_rgb(239, 68, 68)
                     } else {
@@ -487,7 +486,10 @@ pub fn scene_tree(
                             stroke,
                         );
                     }
-                    if !invalid && ui.input(|i| i.pointer.primary_released()) {
+                    if !invalid
+                        && let Some(parent) = parent
+                        && ui.input(|i| i.pointer.primary_released())
+                    {
                         let index = if group {
                             usize::MAX
                         } else {
@@ -570,6 +572,7 @@ pub fn scene_tree(
     ui.horizontal(|ui| {
         if ui
             .add_enabled(!read_only, Button::new(text("scene.add_group", language)))
+            .on_disabled_hover_text(text("project.readonly_hint", language))
             .on_hover_text(text("dock.add_group_hint", language))
             .clicked()
         {
@@ -577,6 +580,7 @@ pub fn scene_tree(
         }
         if ui
             .add_enabled(!read_only, Button::new(text("scene.import", language)))
+            .on_disabled_hover_text(text("project.readonly_hint", language))
             .on_hover_text(text("scene.menu.import_model_hint", language))
             .clicked()
         {
@@ -634,7 +638,9 @@ fn node_menu(
         menu_enabled(MenuAction::MergeSelected, read_only, merge_available),
         Button::new(text("scene.menu.merge_selected", language)),
     );
-    let merge = if merge_available {
+    let merge = if read_only {
+        merge.on_disabled_hover_text(text("project.readonly_hint", language))
+    } else if merge_available {
         merge
     } else {
         merge.on_disabled_hover_text(text("scene.menu.merge_hint", language))
@@ -659,13 +665,15 @@ fn node_menu(
         actions,
         MenuAction::ImportModel,
     );
-    let delete = menu.add_enabled(
-        menu_enabled(MenuAction::Delete, read_only, merge_available),
-        Button::new(
-            RichText::new(text("scene.menu.delete", language))
-                .color(egui::Color32::from_rgb(252, 165, 165)),
-        ),
-    );
+    let delete = menu
+        .add_enabled(
+            menu_enabled(MenuAction::Delete, read_only, merge_available),
+            Button::new(
+                RichText::new(text("scene.menu.delete", language))
+                    .color(egui::Color32::from_rgb(252, 165, 165)),
+            ),
+        )
+        .on_disabled_hover_text(text("project.readonly_hint", language));
     if delete.clicked() {
         actions.push(SceneAction::Menu(MenuAction::Delete));
         menu.close();
@@ -716,7 +724,9 @@ fn menu_item(
     actions: &mut Vec<SceneAction>,
     action: MenuAction,
 ) {
-    let response = menu.add_enabled(enabled, Button::new(text(key, language)));
+    let response = menu
+        .add_enabled(enabled, Button::new(text(key, language)))
+        .on_disabled_hover_text(text("project.readonly_hint", language));
     if response.clicked() {
         actions.push(SceneAction::Menu(action));
         menu.close();

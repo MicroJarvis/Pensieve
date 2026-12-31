@@ -1066,9 +1066,12 @@ impl Studio {
                             egui::Checkbox::new(&mut visible, self.tr("scene.visible")),
                         )
                         .changed()
-                    && let Err(e) = self.viewer.set_visible(visible)
+                    && let Some(id) = self.viewer.preview()
+                    && let Err(error) =
+                        self.scene_bridge
+                            .set_visibility(&mut self.viewer, id, visible)
                 {
-                    self.error = Some(e.to_string());
+                    self.scene_error(error);
                 }
                 let axes = self.tr("menu.axes");
                 ui.checkbox(&mut self.guides, axes);

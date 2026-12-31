@@ -471,6 +471,180 @@ fn c4_native_scene_transactions() {
         );
         assert_eq!(state(&d.native.app), stable);
         println!("C4 native training entry for photo and video, unsupported input rejected");
+        // Keep a populated redo branch and a clean save point across rejected edits.
+        d.native.app.notice = None;
+        d.draw(vec![]);
+        d.click(d.label(group));
+        d.draw(vec![]);
+        let saved = state(&d.native.app);
+        assert!(!saved.3 && saved.2 > 0);
+        d.press(Key::F2, false);
+        d.draw(vec![]);
+        d.draw(vec![Event::Text("ShouldNotCommit".into())]);
+        assert_eq!(d.native.app.scene_draft(), Some("ShouldNotCommit"));
+        d.native.app.scene_bridge.fail_next_publish_for_tests();
+        d.press(Key::Enter, false);
+        for frame in 0..=8 {
+            if frame > 0 {
+                d.draw(vec![]);
+            }
+            assert_eq!(state(&d.native.app), saved, "rejected rename frame {frame}");
+            assert_eq!(
+                d.native.app.notice.as_deref(),
+                Some("scene transaction publish was rejected")
+            );
+            assert_eq!(
+                d.native.app.scene_draft(),
+                None,
+                "rejected rename frame {frame}"
+            );
+        }
+        d.label(group);
+        d.snapshot("r2-rejected-rename");
+        println!(
+            "R2 rename rejected, 8 idle frames clean, name={group}, cursor={}, redo={}",
+            saved.1, saved.2
+        );
+
+        // The inspector modifies the preview instance, including when a group is selected.
+        d.native.app.notice = None;
+        d.draw(vec![]);
+        assert_eq!(d.native.app.viewer.visible(), Some(true));
+        d.native.app.scene_bridge.fail_next_publish_for_tests();
+        d.click(d.label("Visible"));
+        d.draw(vec![]);
+        assert_eq!(
+            d.native.app.notice.as_deref(),
+            Some("scene transaction publish was rejected")
+        );
+        assert_eq!(state(&d.native.app), saved);
+        d.click(d.label("Visible"));
+        d.draw(vec![]);
+        let hidden = state(&d.native.app);
+        assert_eq!(d.native.app.viewer.visible(), Some(false));
+        assert!(hidden.3 && hidden.1 == saved.1 + 1 && hidden.2 == 0);
+        d.press(Key::Z, true);
+        d.draw(vec![]);
+        assert_eq!(state(&d.native.app), saved);
+        d.draw(redo());
+        d.draw(vec![]);
+        assert_eq!(state(&d.native.app), hidden);
+        d.press(Key::Z, true);
+        d.draw(vec![]);
+        assert_eq!(state(&d.native.app), saved);
+        println!("R2 inspector Visible atomic failure, one undo and redo");
+        // The root has no parent for either insertion edge. Inspect the frame's
+        // actual paint stroke and make sure the menu still opens after release.
+        for (dy, capture) in [(-10., "r2-root-top"), (10., "r2-root-bottom")] {
+            let start = d.label(model);
+            let root = d.label("#1  Models");
+            let edge = root + vec2(0., dy);
+            let before = state(&d.native.app);
+            d.draw(vec![Event::PointerMoved(start), button(start, true)]);
+            d.draw(vec![Event::PointerMoved(edge)]);
+            d.label("Move: shell.ply");
+            assert!(
+                d.lines.iter().any(|([a, b], stroke)| {
+                    stroke.color == eframe::egui::Color32::from_rgb(239, 68, 68)
+                        && stroke.width == 2.
+                        && a.y == b.y
+                        && a.x < edge.x
+                        && edge.x < b.x
+                        && (a.y - edge.y).abs() < 5.
+                }),
+                "{capture} missing 2px forbidden stroke"
+            );
+            d.snapshot(capture);
+            d.draw(vec![button(edge, false)]);
+            d.draw(vec![]);
+            assert_eq!(state(&d.native.app), before);
+            d.open_menu(d.label("#1  Models"));
+            d.item("Focus");
+            d.press(Key::Escape, false);
+            d.draw(vec![]);
+            println!("R2 {capture} #EF4444 2px, no commit, context menu available");
+        }
+
+        for language in [Language::En, Language::Zh] {
+            d.language(language);
+            let tr = |key| i18n::text(key, language).unwrap();
+            let hint = tr("project.readonly_hint");
+            let need_models = tr("scene.menu.merge_hint");
+            d.click(d.label(model));
+            d.draw(vec![]);
+            d.open_menu(d.label(model));
+            d.dwell(d.item(tr("scene.menu.merge_selected")));
+            assert!(d.has(need_models) && !d.has(hint));
+            d.press(Key::Escape, false);
+            d.draw(vec![]);
+            d.native.app.input.as_mut().unwrap().context.read_only = true;
+            d.draw(vec![]);
+            for key in ["scene.add_group", "scene.import"] {
+                d.dwell(d.label(tr(key)));
+                assert!(d.has(hint), "{language:?} {key}");
+            }
+            d.snapshot(&format!("r2-{language:?}-footer"));
+            d.open_menu(d.label(model));
+            for key in [
+                "scene.menu.new_group",
+                "scene.menu.duplicate",
+                "scene.menu.rename",
+                "scene.menu.import_model",
+                "scene.menu.delete",
+                "scene.menu.merge_selected",
+            ] {
+                d.dwell(d.item(tr(key)));
+                assert!(d.has(hint) && !d.has(need_models), "{language:?} {key}");
+            }
+            d.snapshot(&format!("r2-{language:?}-menu"));
+            d.press(Key::Escape, false);
+            d.draw(vec![]);
+            d.open_menu(eframe::egui::pos2(20., 580.));
+            for key in ["scene.menu.new_group", "scene.menu.import_model"] {
+                d.dwell(d.item(tr(key)));
+                assert!(d.has(hint), "blank {language:?} {key}");
+            }
+            d.press(Key::Escape, false);
+            d.draw(vec![]);
+            d.click(d.label(model));
+            d.click_with(d.label(second), Modifiers::COMMAND);
+            for read_only in [true, false] {
+                d.native.app.input.as_mut().unwrap().context.read_only = read_only;
+                d.draw(vec![]);
+                d.open_menu(d.label(model));
+                d.dwell(d.item(tr("scene.menu.merge_selected")));
+                assert_eq!(d.has(hint), read_only);
+                assert!(!d.has(need_models));
+                d.press(Key::Escape, false);
+                d.draw(vec![]);
+            }
+            println!(
+                "R2 {language:?} footer, blank and node menus, Delete and Merge priority verified"
+            );
+        }
+        d.language(Language::En);
+        d.click(d.label(group));
+        d.draw(vec![]);
+        let before = state(&d.native.app);
+        d.press(Key::F2, false);
+        d.draw(vec![]);
+        d.draw(vec![Event::Text("   ".into())]);
+        d.press(Key::Enter, false);
+        d.draw(vec![]);
+        d.draw(vec![]);
+        assert_eq!(d.native.app.scene_draft(), Some("   "));
+        assert_eq!(state(&d.native.app), before);
+        d.draw(vec![Event::Text("Group 2".into())]);
+        d.press(Key::Enter, false);
+        d.draw(vec![]);
+        d.label("#4  Group 2");
+        assert_eq!(d.native.app.scene_bridge.cursor(), before.1 + 1);
+        d.click(d.label("+ New group"));
+        d.draw(vec![]);
+        assert_eq!(d.native.app.scene_draft(), Some("Group 3"));
+        assert_eq!(d.native.app.scene_bridge.cursor(), before.1 + 2);
+        d.snapshot("r2-group-number");
+        println!("R2 invalid draft corrected to Group 2, next draft Group 3");
     });
     let (host, gpu) = ledgers.unwrap();
     let host = host.snapshot();
