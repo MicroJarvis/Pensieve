@@ -370,8 +370,8 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
 all = "f9acc29603d76358a2c87df06bb16bf242cc170759ed35f8360d81e756af4e1b"
-test = "1c909e72637b97603e131c3d9b7bdad845e384957540bc8908ab74d26666456d"
-clippy = "1c909e72637b97603e131c3d9b7bdad845e384957540bc8908ab74d26666456d"
+test = "f9acc29603d76358a2c87df06bb16bf242cc170759ed35f8360d81e756af4e1b"
+clippy = "f9acc29603d76358a2c87df06bb16bf242cc170759ed35f8360d81e756af4e1b"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.
