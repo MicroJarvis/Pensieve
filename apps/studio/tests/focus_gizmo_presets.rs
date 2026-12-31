@@ -69,6 +69,72 @@ fn hud_focus_double_click_and_axis_click_are_consumed() {
 }
 
 #[test]
+fn hud_focus_rect_avoids_floating_card_and_axis_hover_has_one_ring() {
+    let ctx = egui::Context::default();
+    let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(959., 640.));
+    let floating = Rect::from_min_size(Pos2::new(752., 575.), Vec2::new(195., 56.));
+    let mut hud = Hud::default();
+    let mut output = ctx.run_ui(RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        hud.show_with_focus(
+            &painter,
+            viewport,
+            Navigation::default(),
+            true,
+            true,
+            Some(floating),
+            false,
+            false,
+            Language::En,
+        );
+    });
+    output.textures_delta.clear();
+    let focus = hud.rects()[1].unwrap();
+    assert!(!focus.intersects(floating));
+    assert!(focus.left() >= viewport.left() + 8.);
+    assert!(focus.right() <= viewport.right() - 8.);
+    let axis_center = hud.rects()[0].unwrap().center();
+    hud.capture(&[Event::PointerMoved(axis_center)], 0.3);
+    let mut output = ctx.run_ui(RawInput::default(), |ctx| {
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        hud.show_with_focus(
+            &painter,
+            viewport,
+            Navigation::default(),
+            true,
+            true,
+            Some(floating),
+            false,
+            false,
+            Language::En,
+        );
+    });
+    let rings = output
+        .shapes
+        .iter()
+        .filter(|shape| {
+            matches!(
+                &shape.shape,
+                egui::Shape::Circle(circle) if circle.stroke.color == egui::Color32::WHITE
+            )
+        })
+        .count();
+    assert_eq!(rings, 1);
+    output.textures_delta.clear();
+}
+
+#[test]
+fn axis_preset_same_axis_click_flips_to_the_opposite_end() {
+    let home = Navigation::default();
+    let positive_z = AxisPreset::PositiveZ.target(home);
+    let second_positive_z = AxisPreset::PositiveZ.target(positive_z);
+    assert_eq!(second_positive_z, home);
+    let positive_x = AxisPreset::PositiveX.target(home);
+    let second_positive_x = AxisPreset::PositiveX.target(positive_x);
+    assert_eq!(second_positive_x, AxisPreset::NegativeX.target(home));
+}
+
+#[test]
 fn hud_keyboard_focus_and_catalog_are_bilingual() {
     let mut hud = Hud::default();
     hud.capture_keys(&[key(Key::F), key(Key::Home)]);

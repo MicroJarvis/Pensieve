@@ -937,6 +937,7 @@ impl eframe::App for Studio {
             }
             self.fit_after_load = false;
         }
+        let fit_bounds = self.focus_bounds(None);
         if let Some(dispatch) = &mut self.input {
             let covered = self.actions.is_some()
                 || self.editor.is_some()
@@ -971,9 +972,17 @@ impl eframe::App for Studio {
                 let camera_commands = dispatch.take_camera_commands();
                 for (command, from, target) in camera_commands {
                     match command {
-                        pensieve_ui::commands::Command::Fit
-                        | pensieve_ui::commands::Command::Home => {
+                        pensieve_ui::commands::Command::Fit => {
+                            let target = fit_bounds
+                                .0
+                                .map(|target_bounds| {
+                                    from.focused_arrays(Some(target_bounds), fit_bounds.1)
+                                })
+                                .unwrap_or(from);
                             dispatch.set_camera_from(from, target);
+                        }
+                        pensieve_ui::commands::Command::Home => {
+                            dispatch.set_camera_from(from, target)
                         }
                         _ => {}
                     }
@@ -1563,11 +1572,11 @@ impl Studio {
                     displayed.navigation(),
                     self.viewer.preview().is_some(),
                     self.focus_bounds(None).0.is_some(),
+                    self.floating_rect(),
                     inspect,
                     clean,
                     self.preferences.language,
                 );
-                self.hud.avoid_focus_rect(self.floating_rect(), rect);
             }
             (rect, image, Some(frame))
         } else {
@@ -1698,7 +1707,7 @@ impl Studio {
                         Ok(None) => (),
                         Ok(Some(menu)) => match menu {
                             MenuAction::Focus => {
-                                self.focus_scene_node(self.targets.active());
+                                self.focus_scene_node(None);
                             }
                             MenuAction::NewGroup => {
                                 if let Err(error) = self.viewer.add_group() {

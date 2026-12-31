@@ -186,6 +186,7 @@ impl Hud {
             navigation,
             scene_present,
             scene_present,
+            None,
             inspect,
             clean,
             language,
@@ -200,6 +201,7 @@ impl Hud {
         navigation: Navigation,
         scene_present: bool,
         focus_enabled: bool,
+        avoid: Option<Rect>,
         inspect: bool,
         clean: bool,
         language: Language,
@@ -233,6 +235,13 @@ impl Hud {
             .collect::<Vec<_>>()
             .try_into()
             .unwrap_or_default();
+        let hovered_axis = self.pointer.and_then(|pointer| {
+            self.axis_points
+                .iter()
+                .filter(|(point, _, _)| point.distance(pointer) <= 13.)
+                .max_by(|(_, _, a), (_, _, b)| a.total_cmp(b))
+                .map(|(_, preset, _)| *preset)
+        });
         let hover = self.pointer.is_some_and(|p| axis.contains(p));
         painter.circle_filled(
             axis.center(),
@@ -254,13 +263,10 @@ impl Hud {
                 _ => [160, 170, 185],
             };
             let near = depth >= 0.;
-            let radius = if self.pointer.is_some_and(|p| p.distance(point) < 13.) {
-                7.5
-            } else {
-                6.5
-            };
+            let hovered = hovered_axis == Some(preset);
+            let radius = if hovered { 7.5 } else { 6.5 };
             let alpha = if near { 245 } else { 105 };
-            if self.pointer.is_some_and(|p| p.distance(point) < 13.) {
+            if hovered {
                 painter.circle_stroke(point, radius + 4., Stroke::new(2., Color32::WHITE));
             }
             painter.circle_filled(
@@ -333,13 +339,37 @@ impl Hud {
         }
 
         let focus_width = 136.;
-        let focus = Rect::from_min_size(
+        let mut focus = Rect::from_min_size(
             Pos2::new(
                 viewport.right() - 12. - focus_width,
                 viewport.bottom() - 12. - 30.,
             ),
             Vec2::new(focus_width, 30.),
         );
+        if let Some(avoid) = avoid.filter(|rect| rect.is_positive())
+            && focus.intersects(avoid)
+        {
+            let max_left = (viewport.right() - 8. - focus.width()).max(viewport.left() + 8.);
+            let candidate = Rect::from_min_size(
+                Pos2::new(
+                    (avoid.left() - 8. - focus.width()).clamp(viewport.left() + 8., max_left),
+                    focus.top(),
+                ),
+                focus.size(),
+            );
+            focus = if !candidate.intersects(avoid) {
+                candidate
+            } else {
+                let max_top = (viewport.bottom() - 8. - focus.height()).max(viewport.top() + 8.);
+                Rect::from_min_size(
+                    Pos2::new(
+                        focus.left().clamp(viewport.left() + 8., max_left),
+                        (avoid.top() - 8. - focus.height()).clamp(viewport.top() + 8., max_top),
+                    ),
+                    focus.size(),
+                )
+            };
+        }
         self.focus_rect = Some(focus);
         let focus_alpha = if focus_enabled { 235 } else { 120 };
         painter.rect_filled(
@@ -366,35 +396,6 @@ impl Hud {
         );
     }
 
-    pub fn avoid_focus_rect(&mut self, avoid: Option<Rect>, viewport: Rect) {
-        let Some(avoid) = avoid else {
-            return;
-        };
-        let Some(current) = self.focus_rect else {
-            return;
-        };
-        if !current.intersects(avoid) {
-            return;
-        }
-        let width = current.width();
-        let candidate = Rect::from_min_size(
-            Pos2::new(
-                (avoid.left() - 8. - width).max(viewport.left() + 8.),
-                current.top(),
-            ),
-            Vec2::new(width, current.height()),
-        );
-        if !candidate.intersects(avoid) {
-            self.focus_rect = Some(candidate);
-        } else {
-            let top = (avoid.top() - 8. - current.height()).max(viewport.top() + 8.);
-            self.focus_rect = Some(Rect::from_min_size(
-                Pos2::new(current.left(), top),
-                Vec2::new(width, current.height()),
-            ));
-        }
-    }
-
     fn inspect_preset(&self, pos: Pos2) -> AxisPreset {
         let rect = self.inspect_rect.unwrap_or(Rect::NOTHING);
         let index =
@@ -410,14 +411,54 @@ impl Hud {
 
 impl AxisPreset {
     pub fn target(self, current: Navigation) -> Navigation {
-        let mut target = current;
+        let target = self.with_angles(current);
+        if matches!(
+            self,
+            Self::PositiveX
+                | Self::NegativeX
+                | Self::PositiveY
+                | Self::NegativeY
+                | Self::PositiveZ
+                | Self::NegativeZ
+        ) && current
+            .axis_endpoints()
+            .into_iter()
+            .zip(target.axis_endpoints())
+            .map(|(left, right)| {
+                left.into_iter()
+                    .zip(right)
+                    .map(|(a, b)| (a - b).abs())
+                    .sum::<f32>()
+            })
+            .sum::<f32>()
+            < 1e-4
+        {
+            self.opposite().with_angles(current)
+        } else {
+            target
+        }
+    }
+
+    fn opposite(self) -> Self {
+        match self {
+            Self::PositiveX => Self::NegativeX,
+            Self::NegativeX => Self::PositiveX,
+            Self::PositiveY => Self::NegativeY,
+            Self::NegativeY => Self::PositiveY,
+            Self::PositiveZ => Self::NegativeZ,
+            Self::NegativeZ => Self::PositiveZ,
+            other => other,
+        }
+    }
+
+    fn with_angles(self, mut target: Navigation) -> Navigation {
         match self {
             Self::PositiveX => target.set_angles(-std::f64::consts::FRAC_PI_2, 0.),
             Self::NegativeX => target.set_angles(std::f64::consts::FRAC_PI_2, 0.),
             Self::PositiveY => target.set_angles(0., std::f64::consts::FRAC_PI_2),
             Self::NegativeY => target.set_angles(0., -std::f64::consts::FRAC_PI_2),
-            Self::PositiveZ => target.set_angles(0., 0.),
-            Self::NegativeZ => target.set_angles(std::f64::consts::PI, 0.),
+            Self::PositiveZ => target.set_angles(std::f64::consts::PI, 0.),
+            Self::NegativeZ => target.set_angles(0., 0.),
             Self::Front => target.set_angles(0., 0.),
             Self::Top => target.set_angles(0., std::f64::consts::FRAC_PI_2),
             Self::Right => target.set_angles(-std::f64::consts::FRAC_PI_2, 0.),

@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "8debf5bb0c4bc5111556a2cc4a2e7ad6c0a03175ae52cd5486563a0567de8669"
+inputs_sha256 = "45a718d9ab99da44c095c6299641039bff3253ae9b68afdfc18d78c9bbf5835a"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -405,13 +405,11 @@ source_inputs = [
   "crates/pensieve-ui/src/hud.rs",
   "crates/pensieve-ui/src/lib.rs",
   "crates/pensieve-ui/src/i18n.rs",
-  "apps/studio/src/targets.rs",
   "apps/studio/src/app.rs",
   "apps/studio/tests/focus_gizmo_presets.rs",
   "docs/build-admission.toml",
 ]
 tests = [
-  "pensieve-viewport tests::focus_bounds_degenerate_and_clamped_distance_are_deterministic",
   "pensieve-studio focus_gizmo_presets::focus_bounds_degenerate_and_clamped_distance_are_deterministic",
   "pensieve-studio focus_gizmo_presets::hud_focus_double_click_and_axis_click_are_consumed",
   "pensieve-studio focus_gizmo_presets::hud_keyboard_focus_and_catalog_are_bilingual",
@@ -445,7 +443,6 @@ source_inputs = [
 ]
 tests = [
   "pensieve-viewport navigation::tests::focus_bounds_uses_center_and_half_meter_degenerate_radius",
-  "pensieve-viewport tests::focus_bounds_degenerate_and_clamped_distance_are_deterministic",
   "pensieve-studio focus_gizmo_presets::focus_bounds_degenerate_and_clamped_distance_are_deterministic",
   "pensieve-studio focus_gizmo_presets::hud_focus_double_click_and_axis_click_are_consumed",
   "pensieve-studio focus_gizmo_presets::hud_keyboard_focus_and_catalog_are_bilingual",
@@ -462,6 +459,31 @@ metal = [
 ]
 focus_transition = "180ms smooth transition owned by input::Dispatcher; Fit/Home/F/Focus and axis presets write one camera source, with pointer/scroll/fly interruption preserving the current sample"
 world_bounds = "selected instance or Group subtree first, otherwise visible scene; instance local matrices are applied before target and scene AABBs are normalized"
+
+# UI-P1-D2 R3 (#225): Fit and context Focus consume world bounds, axis presets
+# flip on a same-axis repeat, and Focus HUD layout is resolved before drawing.
+[ui_p1_d2_r3]
+base_commit = "d4769cdb3cdfb03b8c202b59ace5bab3ed1a538b"
+branch = "ui-p1-d2-focus-gizmo-presets"
+spec = ["VP-03", "VP-04", "VP-11", "VP-23", "R3"]
+source_inputs = [
+  "apps/studio/src/app.rs",
+  "crates/pensieve-ui/src/hud.rs",
+  "apps/studio/tests/focus_gizmo_presets.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio focus_gizmo_presets::hud_focus_rect_avoids_floating_card_and_axis_hover_has_one_ring",
+  "pensieve-studio focus_gizmo_presets::axis_preset_same_axis_click_flips_to_the_opposite_end",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+  "pensieve-studio focus_gizmo_presets::hud_focus_double_click_and_axis_click_are_consumed",
+]
+metal = [
+  "pensieve-studio metal::replacement_cases_headless_metal",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+]
+focus_transition = "Fit resolves selected or visible world bounds before Dispatcher transition, Menu Focus uses all selected nodes, Home remains default, and HUD focus avoidance is a single pre-draw geometry calculation"
+axis_presets = "PositiveZ=(PI,0), NegativeZ=(0,0), same-axis endpoint repeats flip to the opposite endpoint, and depth ties select one hovered ring"
 
 # UI-P1-D3 (#226): orthographic projection parity for viewport and Brush,
 # including the real headless Metal replacement case and CPU/GPU ledger closure.
