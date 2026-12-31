@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "ed2433feb84edcc078e2e86e769a1fbedf5544e59e453aadd70c8d96e9fb641f"
+inputs_sha256 = "d24eb4ba05efee4e4e3aa3ecd37264a1cbee1ea5fd61c7c9e3757d01fc3ec38b"
 
 
 # UI-P1-A6 (#205), item 589. Existing native device and local fixtures only.
@@ -193,9 +193,7 @@ source_inputs = [
   "docs/build-admission.toml",
 ]
 tests = [
-  "pensieve-studio exit_workbench_guard::clean_close_request_passes_without_guard_modal",
-  "pensieve-studio exit_workbench_guard::dirty_close_is_stable_for_the_next_frame_and_esc_cancels",
-  "pensieve-studio app::shell::tests::exit_guard_modal_is_stable_across_native_metal_frames",
+  "pensieve-studio exit_workbench_guard::native_metal_close_guard_covers_clean_and_dirty_frames",
   "pensieve-ui exit::tests::clean_requests_pass_through_and_blocked_requests_remain_pending",
   "pensieve-ui exit::tests::active_task_blocks_even_when_clean",
   "pensieve-ui exit::tests::catalog_has_complete_exit_copy",

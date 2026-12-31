@@ -1694,29 +1694,3 @@ pub(crate) fn exercise_top(check: impl FnOnce(&mut Desktop, &Path)) {
     drop(d);
     h.wait(None).unwrap();
 }
-
-#[test]
-fn exit_guard_modal_is_stable_across_native_metal_frames() {
-    exercise_top(|d, _| {
-        d.native
-            .app
-            .exit_guard
-            .request(pensieve_ui::exit::ExitIntent::CloseWindow, true, true);
-        d.draw(vec![]);
-        d.draw(vec![]);
-        for label in [
-            "Leave workbench",
-            "Save and leave",
-            "Discard and leave",
-            "Cancel",
-        ] {
-            assert!(
-                d.labels.iter().any(|(text, _)| text.contains(label)),
-                "missing {label}"
-            );
-        }
-        println!(
-            "DLG-18 Metal Native<Studio> frames N/N+1 stable bilingual guard with three actions"
-        );
-    });
-}

@@ -71,7 +71,7 @@ impl FrameHarness {
 }
 
 #[test]
-fn clean_close_request_passes_without_guard_modal() {
+fn native_metal_close_guard_covers_clean_and_dirty_frames() {
     let mut h = FrameHarness::new();
     let output = h.draw(&[], &[egui::ViewportEvent::Close]);
     let commands = output
@@ -83,11 +83,6 @@ fn clean_close_request_passes_without_guard_modal() {
     assert!(!commands.contains(&egui::ViewportCommand::CancelClose));
     assert!(h.studio.exit_guard.pending().is_none());
     println!("Metal Native<Studio> frame 1 clean close: no guard modal, no CancelClose");
-}
-
-#[test]
-fn dirty_close_is_stable_for_the_next_frame_and_esc_cancels() {
-    let mut h = FrameHarness::new();
     h.studio
         .exit_guard
         .request(pensieve_ui::exit::ExitIntent::CloseWindow, true, false);
@@ -95,6 +90,25 @@ fn dirty_close_is_stable_for_the_next_frame_and_esc_cancels() {
     let second = h.draw(&[], &[]);
     assert!(!first.shapes.is_empty());
     assert!(!second.shapes.is_empty());
+    let labels = second
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for label in [
+        "Leave workbench",
+        "Save and leave",
+        "Discard and leave",
+        "Cancel",
+    ] {
+        assert!(
+            labels.iter().any(|text| text.contains(label)),
+            "missing {label} in {labels:?}"
+        );
+    }
     assert!(h.studio.exit_guard.pending().is_some());
     let _ = h.draw(
         &[egui::Event::Key {
