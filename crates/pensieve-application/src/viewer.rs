@@ -85,8 +85,40 @@ impl Viewer {
         self.selected
     }
 
+    /// Clear the edit target without changing scene data or the preview camera.
+    pub fn clear_selected(&mut self) {
+        self.selected = None;
+    }
+
     pub fn preview(&self) -> Option<SceneNodeId> {
         self.preview
+    }
+
+    /// Preflight the complete deletion against a copy of the scene graph.
+    /// A fixed node or an unselected child must not leave a partial edit.
+    pub fn remove_selected(&mut self, ids: &BTreeSet<SceneNodeId>) -> Result<(), AssetError> {
+        for &id in ids {
+            self.node(id)?;
+            if matches!(id, ROOT | IMPORTS) {
+                return Err(AssetError::Upload("system group is fixed".into()));
+            }
+        }
+        if let Some(mut graph) = self.project().cloned() {
+            let order: Vec<_> = self
+                .rows()
+                .into_iter()
+                .rev()
+                .map(|row| row.id)
+                .filter(|id| ids.contains(id))
+                .collect();
+            for &id in &order {
+                graph.remove_node(id)?;
+            }
+            for id in order {
+                self.remove(id)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn activate(&mut self, version: PointVersion) -> Result<(), AssetError> {
@@ -138,7 +170,7 @@ impl Viewer {
     // IDs are monotonic across deletion. Insert into the selected group or
     // alongside the selected model.
     fn insertion(&self, project: &Project) -> (SceneNodeId, SceneNodeId) {
-        let selected = self.selected.expect("active scene has a selection");
+        let selected = self.selected.unwrap_or(ROOT);
         let node = &project.nodes()[&selected];
         let parent = if node.kind == NodeKind::Group {
             selected

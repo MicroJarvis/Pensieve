@@ -30,6 +30,8 @@ mod macos;
 mod photos;
 #[path = "shell.rs"]
 mod shell;
+#[path = "targets.rs"]
+mod targets;
 // The standalone Metal integration target imports app.rs directly. Keep its
 // local module while lib.rs exports the same API for normal Studio builds.
 #[allow(clippy::duplicate_mod)]
@@ -40,6 +42,14 @@ mod training;
 pub(crate) use existing::setup;
 
 pub(crate) use self::intent::{DropTarget, classify_drop, unsupported_drop_message};
+
+#[cfg(all(test, target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn scene_multiselect_metal_frames(
+    check: impl FnOnce(&mut shell::tests::Desktop, &str, &str, egui::Pos2),
+) {
+    shell::tests::exercise_scene_multiselect(check);
+}
 
 fn preview_hover(paths: Vec<PathBuf>) -> Option<intent::DropPreview> {
     (!paths.is_empty()).then(|| intent::preview_drop(paths))
@@ -79,6 +89,71 @@ fn take_floating_events(
 
 fn restore_floating_events(input: &mut egui::RawInput, floating: Vec<egui::Event>) {
     input.events.extend(floating);
+}
+
+fn take_popup_events(
+    ctx: &egui::Context,
+    input: &mut egui::RawInput,
+    buttons: &mut Vec<egui::PointerButton>,
+) -> Vec<egui::Event> {
+    use egui::{Event, Key, Popup};
+    let mut scene = pensieve_ui::scene::menu_rect(ctx);
+    if !Popup::is_any_open(ctx) && buttons.is_empty() {
+        return Vec::new();
+    }
+    let mut captured = Vec::new();
+    input.events.retain(|event| {
+        match event {
+            // Dismiss on the outside press. egui's any_click does not fire
+            // after a drag. Keep ownership through the matching release.
+            Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } => {
+                if *pressed && scene.is_some_and(|rect| !rect.contains(*pos)) {
+                    Popup::close_all(ctx);
+                    scene = None;
+                    buttons.push(*button);
+                    return false;
+                }
+                if !buttons.is_empty() {
+                    if *pressed {
+                        buttons.push(*button);
+                    } else {
+                        buttons.retain(|b| b != button);
+                    }
+                    return false;
+                }
+            }
+            Event::Key {
+                key: Key::Escape, ..
+            } if scene.is_some() => {
+                Popup::close_all(ctx);
+                return false;
+            }
+            Event::PointerGone | Event::WindowFocused(false) => {
+                buttons.clear();
+                return true;
+            }
+            Event::PointerMoved(_)
+            | Event::MouseMoved(_)
+            | Event::Touch { .. }
+            | Event::MouseWheel { .. }
+            | Event::Zoom(_)
+            | Event::Key {
+                key: Key::Escape, ..
+            } => {}
+            _ => return true,
+        }
+        captured.push(event.clone());
+        false
+    });
+    if !input.focused {
+        buttons.clear();
+    }
+    captured
 }
 
 // Always install Existing here. No caller can pass a pre-mixed setup through
@@ -139,6 +214,7 @@ pub(crate) struct Studio {
     selecting: bool,
     selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
     shell: shell::Shell,
+    targets: targets::Targets,
     telemetry: telemetry::TelemetrySampler,
     compact_scene: bool,
     actions: Option<pensieve_studio::project_actions::Panel>,
@@ -209,6 +285,7 @@ impl Studio {
             selecting: false,
             selections: Default::default(),
             shell: Default::default(),
+            targets: Default::default(),
             telemetry,
             compact_scene: false,
             actions: None,
@@ -369,6 +446,7 @@ impl Studio {
                     .viewer
                     .import(*v, file.to_string())
                     .map(|()| {
+                        self.targets.adopt_viewer_selection(&self.viewer);
                         self.fit_after_load = true;
                         let points = self.viewer.selected_asset().map_or(0, |asset| asset.points);
                         self.toast = Some((
@@ -778,7 +856,9 @@ impl eframe::App for Studio {
         // The floating import card is rendered in the foreground, but it must
         // not become a viewport navigation owner. Keep its previous-frame
         // pointer events away from the dispatcher and restore them for egui.
+        let popup_events = take_popup_events(ctx, input, &mut self.shell.popup_buttons);
         let floating_events = take_floating_events(input, self.floating_rect());
+        let scene_events = take_floating_events(input, self.shell.scene_rect);
         self.guard_docks(ctx, input);
         let escape = input.events.iter().any(|event| {
             matches!(
@@ -841,6 +921,7 @@ impl eframe::App for Studio {
                         .as_ref()
                         .is_some_and(|l| l.progress().result.is_none()),
                 );
+                dispatch.context.selected_nodes = self.targets.selected().len();
                 let search_id = egui::Id::new("studio.filter");
                 let search_focused = ctx.memory(|memory| memory.focused() == Some(search_id));
                 if search_focused {
@@ -860,6 +941,8 @@ impl eframe::App for Studio {
                     load.cancel();
                 }
                 self.dispatch_shell();
+                restore_floating_events(input, scene_events);
+                restore_floating_events(input, popup_events);
                 restore_floating_events(input, floating_events);
                 return;
             }
@@ -871,6 +954,8 @@ impl eframe::App for Studio {
         } else {
             self.controls.capture(input);
         }
+        restore_floating_events(input, scene_events);
+        restore_floating_events(input, popup_events);
         restore_floating_events(input, floating_events);
     }
 
@@ -1030,6 +1115,7 @@ impl Studio {
     // The original inspector remains accessible via Developer. Embedders
     // without a scoped dispatcher also use its native camera bindings.
     fn diagnostics(&mut self, ui: &mut egui::Ui, current: &egui_wgpu::RenderState) {
+        self.shell.scene_rect = None;
         if self.input.is_some() && ui.button("Back to Studio").clicked() {
             self.shell.diagnostic = false;
         }
@@ -1090,13 +1176,30 @@ impl Studio {
                     self.guides = !self.guides;
                 }
             });
-                if let Err(error) =
-                    pensieve_ui::scene_panels(ui, &mut self.viewer, &mut self.compact_scene)
-                {
-                    self.error = Some(error);
+                let read_only = self.scene_read_only();
+                let actions = pensieve_ui::scene::scene_panels_with_state(
+                    ui,
+                    &mut self.viewer,
+                    pensieve_ui::scene::ScenePanelState {
+                        compact_open: self.compact_scene,
+                        collapsed: &self.shell.collapsed_groups,
+                        rect: &mut self.shell.scene_rect,
+                    },
+                    self.targets.selected(),
+                    self.targets.active(),
+                    read_only,
+                    self.preferences.language,
+                );
+                match actions {
+                    Ok(actions) => self.apply_scene_actions(actions),
+                    Err(error) => self.error = Some(error),
                 }
             }
-            let node = self.viewer.preview().expect("visible preview");
+            // A diagnostic menu can delete the last preview in this pass.
+            let Some(node) = self.viewer.preview() else {
+                self.viewport.suspend();
+                return;
+            };
             let editing = self
                 .viewer
                 .request([1, 1])
@@ -1314,6 +1417,95 @@ impl Studio {
                 lease: lease.map(|frame| frame as Arc<dyn Send + Sync>),
             },
         ));
+    }
+
+    fn scene_read_only(&self) -> bool {
+        self.input.as_ref().is_some_and(|d| d.context.read_only)
+            || self
+                .project
+                .as_ref()
+                .and_then(|project| project.report())
+                .is_some_and(|report| report.read_only())
+    }
+
+    fn apply_scene_actions(&mut self, actions: Vec<pensieve_ui::scene::SceneAction>) {
+        use pensieve_ui::scene::{MenuAction, SceneAction, menu_enabled, merge_available};
+        let read_only = self.scene_read_only();
+        for action in actions {
+            match action {
+                SceneAction::Select { .. } | SceneAction::Clear => {
+                    let order = if matches!(action, SceneAction::Select { modifiers, .. } if modifiers.shift)
+                    {
+                        self.shell.scene_order(
+                            &self.viewer,
+                            self.input.is_none() || self.shell.diagnostic,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    self.targets.apply(&mut self.viewer, action, &order);
+                }
+                SceneAction::Focus(_) => {
+                    self.controls.reset_view();
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.reset_view();
+                    }
+                }
+                SceneAction::ToggleVisibility(id, visible) => {
+                    if !read_only && let Err(error) = self.viewer.set_node_visible(id, visible) {
+                        self.error = Some(error.to_string());
+                    }
+                }
+                SceneAction::ToggleFold(id) => self.shell.toggle_fold(id),
+                SceneAction::Menu(menu) => {
+                    if !menu_enabled(
+                        menu,
+                        read_only,
+                        merge_available(&self.viewer, self.targets.selected()),
+                    ) {
+                        continue;
+                    }
+                    match self
+                        .targets
+                        .dispatch_menu(&mut self.viewer, menu, read_only)
+                    {
+                        Err(error) => self.error = Some(error),
+                        Ok(None) => (),
+                        Ok(Some(menu)) => match menu {
+                            MenuAction::Focus => {
+                                self.controls.reset_view();
+                                if let Some(dispatch) = &mut self.input {
+                                    dispatch.reset_view();
+                                }
+                            }
+                            MenuAction::NewGroup => {
+                                if let Err(error) = self.viewer.add_group() {
+                                    self.error = Some(error.to_string());
+                                }
+                                self.targets.adopt_viewer_selection(&self.viewer);
+                            }
+                            MenuAction::ExportSelected => self.shell.open_export(),
+                            MenuAction::ImportModel => self.shell.open_import(),
+                            MenuAction::ExpandAll => self.shell.expand_all(),
+                            MenuAction::CollapseAll => self.shell.collapse_all(&self.viewer),
+                            MenuAction::Duplicate
+                            | MenuAction::Rename
+                            | MenuAction::MergeSelected => {
+                                self.notice = Some(
+                                    pensieve_ui::i18n::text(
+                                        "scene.action_unavailable",
+                                        self.preferences.language,
+                                    )
+                                    .unwrap()
+                                    .into(),
+                                );
+                            }
+                            MenuAction::Delete => {}
+                        },
+                    }
+                }
+            }
+        }
     }
 }
 

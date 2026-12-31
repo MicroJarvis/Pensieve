@@ -2,26 +2,25 @@
 //! draw_view. A mode change never reopens an asset or rebuilds a Viewer.
 use super::telemetry::TelemetryReadout;
 use super::{Studio, egui, egui_wgpu, photos};
-use egui::{
-    Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui,
-    text::{LayoutJob, TextFormat},
-    vec2,
-};
+use egui::{Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui, vec2};
 use pensieve_studio::input::Action;
 use pensieve_ui::{
     chrome::{self, Chrome, Side, tool},
     commands::{Command, Disabled, Mode},
     drawer::Drawer,
     icons::Icon,
+    scene::prefixed_highlighted_job,
     theme,
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::{collections::BTreeSet, time::Duration};
 
 #[path = "jobs.rs"]
 mod jobs;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "shell/tests.rs"]
+#[allow(dead_code)]
+pub(crate) mod tests;
 
 const MODES: [(Mode, Icon, &str, &str); 5] = [
     (Mode::Inspect, Icon::Eye, "Inspect", "mode.inspect"),
@@ -59,7 +58,7 @@ pub(super) struct Shell {
     filter: String,
     pending_filter: String,
     filter_since: Option<f64>,
-    collapsed_groups: BTreeSet<pensieve_application::viewer::SceneNodeId>,
+    pub(super) collapsed_groups: BTreeSet<pensieve_application::viewer::SceneNodeId>,
     dialog: Dialog,
     queued: Option<&'static str>,
     path: String,
@@ -67,10 +66,54 @@ pub(super) struct Shell {
     jobs: jobs::Tasks,
     center: Option<Rect>,
     overlay: Option<Rect>,
+    pub(super) scene_rect: Option<Rect>,
+    pub(super) popup_buttons: Vec<egui::PointerButton>,
     vram: pensieve_ui::budget::CapsuleState,
 }
 
 impl Shell {
+    pub(super) fn scene_order(
+        &self,
+        viewer: &pensieve_application::viewer::Viewer,
+        diagnostic: bool,
+    ) -> Vec<pensieve_application::viewer::SceneNodeId> {
+        pensieve_ui::scene::visible_scene_rows(
+            viewer,
+            if diagnostic { "" } else { &self.filter },
+            &self.collapsed_groups,
+        )
+        .into_iter()
+        .map(|entry| entry.row.id)
+        .collect()
+    }
+
+    pub(super) fn toggle_fold(&mut self, id: pensieve_application::viewer::SceneNodeId) {
+        if !self.collapsed_groups.insert(id) {
+            self.collapsed_groups.remove(&id);
+        }
+    }
+
+    pub(super) fn expand_all(&mut self) {
+        self.collapsed_groups.clear();
+    }
+
+    pub(super) fn collapse_all(&mut self, viewer: &pensieve_application::viewer::Viewer) {
+        self.collapsed_groups = viewer
+            .rows()
+            .into_iter()
+            .filter(|row| matches!(row.node.kind, pensieve_application::viewer::NodeKind::Group))
+            .map(|row| row.id)
+            .collect();
+    }
+
+    pub(super) fn open_export(&mut self) {
+        self.dialog = Dialog::Export;
+    }
+
+    pub(super) fn open_import(&mut self) {
+        self.dialog = Dialog::Import;
+    }
+
     pub(super) fn clear_filter(&mut self) {
         self.filter.clear();
         self.pending_filter.clear();
@@ -102,86 +145,6 @@ impl Shell {
     pub(super) fn covered(&self) -> bool {
         self.jobs.covered() || self.dialog != Dialog::None || self.chrome.layout.overlay.is_some()
     }
-}
-
-fn highlighted_job(ui: &Ui, text: &str, query: &str, color: egui::Color32) -> LayoutJob {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let normal = TextFormat::simple(font.clone(), color);
-    let highlight = TextFormat::simple(font, theme::FOCUS);
-    let spans = pensieve_ui::search::match_spans(query, text);
-    let mut job = LayoutJob::default();
-    let mut cursor = 0;
-    for span in spans {
-        if span.start > cursor {
-            job.append(&text[cursor..span.start], 0., normal.clone());
-        }
-        job.append(&text[span.start..span.end], 0., highlight.clone());
-        cursor = span.end;
-    }
-    if cursor < text.len() {
-        job.append(&text[cursor..], 0., normal);
-    }
-    if text.is_empty() {
-        job.append("", 0., highlight);
-    }
-    job
-}
-
-fn prefixed_highlighted_job(
-    ui: &Ui,
-    prefix: &str,
-    text: &str,
-    query: &str,
-    color: egui::Color32,
-) -> LayoutJob {
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let normal = TextFormat::simple(font.clone(), color);
-    let mut job = LayoutJob::default();
-    job.append(prefix, 0., normal.clone());
-    let body = highlighted_job(ui, text, query, color);
-    for section in body.sections {
-        let start = section.byte_range.start.0;
-        let end = section.byte_range.end.0;
-        job.append(&body.text[start..end], 0., section.format);
-    }
-    job
-}
-
-fn collapsed_by_ancestor(
-    row: &pensieve_application::viewer::Row<'_>,
-    parents: &BTreeMap<
-        pensieve_application::viewer::SceneNodeId,
-        Option<pensieve_application::viewer::SceneNodeId>,
-    >,
-    collapsed: &BTreeSet<pensieve_application::viewer::SceneNodeId>,
-    expanded: &BTreeSet<pensieve_application::viewer::SceneNodeId>,
-) -> bool {
-    let mut parent = row.node.parent;
-    while let Some(id) = parent {
-        if collapsed.contains(&id) && !expanded.contains(&id) {
-            return true;
-        }
-        parent = parents.get(&id).copied().flatten();
-    }
-    false
-}
-
-fn matching_ancestors(
-    direct: &BTreeSet<pensieve_application::viewer::SceneNodeId>,
-    parents: &BTreeMap<
-        pensieve_application::viewer::SceneNodeId,
-        Option<pensieve_application::viewer::SceneNodeId>,
-    >,
-) -> BTreeSet<pensieve_application::viewer::SceneNodeId> {
-    let mut expanded = BTreeSet::new();
-    for id in direct {
-        let mut parent = parents.get(id).copied().flatten();
-        while let Some(ancestor) = parent {
-            expanded.insert(ancestor);
-            parent = parents.get(&ancestor).copied().flatten();
-        }
-    }
-    expanded
 }
 
 impl Studio {
@@ -520,6 +483,14 @@ impl Studio {
     fn sidebar(&mut self, ui: &mut Ui, side: Side) {
         if side == Side::Right {
             ScrollArea::vertical().id_salt("properties").show(ui, |ui| {
+                pensieve_ui::scene::scene_properties(
+                    ui,
+                    &self.viewer,
+                    self.targets.selected(),
+                    self.targets.active(),
+                    self.preferences.language,
+                );
+                ui.separator();
                 ui.heading(MODES.iter().find(|m| m.0 == self.shell.mode).unwrap().2);
                 ui.separator();
                 if let Some(mut visible) = self.viewer.visible()
@@ -573,6 +544,7 @@ impl Studio {
             });
             return;
         }
+        self.shell.scene_rect = Some(ui.max_rect());
         let language = self.preferences.language;
         self.shell.submit_filter_if_ready(ui.ctx());
         ui.horizontal(|ui| {
@@ -666,105 +638,26 @@ impl Studio {
             .id_salt(self.shell.page as u8)
             .show(ui, |ui| match self.shell.page {
                 Page::Scene => {
-                    let (visible, direct) =
-                        pensieve_ui::scene::filtered_scene_ids(&self.viewer, &visible_filter);
-                    if !visible_filter.trim().is_empty() && visible.is_empty() {
+                    let read_only = self.scene_read_only();
+                    if !visible_filter.trim().is_empty()
+                        && !self.viewer.rows().iter().any(|row| {
+                            pensieve_ui::search::matches(&visible_filter, &row.node.name)
+                        })
+                    {
                         self.search_empty(ui, language, &visible_filter);
                         return;
                     }
-                    if ui
-                        .button(
-                            pensieve_ui::i18n::text("dock.add_group", language)
-                                .unwrap_or("Add group"),
-                        )
-                        .clicked()
-                        && let Err(e) = self.viewer.add_group()
-                    {
-                        self.error = Some(e.to_string());
-                    }
-                    let rows = self.viewer.rows();
-                    let parents: BTreeMap<_, _> =
-                        rows.iter().map(|row| (row.id, row.node.parent)).collect();
-                    let expanded = matching_ancestors(&direct, &parents);
-                    let mut select = None;
-                    let mut toggle = None;
-                    let mut fold = None;
-                    for row in &rows {
-                        if !visible.contains(&row.id)
-                            || collapsed_by_ancestor(
-                                row,
-                                &parents,
-                                &self.shell.collapsed_groups,
-                                &expanded,
-                            )
-                        {
-                            continue;
-                        }
-                        let has_children =
-                            rows.iter().any(|child| child.node.parent == Some(row.id));
-                        let group =
-                            matches!(row.node.kind, pensieve_application::viewer::NodeKind::Group);
-                        let folded = self.shell.collapsed_groups.contains(&row.id)
-                            && !expanded.contains(&row.id);
-                        ui.push_id(row.id, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.add_space((row.depth as f32 * 10.).min(48.));
-                                if group && has_children {
-                                    if ui.small_button(if folded { "▸" } else { "▾" }).clicked()
-                                    {
-                                        fold = Some(row.id);
-                                    }
-                                } else {
-                                    ui.add_space(18.);
-                                }
-                                let mut visible_state = row.visible;
-                                if ui
-                                    .add(egui::Checkbox::without_text(&mut visible_state))
-                                    .changed()
-                                {
-                                    toggle = Some((row.id, visible_state));
-                                }
-                                let prefix = format!("#{}  ", row.id.0);
-                                if ui
-                                    .add(
-                                        Button::selectable(
-                                            self.viewer.selected() == Some(row.id),
-                                            prefixed_highlighted_job(
-                                                ui,
-                                                &prefix,
-                                                &row.node.name,
-                                                &visible_filter,
-                                                if row.effective {
-                                                    theme::PRIMARY
-                                                } else {
-                                                    theme::MUTED
-                                                },
-                                            ),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(format!("{prefix}{}", row.node.name))
-                                    .clicked()
-                                {
-                                    select = Some(row.id);
-                                }
-                            });
-                        });
-                    }
-                    if let Some(id) = fold
-                        && !self.shell.collapsed_groups.insert(id)
-                    {
-                        self.shell.collapsed_groups.remove(&id);
-                    }
-                    if let Some(id) = select
-                        && let Err(e) = self.viewer.select(id)
-                    {
-                        self.error = Some(e.to_string());
-                    }
-                    if let Some((id, visible_state)) = toggle
-                        && let Err(e) = self.viewer.set_node_visible(id, visible_state)
-                    {
-                        self.error = Some(e.to_string());
+                    match pensieve_ui::scene::scene_tree(
+                        ui,
+                        &mut self.viewer,
+                        self.targets.selected(),
+                        read_only,
+                        language,
+                        &visible_filter,
+                        &self.shell.collapsed_groups,
+                    ) {
+                        Ok(actions) => self.apply_scene_actions(actions),
+                        Err(error) => self.error = Some(error),
                     }
                 }
                 Page::Assets => {
@@ -793,8 +686,9 @@ impl Studio {
                                         "#{} v{}.{}",
                                         id.0, version.version.topology, version.version.data
                                     );
-                                    ui.add(Label::new(highlighted_job(
+                                    ui.add(Label::new(prefixed_highlighted_job(
                                         ui,
+                                        "",
                                         &details,
                                         &visible_filter,
                                         theme::SECONDARY,
@@ -1006,6 +900,7 @@ impl Studio {
     }
 
     pub(super) fn workspace(&mut self, ui: &mut Ui, current: &egui_wgpu::RenderState) {
+        self.shell.scene_rect = None;
         let screen = ui.available_rect_before_wrap();
         let width = screen.width();
         let narrow = width < 960.;
@@ -1090,8 +985,6 @@ impl Studio {
 #[cfg(target_os = "macos")]
 #[test]
 fn fixed_layout_mode_shell_metal() {
-    #[path = "shell/tests.rs"]
-    mod tests;
     // Gpu::register pins one owner for the process lifetime. The scoped
     // desktop test owns a different device in the parent libtest process.
     if std::env::var_os("PENSIEVE_SHELL_METAL_CHILD").is_some() {

@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "2e9f6d46052ff29f86a081fd23183209d462cac7d09bfa35aa3244b787ff7bb4"
+inputs_sha256 = "06f1c7d46fdd248cdda2826594a66fce6c2785f9a95ca222d6f1c1cea179d0c8"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -37,6 +37,29 @@ tests = [
   "pensieve-studio app::tests::modal_or_blocking_state_suppresses_drop_delivery",
   "pensieve-studio app::tests::drag_leave_has_no_preview_or_route",
   "pensieve-studio dialogs::native_rejects_headless_frame_before_rfd_construction",
+]
+
+# UI-P1-C2 (#218): scene-tree multi-selection, context menus, and real Metal
+# Native<Studio> frame-level input isolation.
+[ui_p1_c2]
+base_commit = "ca659bf6fbfcb810faacf5fa29f613de2a8347b3"
+branch = "ui-p1-c2-multiselect-context-menu"
+spec = ["LEFT-03", "LEFT-07"]
+source_inputs = [
+  "crates/pensieve-application/src/viewer.rs",
+  "crates/pensieve-ui/src/scene.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/targets.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/src/shell/tests.rs",
+  "apps/studio/tests/scene_multiselect_menu.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio scene_multiselect_menu::scene_multiselect_menu_native_metal_frames",
+  "pensieve-studio app::shell::fixed_layout_mode_shell_metal",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
 ]
 
 # UI-P1-A7 (#206): headless XYZ preview transactions and gesture controls.
@@ -174,9 +197,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "7b27152cd7a092bf15b5a8d256e59c19b112dcde5e4afef67d0273ee60c7e12f"
-test = "7b27152cd7a092bf15b5a8d256e59c19b112dcde5e4afef67d0273ee60c7e12f"
-clippy = "7b27152cd7a092bf15b5a8d256e59c19b112dcde5e4afef67d0273ee60c7e12f"
+all = "6516a99fc003ab45f0309bd14ae45ba8b39c3f003ec6c032eb0f533f26b02a50"
+test = "6516a99fc003ab45f0309bd14ae45ba8b39c3f003ec6c032eb0f533f26b02a50"
+clippy = "6516a99fc003ab45f0309bd14ae45ba8b39c3f003ec6c032eb0f533f26b02a50"
 
 
 [code]
@@ -303,9 +326,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "21f2cf403d8b7294ef9f5ef17a3074986e76892378074a3b2aa20cf6fc6c3ba4"
-test = "21f2cf403d8b7294ef9f5ef17a3074986e76892378074a3b2aa20cf6fc6c3ba4"
-clippy = "21f2cf403d8b7294ef9f5ef17a3074986e76892378074a3b2aa20cf6fc6c3ba4"
+all = "32f042669f677ca685be70b1f41703f02b26079bbe79a9cf154aca8f4a2e96e5"
+test = "32f042669f677ca685be70b1f41703f02b26079bbe79a9cf154aca8f4a2e96e5"
+clippy = "32f042669f677ca685be70b1f41703f02b26079bbe79a9cf154aca8f4a2e96e5"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.
