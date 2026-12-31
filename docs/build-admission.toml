@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "350c10ca0b1ea3f1ea8ae21c131b4f2d0ce73bfb4935ffb7d47ed9d492b26db9"
+inputs_sha256 = "a746e0d2c35ab910760978af829794739aa013cec68d8a8fc0a37ec86162b6b8"
 
 
 # UI-P1-A6 (#205), item 589. Existing native device and local fixtures only.
@@ -258,33 +258,6 @@ tests = [
 ]
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
-[ui_p1_d3]
-base_commit = "4293594b52695f7395fcac6cf4daa41353aad605"
-branch = "ui-p1-d3-orthographic-projection"
-spec = ["UI-P1-D3"]
-source_inputs = [
-  "crates/pensieve-viewport/src/lib.rs",
-  "crates/pensieve-viewport/src/model.rs",
-  "crates/pensieve-viewport/src/navigation.rs",
-  "crates/pensieve-viewport/src/tests.rs",
-  "crates/pensieve-brush/src/viewer.rs",
-  "crates/pensieve-brush/src/viewer/scene.rs",
-  "crates/pensieve-brush/src/viewer/orthographic.wgsl",
-  "crates/pensieve-brush/tests/orthographic_metal.rs",
-  "docs/build-admission.toml",
-]
-tests = [
-  "pensieve-viewport tests::projection_mode_defaults_to_perspective_and_has_distinct_orthographic_variant",
-  "pensieve-viewport tests::orthographic_projection_has_parallel_rays_and_constant_jacobian",
-  "pensieve-viewport tests::orthographic_matrix_maps_camera_axes_and_preserves_focus_scale",
-  "pensieve-viewport tests::orthographic_invalid_fov_and_focus_are_finite",
-  "pensieve-viewport tests::orthographic_signed_y_matrix_project_and_perspective_agree",
-  "pensieve-viewport tests::orthographic_rejects_nonpositive_depth_and_keeps_unbounded_centers",
-  "pensieve-viewport tests::authored_fov_y_thirty_preserves_focus_plane_pixel_scale",
-  "pensieve-viewport tests::orthographic_gaussian_covariance_keeps_principal_angle_and_yaw_shape",
-  "pensieve-brush orthographic_metal::orthographic_replacement_cases_headless_metal",
-]
-
 [isolation]
 internal = "weight-free-validation"
 training = "blocked-mandatory-lpips"
@@ -298,9 +271,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "0573a5af2301caca66b9f66f9eee440dff2058dc3814e67d5955a2b54de13ead"
-test = "0573a5af2301caca66b9f66f9eee440dff2058dc3814e67d5955a2b54de13ead"
-clippy = "0573a5af2301caca66b9f66f9eee440dff2058dc3814e67d5955a2b54de13ead"
+all = "9c67bab25181dbb61ddf68d4b582fe5589008f95e0b909d673e342f7122552da"
+test = "9c67bab25181dbb61ddf68d4b582fe5589008f95e0b909d673e342f7122552da"
+clippy = "9c67bab25181dbb61ddf68d4b582fe5589008f95e0b909d673e342f7122552da"
 
 
 [code]
@@ -427,9 +400,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "fb786d87ae3361568c35525db922e80fc3ce7eb1b74a291bd87f9a7a74a7836f"
-test = "fb786d87ae3361568c35525db922e80fc3ce7eb1b74a291bd87f9a7a74a7836f"
-clippy = "fb786d87ae3361568c35525db922e80fc3ce7eb1b74a291bd87f9a7a74a7836f"
+all = "30cdb0db950435d71c220ebc7310b006981f26a000253396bdde97d94523c58b"
+test = "30cdb0db950435d71c220ebc7310b006981f26a000253396bdde97d94523c58b"
+clippy = "30cdb0db950435d71c220ebc7310b006981f26a000253396bdde97d94523c58b"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.
@@ -494,6 +467,173 @@ tests = [
   "pensieve-studio scoped_input::takeover_stops_moving_camera_without_revival",
 ]
 
+# UI-P1-D2 (#225): focus/reset transitions, navigation-axis presets, Inspect HUD,
+# and real Native<Studio> Metal frame-level input ownership.
+[ui_p1_d2]
+base_commit = "da1dd17c722f91e3d242b0c6b6bddc0d931a3f76"
+branch = "ui-p1-d2-focus-gizmo-presets"
+spec = ["VP-03", "VP-04", "VP-11", "VP-23"]
+source_inputs = [
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-viewport/src/tests.rs",
+  "crates/pensieve-ui/src/hud.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/tests/focus_gizmo_presets.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio focus_gizmo_presets::focus_bounds_degenerate_and_clamped_distance_are_deterministic",
+  "pensieve-studio focus_gizmo_presets::hud_focus_double_click_and_axis_click_are_consumed",
+  "pensieve-studio focus_gizmo_presets::hud_keyboard_focus_and_catalog_are_bilingual",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
+]
+metal = [
+  "pensieve-studio metal::replacement_cases_headless_metal",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+]
+baseline_verification = "cargo test -p pensieve-studio --test scene_multiselect_menu app::shell::fixed_layout_mode_shell_metal -- --nocapture at da1dd17c722f91e3d242b0c6b6bddc0d931a3f76 exited 0 and emitted SHELL METAL Existing; D2 focus test module was aligned to app:: for the same exact child selector"
+navigation_baseline_verification = "python3 -B tools/recheck_navigation.py at detached da1dd17c722f91e3d242b0c6b6bddc0d931a3f76 tree 6dc83ca2392869e9197356dea3a3f23e01b20d37 exited 0 with all max_abs=[0,0,0,0]; the same command at D2 HEAD initially exited 1 at apps/studio/tests/metal/viewport.rs:186 with max_abs=[255,255,255,0], then exited 0 after diagnostic HUD isolation and shortcut-state fix"
+
+# UI-P1-D2 R2 (#225): single-source camera transitions, world-normalized focus
+# bounds, axis preset hit testing, and Focus/Home input arbitration.
+[ui_p1_d2_r2]
+base_commit = "0570eed5840a5956ba148d812b208beaa013f034"
+branch = "ui-p1-d2-focus-gizmo-presets"
+spec = ["VP-03", "VP-04", "VP-11", "VP-23", "R2"]
+source_inputs = [
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-viewport/src/tests.rs",
+  "crates/pensieve-ui/src/hud.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "apps/studio/src/input/mod.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/src/shell/tests.rs",
+  "apps/studio/tests/focus_gizmo_presets.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-viewport navigation::tests::focus_bounds_uses_center_and_half_meter_degenerate_radius",
+  "pensieve-studio focus_gizmo_presets::focus_bounds_degenerate_and_clamped_distance_are_deterministic",
+  "pensieve-studio focus_gizmo_presets::hud_focus_double_click_and_axis_click_are_consumed",
+  "pensieve-studio focus_gizmo_presets::hud_keyboard_focus_and_catalog_are_bilingual",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+  "pensieve-studio app::shell::fixed_layout_mode_shell_metal",
+  "pensieve-studio scoped_input::fly_all_axes_shift_wheel_and_release",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
+]
+metal = [
+  "pensieve-studio metal::replacement_cases_headless_metal",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+  "pensieve-studio scene_multiselect_menu::scene_multiselect_menu_native_metal_frames",
+  "pensieve-studio app::shell::fixed_layout_mode_shell_metal",
+]
+focus_transition = "180ms smooth transition owned by input::Dispatcher; Fit/Home/F/Focus and axis presets write one camera source, with pointer/scroll/fly interruption preserving the current sample"
+world_bounds = "selected instance or Group subtree first, otherwise visible scene; instance local matrices are applied before target and scene AABBs are normalized"
+
+# UI-P1-D2 R3 (#225): Fit and context Focus consume world bounds, axis presets
+# flip on a same-axis repeat, and Focus HUD layout is resolved before drawing.
+[ui_p1_d2_r3]
+base_commit = "d4769cdb3cdfb03b8c202b59ace5bab3ed1a538b"
+branch = "ui-p1-d2-focus-gizmo-presets"
+spec = ["VP-03", "VP-04", "VP-11", "VP-23", "R3"]
+source_inputs = [
+  "apps/studio/src/app.rs",
+  "crates/pensieve-ui/src/hud.rs",
+  "apps/studio/tests/focus_gizmo_presets.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio focus_gizmo_presets::hud_focus_rect_avoids_floating_card_and_axis_hover_has_one_ring",
+  "pensieve-studio focus_gizmo_presets::axis_preset_same_axis_click_flips_to_the_opposite_end",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+  "pensieve-studio focus_gizmo_presets::hud_focus_double_click_and_axis_click_are_consumed",
+]
+metal = [
+  "pensieve-studio metal::replacement_cases_headless_metal",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+]
+focus_transition = "Fit resolves selected or visible world bounds before Dispatcher transition, Menu Focus uses all selected nodes, Home remains default, and HUD focus avoidance is a single pre-draw geometry calculation"
+axis_presets = "PositiveZ=(PI,0), NegativeZ=(0,0), same-axis endpoint repeats flip to the opposite endpoint, and depth ties select one hovered ring"
+
+# UI-P1-D3 (#226): orthographic projection parity for viewport and Brush,
+# including the real headless Metal replacement case and CPU/GPU ledger closure.
+[ui_p1_d3]
+base_commit = "4293594b52695f7395fcac6cf4daa41353aad605"
+branch = "ui-p1-d3-orthographic-projection"
+spec = ["UI-P1-D3"]
+source_inputs = [
+  "crates/pensieve-viewport/src/lib.rs",
+  "crates/pensieve-viewport/src/model.rs",
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-viewport/src/tests.rs",
+  "crates/pensieve-brush/src/viewer.rs",
+  "crates/pensieve-brush/src/viewer/scene.rs",
+  "crates/pensieve-brush/src/viewer/orthographic.wgsl",
+  "crates/pensieve-brush/tests/orthographic_metal.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-viewport tests::projection_mode_defaults_to_perspective_and_has_distinct_orthographic_variant",
+  "pensieve-viewport tests::orthographic_projection_has_parallel_rays_and_constant_jacobian",
+  "pensieve-viewport tests::orthographic_matrix_maps_camera_axes_and_preserves_focus_scale",
+  "pensieve-viewport tests::orthographic_invalid_fov_and_focus_are_finite",
+  "pensieve-viewport tests::orthographic_signed_y_matrix_project_and_perspective_agree",
+  "pensieve-viewport tests::orthographic_rejects_nonpositive_depth_and_keeps_unbounded_centers",
+  "pensieve-viewport tests::authored_fov_y_thirty_preserves_focus_plane_pixel_scale",
+  "pensieve-viewport tests::orthographic_gaussian_covariance_keeps_principal_angle_and_yaw_shape",
+  "pensieve-brush orthographic_metal::orthographic_replacement_cases_headless_metal",
+]
+
+# UI-P1-D4 (#227): one orthographic projection source for display and screen
+# picking, plus projection and navigation HUD arbitration.
+[ui_p1_d4]
+base_commit = "8bf752a59cde13f6cf5d330ffb504a166aecf52e"
+branch = "ui-p1-d4-orthographic-picking-projection"
+spec = ["UI-P1-D4", "VP-05"]
+source_inputs = [
+  "crates/pensieve-viewport/src/picking.rs",
+  "crates/pensieve-viewport/src/lib.rs",
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-viewport/src/tests.rs",
+  "crates/pensieve-brush/src/viewer/picking.rs",
+  "crates/pensieve-brush/src/viewer/picking/stroke.rs",
+  "crates/pensieve-brush/src/viewer/scene.rs",
+  "crates/pensieve-ui/src/hud.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "crates/pensieve-ui/src/selection/click.rs",
+  "apps/studio/src/macos.rs",
+  "apps/studio/src/input/mod.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/tests/orthographic_picking_projection.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-viewport navigation::tests::orthographic_projection_keeps_authored_focal_y_on_wide_viewports",
+  "pensieve-viewport tests::orthographic_projection_has_parallel_rays_and_constant_jacobian",
+  "pensieve-viewport tests::orthographic_matrix_maps_camera_axes_and_preserves_focus_scale",
+  "pensieve-studio orthographic_picking_projection::orthographic_pick_query_preserves_projection_mode",
+  "pensieve-studio orthographic_picking_projection::orthographic_half_height_falls_back_for_invalid_fov",
+  "pensieve-studio orthographic_picking_projection::metal::rotated_wide_display_click_rectangle_brush_replay",
+  "pensieve-studio orthographic_picking_projection::native_metal_projection_capsules_and_disabled_hover",
+  "pensieve-studio orthographic_picking_projection::localized_ortho_badge_is_separate_and_hidden_on_empty",
+  "pensieve-studio orthographic_picking_projection::keypad_five_is_physical_and_respects_input_owners",
+  "pensieve-studio app::macos::tests::physical_five_requires_keypad_code",
+  "pensieve-studio app::macos::tests::scoped_native_focus_pair_repeat_and_keypad",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
+]
+metal = [
+  "pensieve-studio orthographic_picking_projection::metal::rotated_wide_display_click_rectangle_brush_replay",
+  "pensieve-studio orthographic_picking_projection::native_metal_projection_capsules_and_disabled_hover",
+  "pensieve-brush orthographic_metal::orthographic_replacement_cases_headless_metal",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+  "pensieve-studio metal (headless replacement cases)",
+]
+projection_contract = "Local picks use the displayed camera and authored focal_y. Scene clicks and area selection share world transforms, ordering and projection with the displayed frame. Only active Shell playback locks the effective lens to perspective. Pause and stop restore the chosen lens. Physical macOS 0x57 selects projection and main or unknown Num5 retains mode routing."
 
 [validation.replay]
 sample = "synthetic-105"

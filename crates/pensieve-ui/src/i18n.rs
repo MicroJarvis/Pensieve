@@ -530,6 +530,24 @@ entries![
     ("numeric.copy_current", "复制当前值", "Copy current value"),
     ("numeric.copy_xyz", "复制 XYZ", "Copy XYZ"),
     ("numeric.paste_triple", "粘贴三元组", "Paste XYZ tuple"),
+    ("hud.focus", "聚焦  F", "Focus  F"),
+    ("hud.reset", "复位  Home", "Reset  Home"),
+    ("hud.front", "前视", "Front"),
+    ("hud.top", "顶视", "Top"),
+    ("hud.right", "右视", "Right"),
+    ("hud.isometric", "等轴测", "Isometric"),
+    ("hud.axis_x", "X 轴", "X axis"),
+    ("hud.axis_y", "Y 轴", "Y axis"),
+    ("hud.axis_z", "Z 轴", "Z axis"),
+    (
+        "hud.ortho_disabled",
+        "运镜播放中禁用正交投影",
+        "Orthographic projection is disabled during playback"
+    ),
+    ("hud.ortho", "正交", "Ortho"),
+    ("hud.persp", "透视", "Persp"),
+    ("hud.orbit", "环绕", "Orbit"),
+    ("hud.fly", "飞行", "Fly"),
 ];
 
 pub fn entry(key: &str) -> Option<&'static Entry> {

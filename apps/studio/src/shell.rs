@@ -92,6 +92,10 @@ const DEVELOPER: &[Entry] = &[
     (Item::Diagnostics, "menu.diagnostics"),
 ];
 impl Shell {
+    pub(super) fn playing(&self) -> bool {
+        self.playing
+    }
+
     pub(super) fn clear_open_after_discard(&mut self) {
         self.open_after_discard = None;
     }
@@ -264,6 +268,32 @@ impl Shell {
 }
 
 impl Studio {
+    pub(super) fn scene_name_at(
+        ui: &egui::Ui,
+        id: pensieve_application::viewer::SceneNodeId,
+        pos: egui::Pos2,
+    ) -> bool {
+        // Use the actual layout, including indentation, zoom and search highlighting.
+        let prefix = format!("#{}  ", id.0);
+        let layer = ui.layer_id();
+        ui.ctx().graphics(|layers| {
+            layers.get(layer).is_some_and(|paint| {
+                paint.all_entries().any(|entry| {
+                    let egui::Shape::Text(text) = &entry.shape else {
+                        return false;
+                    };
+                    if !text.galley.text().starts_with(&prefix) || !entry.clip_rect.contains(pos) {
+                        return false;
+                    }
+                    let start = text
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(prefix.len()));
+                    text.visual_bounding_rect().contains(pos) && pos.x >= text.pos.x + start.left()
+                })
+            })
+        })
+    }
+
     pub(super) fn populated(&self) -> bool {
         self.viewer.project().is_some_and(|p| p.nodes().len() > 2)
     }
@@ -1239,7 +1269,7 @@ impl Studio {
                         &self.shell.collapsed_groups,
                         &mut self.shell.rename,
                     ) {
-                        Ok(actions) => self.apply_scene_actions(actions),
+                        Ok(actions) => self.apply_scene_actions(ui, actions),
                         Err(error) => self.error = Some(error),
                     }
                 }

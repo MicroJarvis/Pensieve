@@ -3,13 +3,13 @@ use eframe::{egui, egui_wgpu, wgpu};
 use pensieve_application::{
     loading::Load,
     scheduling::{Scheduler, Work},
-    viewer::Viewer,
+    viewer::{NodeKind, Viewer},
 };
 use pensieve_brush::{BrushPly, BrushViewer, Preview};
 use pensieve_core::AssetId;
 use pensieve_gpu::{Gpu, Handles};
 use pensieve_ui::exit::{ExitAction, ExitIntent, GuardDecision, SaveAvailability};
-use pensieve_viewport::{DoubleBuffer, ModelRequest, ReadFrame};
+use pensieve_viewport::{DoubleBuffer, ModelRequest, Navigation, ReadFrame};
 use std::collections::VecDeque;
 use std::sync::{
     Arc,
@@ -47,9 +47,12 @@ pub(crate) use existing::setup;
 pub(crate) use self::intent::{DropTarget, classify_drop, unsupported_drop_message};
 
 #[cfg(all(test, target_os = "macos"))]
+pub(crate) use shell::tests::Desktop;
+
+#[cfg(all(test, target_os = "macos"))]
 #[allow(dead_code)]
 pub(crate) fn scene_multiselect_metal_frames(
-    check: impl FnOnce(&mut shell::tests::Desktop, &str, &str, egui::Pos2),
+    check: impl FnOnce(&mut Desktop, &str, &str, egui::Pos2),
 ) {
     shell::tests::exercise_scene_multiselect(check);
 }
@@ -98,6 +101,21 @@ fn take_floating_events(
 
 fn restore_floating_events(input: &mut egui::RawInput, floating: Vec<egui::Event>) {
     input.events.extend(floating);
+}
+
+fn take_hud_events(input: &mut egui::RawInput, hud: &pensieve_ui::hud::Hud) -> Vec<egui::Event> {
+    let mut captured = Vec::new();
+    input.events.retain(|event| {
+        let position = pointer_event_position(event);
+        let inside = position.is_some_and(|pos| hud.captures(pos));
+        if inside {
+            captured.push(event.clone());
+            false
+        } else {
+            true
+        }
+    });
+    captured
 }
 
 fn take_popup_events(
@@ -219,6 +237,7 @@ pub(crate) fn launch<A: eframe::App + 'static>(
 }
 
 type Renderer = Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>;
+type WorldBounds = ([f64; 3], [f64; 3]);
 
 use pensieve_editor::document::{Document, Instance, Kind, Node, Scene};
 use pensieve_project::{Project, ProjectError, Workflow};
@@ -665,6 +684,8 @@ pub(crate) struct Studio {
     close_approved: bool,
     save_in_flight: bool,
     controls: pensieve_ui::CameraControls,
+    pub(crate) hud: pensieve_ui::hud::Hud,
+    viewport_rect: Option<egui::Rect>,
     active: Option<AssetId>,
     #[cfg(test)]
     pub(crate) sampled: Option<(egui::Rect, u64, u64, usize)>,
@@ -748,6 +769,8 @@ impl Studio {
             close_approved: false,
             save_in_flight: false,
             controls: Default::default(),
+            hud: Default::default(),
+            viewport_rect: None,
             active: None,
             #[cfg(test)]
             sampled: None,
@@ -1443,6 +1466,19 @@ impl eframe::App for Studio {
         let floating_events = take_floating_events(input, self.floating_rect());
         let scene_events = take_floating_events(input, self.shell.scene_rect);
         self.guard_docks(ctx, input);
+        let hud_events = take_hud_events(input, &self.hud);
+        self.hud
+            .capture(&hud_events, input.time.unwrap_or_default());
+        if !input.focused
+            || input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::WindowFocused(false) | egui::Event::PointerGone
+                )
+            })
+        {
+            self.hud.clear();
+        }
         let escape = input.events.iter().any(|event| {
             matches!(
                 event,
@@ -1505,6 +1541,7 @@ impl eframe::App for Studio {
         let document = self.has_document();
         let populated = self.populated();
         let read_only = self.scene_read_only();
+        let fit_bounds = self.focus_bounds(None);
         if let Some(dispatch) = &mut self.input {
             let covered = self.actions.is_some()
                 || self.editor.is_some()
@@ -1545,11 +1582,38 @@ impl eframe::App for Studio {
                 ) {
                     dispatch.text = None;
                 }
+                dispatch.set_projection_locked(self.shell.playing());
                 dispatch.raw_input_hook(ctx, input);
+                let camera_commands = dispatch.take_camera_commands();
+                for (command, from, target) in camera_commands {
+                    match command {
+                        pensieve_ui::commands::Command::Fit => {
+                            let target = fit_bounds
+                                .0
+                                .map(|target_bounds| {
+                                    from.focused_arrays(Some(target_bounds), fit_bounds.1)
+                                })
+                                .unwrap_or(from);
+                            dispatch.set_camera_from(from, target);
+                        }
+                        pensieve_ui::commands::Command::Home => {
+                            dispatch.set_camera_from(from, target)
+                        }
+                        _ => {}
+                    }
+                }
                 if dispatch.cancel_load()
                     && let Some(load) = &self.load
                 {
                     load.cancel();
+                }
+                // Disabled egui Responses need hover positions, never the button edges.
+                if self.shell.playing() {
+                    input.events.extend(
+                        hud_events
+                            .into_iter()
+                            .filter(|event| matches!(event, egui::Event::PointerMoved(_))),
+                    );
                 }
                 if !rename_active {
                     self.dispatch_shell();
@@ -1790,7 +1854,159 @@ impl Studio {
         }
     }
 
+    fn focus_bounds(
+        &self,
+        explicit: Option<pensieve_application::viewer::SceneNodeId>,
+    ) -> (Option<WorldBounds>, Option<WorldBounds>) {
+        let rows = self.viewer.rows();
+        let mut selected = std::collections::BTreeSet::new();
+        if let Some(id) = explicit {
+            selected.insert(id);
+        } else {
+            selected.extend(self.targets.selected().iter().copied());
+        }
+        let mut target_ids = std::collections::BTreeSet::new();
+        for (index, row) in rows.iter().enumerate() {
+            if !selected.contains(&row.id) {
+                continue;
+            }
+            if matches!(row.node.kind, NodeKind::Instance(_)) {
+                target_ids.insert(row.id);
+                continue;
+            }
+            if row.node.kind == NodeKind::Group {
+                for child in rows.iter().skip(index + 1) {
+                    if child.depth <= row.depth {
+                        break;
+                    }
+                    if matches!(child.node.kind, NodeKind::Instance(_)) {
+                        target_ids.insert(child.id);
+                    }
+                }
+            }
+        }
+        let target_ids = if target_ids.is_empty() && explicit.is_none() {
+            rows.iter()
+                .filter(|row| row.effective && matches!(row.node.kind, NodeKind::Instance(_)))
+                .map(|row| row.id)
+                .collect()
+        } else {
+            target_ids
+        };
+        let scene_ids: std::collections::BTreeSet<_> = rows
+            .iter()
+            .filter(|row| row.effective && matches!(row.node.kind, NodeKind::Instance(_)))
+            .map(|row| row.id)
+            .collect();
+        let project = self.viewer.project();
+        let collect = |ids: &std::collections::BTreeSet<_>| {
+            let project = project?;
+            let mut points = Vec::new();
+            for id in ids {
+                let Some(row) = project.nodes().get(id) else {
+                    continue;
+                };
+                let NodeKind::Instance(asset) = row.kind else {
+                    continue;
+                };
+                let Some(state) = project.instance(*id).ok() else {
+                    continue;
+                };
+                let matrix = state.local.matrix().to_cols_array();
+                let Some(host) = self.assets.get(asset) else {
+                    continue;
+                };
+                for point in host.points().parameters().transforms().as_chunks::<10>().0 {
+                    let x = f64::from(point[0]);
+                    let y = f64::from(point[1]);
+                    let z = f64::from(point[2]);
+                    let center = [
+                        f64::from(matrix[0]) * x
+                            + f64::from(matrix[4]) * y
+                            + f64::from(matrix[8]) * z
+                            + f64::from(matrix[12]),
+                        f64::from(matrix[1]) * x
+                            + f64::from(matrix[5]) * y
+                            + f64::from(matrix[9]) * z
+                            + f64::from(matrix[13]),
+                        f64::from(matrix[2]) * x
+                            + f64::from(matrix[6]) * y
+                            + f64::from(matrix[10]) * z
+                            + f64::from(matrix[14]),
+                    ];
+                    let radius = 2. * f64::from(point[7].max(point[8]).max(point[9])).exp();
+                    if !center.iter().all(|value| value.is_finite()) || !radius.is_finite() {
+                        continue;
+                    }
+                    for x in [-radius, radius] {
+                        for y in [-radius, radius] {
+                            for z in [-radius, radius] {
+                                points.push([center[0] + x, center[1] + y, center[2] + z]);
+                            }
+                        }
+                    }
+                }
+            }
+            Navigation::bounds_from_points(points)
+        };
+        (collect(&target_ids), collect(&scene_ids))
+    }
+
+    fn apply_hud_actions(&mut self, live: Navigation) -> Navigation {
+        let actions = self.hud.take_actions();
+        for action in actions {
+            match action {
+                pensieve_ui::hud::Action::Focus => {
+                    let (target, scene) = self.focus_bounds(None);
+                    if let Some(target) = target
+                        && let Some(dispatch) = &mut self.input
+                    {
+                        let current = dispatch.camera();
+                        dispatch.set_camera(current.focused_arrays(Some(target), scene));
+                    }
+                }
+                pensieve_ui::hud::Action::Reset => {
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.set_camera(Navigation::default());
+                    }
+                }
+                pensieve_ui::hud::Action::Preset(preset) => {
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.set_camera(preset.target(dispatch.camera()));
+                    }
+                }
+                pensieve_ui::hud::Action::Orbit { yaw, pitch } => {
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.interrupt_camera();
+                        let mut next = dispatch.camera();
+                        next.orbit(yaw, pitch);
+                        dispatch.set_camera_immediate(next);
+                    }
+                }
+                pensieve_ui::hud::Action::Projection(projection) => {
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.set_projection(projection);
+                    }
+                }
+                pensieve_ui::hud::Action::Fly(enabled) => {
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.set_fly(enabled);
+                    }
+                }
+            }
+        }
+        self.input
+            .as_ref()
+            .map_or(live, |dispatch| dispatch.camera())
+    }
+
     fn draw_view(&mut self, ui: &mut egui::Ui, current: &egui_wgpu::RenderState, diagnostic: bool) {
+        // The timeline button and queued commands run after the raw hook.
+        // Sample again before applying any HUD actions or submitting a frame.
+        let playing = self.shell.playing();
+        if let Some(dispatch) = &mut self.input {
+            dispatch.set_projection_locked(playing);
+        }
         let (rect, image, lease) = if let Some(mut visible) = self.viewer.visible() {
             if diagnostic {
                 let compact = ui.available_width() < 720.;
@@ -1836,7 +2052,7 @@ impl Studio {
                     self.preferences.language,
                 );
                 match actions {
-                    Ok(actions) => self.apply_scene_actions(actions),
+                    Ok(actions) => self.apply_scene_actions(ui, actions),
                     Err(error) => self.error = Some(error),
                 }
             }
@@ -1879,10 +2095,18 @@ impl Studio {
             let size = [rect.width(), rect.height()].map(|v| (v * ppp).floor() as u32);
             if size.contains(&0) {
                 self.viewport.suspend();
+                self.viewport_rect = None;
+                self.hud.clear();
                 return;
             }
-            let local_tool =
-                editing.is_some_and(|asset| !self.selections[&asset].uses_scene_click());
+            let local_tool = editing.is_some_and(|asset| {
+                let tool = &self.selections[&asset];
+                !(tool.uses_scene_click()
+                    || (tool.uses_scene_area()
+                        && self.input.as_ref().is_some_and(|dispatch| {
+                            dispatch.projection() == pensieve_viewport::ProjectionMode::Orthographic
+                        })))
+            });
             let Some(request) = (if local_tool {
                 self.viewer.request(size)
             } else {
@@ -1894,6 +2118,8 @@ impl Studio {
                     dispatch.suspend();
                 }
                 self.viewport.suspend();
+                self.viewport_rect = None;
+                self.hud.clear();
                 return;
             };
             let origin = egui::pos2(
@@ -1902,6 +2128,7 @@ impl Studio {
             );
             let rect =
                 egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32) / ppp);
+            self.viewport_rect = Some(rect);
             // Switching between a composite view and a local selection tool
             // must not silently change the camera owner to the first instance.
             let navigation_asset = if diagnostic {
@@ -1918,7 +2145,7 @@ impl Studio {
                         dispatch.reset_view();
                     }
                 }
-                request.with_navigation(if let Some(dispatch) = &mut self.input {
+                let live_navigation = if let Some(dispatch) = &mut self.input {
                     if self.shell.covered() && !diagnostic {
                         dispatch.suspend();
                         dispatch.camera()
@@ -1930,12 +2157,25 @@ impl Studio {
                     self.controls.update_selecting(ui.ctx(), rect)
                 } else {
                     self.controls.update(ui.ctx(), rect)
-                })
+                };
+                let navigation = if diagnostic {
+                    live_navigation
+                } else {
+                    self.apply_hud_actions(live_navigation)
+                };
+                let request = request.with_navigation(navigation);
+                if let Some(dispatch) = &self.input {
+                    request.with_projection(dispatch.projection())
+                } else {
+                    request
+                }
             } else {
                 self.controls.cancel();
                 if let Some(dispatch) = &mut self.input {
                     dispatch.suspend();
                 }
+                self.viewport_rect = None;
+                self.hud.clear();
                 request
             };
             let sample = if let Some(asset) = editing {
@@ -1997,6 +2237,38 @@ impl Studio {
                     }
                 }
             }
+            let inspect = self.input.as_ref().is_some_and(|dispatch| {
+                matches!(dispatch.context.mode, pensieve_ui::commands::Mode::Inspect)
+            });
+            let clean = self.input.as_ref().is_some_and(|dispatch| {
+                matches!(dispatch.context.mode, pensieve_ui::commands::Mode::Clean)
+            });
+            if diagnostic {
+                // The legacy diagnostic inspector is the pixel oracle for
+                // the viewport and samples the full image rect. Keep its
+                // reference pixels free of Studio HUD overlays. The scoped
+                // Studio workspace below remains the production HUD path.
+                self.hud.clear();
+            } else {
+                let (fly, projection) = self.input.as_ref().map_or(
+                    (false, pensieve_viewport::ProjectionMode::Perspective),
+                    |dispatch| (dispatch.flying(), dispatch.projection()),
+                );
+                self.hud.show_with_projection(
+                    &painter,
+                    rect,
+                    displayed.navigation(),
+                    self.viewer.preview().is_some(),
+                    self.focus_bounds(None).0.is_some(),
+                    self.floating_rect(),
+                    inspect,
+                    clean,
+                    self.preferences.language,
+                    fly,
+                    projection,
+                    playing,
+                );
+            }
             (rect, image, Some(frame))
         } else {
             let busy = self
@@ -2009,6 +2281,8 @@ impl Studio {
                 dispatch.suspend();
             }
             self.active = None;
+            self.viewport_rect = None;
+            self.hud.clear();
             let canvas_rect = ui.available_rect_before_wrap();
             if busy {
                 ui.label(
@@ -2101,10 +2375,41 @@ impl Studio {
         }
     }
 
-    fn apply_scene_actions(&mut self, actions: Vec<pensieve_ui::scene::SceneAction>) {
+    fn focus_scene_node(&mut self, id: Option<pensieve_application::viewer::SceneNodeId>) {
+        let (target, scene) = self.focus_bounds(id);
+        let Some(target) = target else {
+            return;
+        };
+        if let Some(dispatch) = &mut self.input {
+            let current = dispatch.camera();
+            dispatch.set_camera(current.focused_arrays(Some(target), scene));
+        }
+    }
+
+    fn apply_scene_actions(
+        &mut self,
+        ui: &egui::Ui,
+        mut actions: Vec<pensieve_ui::scene::SceneAction>,
+    ) {
         use pensieve_ui::scene::{MenuAction, SceneAction, menu_enabled, merge_available};
         let read_only = self.scene_read_only();
         self.scene_bridge.set_read_only(read_only);
+        // The scene button spans the row. Only its painted name starts editing.
+        // Keep keyboard and context-menu rename independent of pointer position.
+        if let [
+            SceneAction::Select { id, .. },
+            SceneAction::Menu(MenuAction::Rename),
+            ..,
+        ] = actions.as_slice()
+            && ui.input(|i| {
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+            })
+            && let Some(pos) = ui.input(|i| i.pointer.interact_pos())
+            && !Self::scene_name_at(ui, *id, pos)
+        {
+            actions[1] = SceneAction::Focus(*id);
+        }
         for action in actions {
             match action {
                 SceneAction::Select { .. } | SceneAction::Clear => {
@@ -2119,12 +2424,7 @@ impl Studio {
                     };
                     self.targets.apply(&mut self.viewer, action, &order);
                 }
-                SceneAction::Focus(_) => {
-                    self.controls.reset_view();
-                    if let Some(dispatch) = &mut self.input {
-                        dispatch.reset_view();
-                    }
-                }
+                SceneAction::Focus(id) => self.focus_scene_node(Some(id)),
                 SceneAction::ToggleVisibility(id, visible) => {
                     if !read_only
                         && let Err(error) =
@@ -2194,10 +2494,7 @@ impl Studio {
                         Ok(None) => (),
                         Ok(Some(menu)) => match menu {
                             MenuAction::Focus => {
-                                self.controls.reset_view();
-                                if let Some(dispatch) = &mut self.input {
-                                    dispatch.reset_view();
-                                }
+                                self.focus_scene_node(None);
                             }
                             MenuAction::NewGroup => {
                                 match self.scene_bridge.new_group(&mut self.viewer) {

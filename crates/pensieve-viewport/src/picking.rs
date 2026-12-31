@@ -1,5 +1,5 @@
 //! Physical pixel queries on the same calibrated camera as ModelRequest.
-use crate::{Frustum, click::PixelRect};
+use crate::{Frustum, OrthographicProjection, ProjectionMode, click::PixelRect};
 use glam::DVec3;
 use pensieve_gpu::picking::{Hit, Identity, Picks, Region};
 use pensieve_scene::{
@@ -112,10 +112,12 @@ fn dominant_order(a: Hit, b: Hit) -> Ordering {
         .then_with(|| a.id.depth_order(&b.id))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PickQuery {
     camera: Camera,
     region: Region,
+    projection: ProjectionMode,
+    orthographic: Option<OrthographicProjection>,
 }
 
 impl PickQuery {
@@ -126,7 +128,33 @@ impl PickQuery {
         Some(Self {
             camera,
             region: Region::new(size, origin, extent, slots)?,
+            projection: ProjectionMode::Perspective,
+            orthographic: None,
         })
+    }
+
+    pub fn with_projection(
+        mut self,
+        projection: ProjectionMode,
+        orthographic: Option<OrthographicProjection>,
+    ) -> Self {
+        self.projection = projection;
+        self.orthographic = (projection == ProjectionMode::Orthographic)
+            .then_some(orthographic)
+            .flatten();
+        self
+    }
+
+    pub fn new_with_projection(
+        camera: Camera,
+        origin: [u32; 2],
+        extent: [u32; 2],
+        slots: u32,
+        projection: ProjectionMode,
+        orthographic: Option<OrthographicProjection>,
+    ) -> Option<Self> {
+        Self::new(camera, origin, extent, slots)
+            .map(|query| query.with_projection(projection, orthographic))
     }
 
     pub fn camera(self) -> Camera {
@@ -134,6 +162,12 @@ impl PickQuery {
     }
     pub fn region(self) -> Region {
         self.region
+    }
+    pub fn projection(self) -> ProjectionMode {
+        self.projection
+    }
+    pub fn orthographic(self) -> Option<OrthographicProjection> {
+        self.orthographic
     }
 }
 
@@ -178,11 +212,30 @@ impl PickInstance<'_> {
         self.rectangle_points_evaluated(camera, rect, None)
     }
 
+    pub fn rectangle_points_with_projection(
+        self,
+        camera: Camera,
+        rect: PixelRect,
+        orthographic: Option<OrthographicProjection>,
+    ) -> Result<Vec<RectanglePoint>, &'static str> {
+        self.rectangle_points_evaluated_with_projection(camera, rect, None, orthographic)
+    }
+
     pub fn rectangle_points_evaluated(
         self,
         camera: Camera,
         rect: PixelRect,
         scene: Option<&EvaluatedScene>,
+    ) -> Result<Vec<RectanglePoint>, &'static str> {
+        self.rectangle_points_evaluated_with_projection(camera, rect, scene, None)
+    }
+
+    pub fn rectangle_points_evaluated_with_projection(
+        self,
+        camera: Camera,
+        rect: PixelRect,
+        scene: Option<&EvaluatedScene>,
+        orthographic: Option<OrthographicProjection>,
     ) -> Result<Vec<RectanglePoint>, &'static str> {
         let size = camera.intrinsics.size().to_array();
         if self.version != self.points.version()
@@ -197,18 +250,28 @@ impl PickInstance<'_> {
         }
         let end = rect.end();
         let mut points =
-            self.project_centers(camera, scene, |projected, row, id| RectanglePoint {
-                pixel: projected.pixel.floor().as_uvec2().to_array(),
-                depth: projected.camera.z as f32,
-                id,
-                row,
+            self.project_centers(camera, scene, orthographic, |projected, row, id| {
+                RectanglePoint {
+                    pixel: projected.pixel.floor().as_uvec2().to_array(),
+                    depth: projected.camera.z as f32,
+                    id,
+                    row,
+                }
             })?;
         points.retain(|p| (0..2).all(|i| (rect.origin[i]..end[i]).contains(&p.pixel[i])));
         Ok(points)
     }
 
     pub fn lasso_points(self, camera: Camera) -> Result<Vec<LassoPoint>, &'static str> {
-        self.project_centers(camera, None, lasso_point)
+        self.project_centers(camera, None, None, lasso_point)
+    }
+
+    pub fn lasso_points_with_projection(
+        self,
+        camera: Camera,
+        orthographic: Option<OrthographicProjection>,
+    ) -> Result<Vec<LassoPoint>, &'static str> {
+        self.project_centers(camera, None, orthographic, lasso_point)
     }
 
     pub fn lasso_points_evaluated(
@@ -216,7 +279,7 @@ impl PickInstance<'_> {
         camera: Camera,
         scene: &EvaluatedScene,
     ) -> Result<Vec<LassoPoint>, &'static str> {
-        self.project_centers(camera, Some(scene), lasso_point)
+        self.project_centers(camera, Some(scene), None, lasso_point)
     }
 
     /// Preserve every depth in a cell until compositing, including occluders
@@ -230,7 +293,30 @@ impl PickInstance<'_> {
         if camera.intrinsics.size().to_array() != brush.size() {
             return Err("brush viewport mismatch");
         }
-        self.project_centers(camera, scene, |projected, row, id| {
+        self.project_centers(camera, scene, None, |projected, row, id| {
+            (
+                RectanglePoint {
+                    pixel: projected.pixel.floor().as_uvec2().to_array(),
+                    depth: projected.camera.z as f32,
+                    id,
+                    row,
+                },
+                brush.contains(projected.pixel.to_array()),
+            )
+        })
+    }
+
+    pub fn brush_points_with_projection(
+        self,
+        camera: Camera,
+        scene: Option<&EvaluatedScene>,
+        brush: &crate::click::PixelBrush,
+        orthographic: Option<OrthographicProjection>,
+    ) -> Result<Vec<(RectanglePoint, bool)>, &'static str> {
+        if camera.intrinsics.size().to_array() != brush.size() {
+            return Err("brush viewport mismatch");
+        }
+        self.project_centers(camera, scene, orthographic, |projected, row, id| {
             (
                 RectanglePoint {
                     pixel: projected.pixel.floor().as_uvec2().to_array(),
@@ -247,6 +333,7 @@ impl PickInstance<'_> {
         self,
         camera: Camera,
         scene: Option<&EvaluatedScene>,
+        orthographic: Option<OrthographicProjection>,
         pack: impl Fn(crate::Projection, usize, StablePointId) -> T,
     ) -> Result<Vec<T>, &'static str> {
         if self.version != self.points.version()
@@ -277,7 +364,10 @@ impl PickInstance<'_> {
                 continue;
             }
             let world = DVec3::new(t[0].into(), t[1].into(), t[2].into());
-            let Ok(projected) = Frustum(camera).project(world) else {
+            let Ok(projected) = orthographic.map_or_else(
+                || Frustum(camera).project(world),
+                |projection| projection.project(world),
+            ) else {
                 continue;
             };
             let id = self

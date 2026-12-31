@@ -2,6 +2,7 @@ mod stroke;
 use super::*;
 use pensieve_gpu::picking::{Identity, Picks, composite};
 use pensieve_scene::{EvaluatedScene, Mask, PointRef, camera::Camera};
+use pensieve_viewport::OrthographicProjection;
 use pensieve_viewport::click::{PixelPolygon, PixelRect};
 use pensieve_viewport::picking::{
     LassoPoint, PickInstance, PickQuery, PickingMode, VISIBLE_CONTRIBUTION_THRESHOLD,
@@ -9,6 +10,32 @@ use pensieve_viewport::picking::{
 use std::collections::{BTreeMap, BTreeSet};
 
 impl BrushViewer {
+    /// Match the single-model fit in Model::finish, including hidden rows.
+    /// Evaluated overrides get their own transient model at display time.
+    pub fn local_pick_projection(
+        &self,
+        request: &ModelRequest,
+        camera: Camera,
+        instance: PickInstance<'_>,
+    ) -> OrthographicProjection {
+        let parameters = request
+            .evaluated()
+            .map_or_else(|| instance.points.parameters(), |scene| scene.parameters());
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = -min;
+        for t in parameters.transforms().as_chunks::<10>().0 {
+            let center = glam::Vec3::from_slice(t).as_dvec3();
+            let radius = 2. * f64::from(t[7].max(t[8]).max(t[9])).exp();
+            min = min.min(center - radius);
+            max = max.max(center + radius);
+        }
+        request.navigation().orthographic_projection(
+            camera,
+            Some((min.to_array(), max.to_array())),
+            request.uses_authored_camera(),
+        )
+    }
+
     /// Independent scratch for a locked edit snapshot. Never use the
     /// resident display model: training may have changed its row order.
     pub fn pick(
@@ -113,9 +140,14 @@ impl BrushViewer {
             ids.push(identity);
         }
 
-        self.project_picks(gpu, camera, &transforms, &logits, |projection| {
-            composite(gpu, query.region(), projection, &ids)
-        })
+        self.project_picks(
+            gpu,
+            camera,
+            &transforms,
+            &logits,
+            query.orthographic(),
+            |projection| composite(gpu, query.region(), projection, &ids),
+        )
     }
 
     /// Single-instance rectangle query. The caller holds the same edit
@@ -131,6 +163,26 @@ impl BrushViewer {
         self.pick_rectangle_evaluated(gpu, camera, rect, instance, None, mode)
     }
 
+    pub fn pick_rectangle_with_projection(
+        &self,
+        gpu: &Gpu,
+        camera: Camera,
+        rect: PixelRect,
+        instance: PickInstance<'_>,
+        mode: PickingMode,
+        orthographic: Option<OrthographicProjection>,
+    ) -> Result<Vec<PointRef>, Failure> {
+        self.pick_rectangle_evaluated_with_projection(
+            gpu,
+            camera,
+            rect,
+            instance,
+            None,
+            mode,
+            orthographic,
+        )
+    }
+
     pub fn pick_rectangle_evaluated(
         &self,
         gpu: &Gpu,
@@ -140,6 +192,22 @@ impl BrushViewer {
         scene: Option<&EvaluatedScene>,
         mode: PickingMode,
     ) -> Result<Vec<PointRef>, Failure> {
+        self.pick_rectangle_evaluated_with_projection(
+            gpu, camera, rect, instance, scene, mode, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_rectangle_evaluated_with_projection(
+        &self,
+        gpu: &Gpu,
+        camera: Camera,
+        rect: PixelRect,
+        instance: PickInstance<'_>,
+        scene: Option<&EvaluatedScene>,
+        mode: PickingMode,
+        orthographic: Option<OrthographicProjection>,
+    ) -> Result<Vec<PointRef>, Failure> {
         let model = scene.map_or_else(|| instance.points.parameters(), |s| s.parameters());
         let store = gpu.asset_store();
         let _host = store.cpu_ledger().reserve(
@@ -147,7 +215,12 @@ impl BrushViewer {
                 .checked_mul(160)
                 .ok_or("rectangle size overflow")?,
         )?;
-        let mut points = instance.rectangle_points_evaluated(camera, rect, scene)?;
+        let mut points = instance.rectangle_points_evaluated_with_projection(
+            camera,
+            rect,
+            scene,
+            orthographic,
+        )?;
         let point_ref = |id| PointRef {
             version: instance.version,
             id,
@@ -175,15 +248,22 @@ impl BrushViewer {
             }
             cells.push([x, y, start, u32::try_from(logits.len())?]);
         }
-        let words = self.project_picks(gpu, camera, &transforms, &logits, |projection| {
-            pensieve_gpu::picking::rectangle_winners(
-                gpu,
-                projection,
-                &cells,
-                mode == PickingMode::Dominant,
-                VISIBLE_CONTRIBUTION_THRESHOLD,
-            )
-        })?;
+        let words = self.project_picks(
+            gpu,
+            camera,
+            &transforms,
+            &logits,
+            orthographic,
+            |projection| {
+                pensieve_gpu::picking::rectangle_winners(
+                    gpu,
+                    projection,
+                    &cells,
+                    mode == PickingMode::Dominant,
+                    VISIBLE_CONTRIBUTION_THRESHOLD,
+                )
+            },
+        )?;
         Ok(points
             .into_iter()
             .enumerate()
@@ -208,7 +288,33 @@ impl BrushViewer {
         }
         let model = instance.points.parameters();
         let points = instance.lasso_points(camera)?;
-        self.pick_lasso_projected(gpu, camera, polygon, instance, model, points, mode)
+        self.pick_lasso_projected(gpu, camera, polygon, instance, model, points, mode, None)
+    }
+
+    pub fn pick_lasso_with_projection(
+        &self,
+        gpu: &Gpu,
+        camera: Camera,
+        polygon: &PixelPolygon,
+        instance: PickInstance<'_>,
+        mode: PickingMode,
+        orthographic: Option<OrthographicProjection>,
+    ) -> Result<Vec<PointRef>, Failure> {
+        if !polygon.is_valid() {
+            return Err("invalid lasso polygon".into());
+        }
+        let model = instance.points.parameters();
+        let points = instance.lasso_points_with_projection(camera, orthographic)?;
+        self.pick_lasso_projected(
+            gpu,
+            camera,
+            polygon,
+            instance,
+            model,
+            points,
+            mode,
+            orthographic,
+        )
     }
 
     /// Evaluated counterpart used when crop or modifier visibility is part of
@@ -228,7 +334,7 @@ impl BrushViewer {
         }
         let model = scene.parameters();
         let points = instance.lasso_points_evaluated(camera, scene)?;
-        self.pick_lasso_projected(gpu, camera, polygon, instance, model, points, mode)
+        self.pick_lasso_projected(gpu, camera, polygon, instance, model, points, mode, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -241,6 +347,7 @@ impl BrushViewer {
         model: &pensieve_engine::PackedGaussians,
         mut points: Vec<LassoPoint>,
         mode: PickingMode,
+        orthographic: Option<OrthographicProjection>,
     ) -> Result<Vec<PointRef>, Failure> {
         let point_ref = |id| PointRef {
             version: instance.version,
@@ -287,17 +394,24 @@ impl BrushViewer {
             ]);
         }
         let vertices = polygon.vertices.as_slice();
-        let words = self.project_picks(gpu, camera, &transforms, &logits, |projection| {
-            pensieve_gpu::picking::lasso_winners(
-                gpu,
-                projection,
-                &cells,
-                vertices,
-                mode == PickingMode::Dominant,
-                mode == PickingMode::Through,
-                VISIBLE_CONTRIBUTION_THRESHOLD,
-            )
-        })?;
+        let words = self.project_picks(
+            gpu,
+            camera,
+            &transforms,
+            &logits,
+            orthographic,
+            |projection| {
+                pensieve_gpu::picking::lasso_winners(
+                    gpu,
+                    projection,
+                    &cells,
+                    vertices,
+                    mode == PickingMode::Dominant,
+                    mode == PickingMode::Through,
+                    VISIBLE_CONTRIBUTION_THRESHOLD,
+                )
+            },
+        )?;
         Ok(points
             .into_iter()
             .enumerate()
@@ -312,6 +426,7 @@ impl BrushViewer {
         camera: Camera,
         transforms: &[f32],
         logits: &[f32],
+        orthographic: Option<OrthographicProjection>,
         consume: impl FnOnce(BindGroupEntry<'_>) -> Result<T, Failure>,
     ) -> Result<T, Failure> {
         let n = logits.len();
@@ -320,6 +435,28 @@ impl BrushViewer {
             return Err("pick projection exceeds device limits".into());
         }
         let size = camera.intrinsics.size();
+        if let Some(orthographic) = orthographic {
+            let model = pensieve_engine::PackedGaussians::from_parts(
+                n,
+                1,
+                transforms.to_vec(),
+                vec![0.; 3 * n],
+                logits.to_vec(),
+            )
+            .map_err(|error| format!("orthographic picking parameters: {error:?}"))?;
+            let rows: Vec<u32> = (0..n as u32).collect();
+            let packed =
+                super::project_orthographic(&model, &rows, camera, orthographic, [255; 3], 255);
+            let buffer = super::scene::upload_projection(gpu, &packed)?;
+            return consume(BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: buffer.resource(),
+                    offset: 0,
+                    size: BufferSize::new(buffer.resource().size()),
+                }),
+            });
+        }
         let render = RenderCamera::try_from(camera)?;
         // Degree-zero dummy coefficients: the shared projection kernel also
         // computes color, but the picking shader never reads lanes 6..9.

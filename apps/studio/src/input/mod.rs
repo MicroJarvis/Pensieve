@@ -8,8 +8,11 @@ use pensieve_ui::commands::{
     COMMANDS, Command, Context, Disabled, Intent, Mode, Platform, Registry, Shortcut,
 };
 use pensieve_ui::i18n::Language;
-use pensieve_viewport::Navigation;
-use std::{collections::BTreeSet, time::Duration};
+use pensieve_viewport::{Navigation, ProjectionMode};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 pub(crate) fn activate(mut studio: crate::app::Studio) -> crate::app::Studio {
     studio.input = Some(Dispatcher::default());
@@ -90,6 +93,29 @@ fn emit(owner: Owner, action: Action) -> Route {
     (owner, Some(action), false)
 }
 
+#[derive(Clone, Copy)]
+struct CameraTransition {
+    from: Navigation,
+    target: Navigation,
+    started: Instant,
+}
+
+impl CameraTransition {
+    const DURATION: Duration = Duration::from_millis(180);
+
+    fn sample(self, now: Instant) -> Option<Navigation> {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed >= Self::DURATION {
+            None
+        } else {
+            Some(self.from.lerp(
+                self.target,
+                elapsed.as_secs_f64() / Self::DURATION.as_secs_f64(),
+            ))
+        }
+    }
+}
+
 pub struct Dispatcher {
     registry: Registry<'static>,
     pub context: Context,
@@ -120,6 +146,10 @@ pub struct Dispatcher {
     composing: bool,
     widget_text: bool,
     widget_layer: bool,
+    camera_transition: Option<CameraTransition>,
+    camera_commands: Vec<(Command, Navigation, Navigation)>,
+    projection: ProjectionMode,
+    projection_locked: bool,
 }
 
 impl Default for Dispatcher {
@@ -154,6 +184,10 @@ impl Default for Dispatcher {
             composing: false,
             widget_text: false,
             widget_layer: false,
+            camera_transition: None,
+            camera_commands: Vec::new(),
+            projection: ProjectionMode::Perspective,
+            projection_locked: false,
         }
     }
 }
@@ -188,6 +222,61 @@ impl Dispatcher {
     }
     pub fn camera(&self) -> Navigation {
         self.motion.view
+    }
+
+    /// The shell owns playback. Lock only the effective lens, so pausing
+    /// restores the user's choice without touching the camera or undo stack.
+    pub fn set_projection_locked(&mut self, locked: bool) {
+        self.projection_locked = locked;
+    }
+
+    pub fn projection(&self) -> ProjectionMode {
+        if self.projection_locked {
+            ProjectionMode::Perspective
+        } else {
+            self.projection
+        }
+    }
+
+    pub fn set_projection(&mut self, projection: ProjectionMode) {
+        if !self.projection_locked {
+            self.projection = projection;
+        }
+    }
+
+    /// Start the only camera transition owner. The sampled value is written
+    /// into Motion, so every renderer and input path observes one truth source.
+    pub fn set_camera(&mut self, target: Navigation) {
+        self.exit();
+        let from = self.motion.view;
+        if from == target {
+            self.camera_transition = None;
+            return;
+        }
+        self.camera_transition = Some(CameraTransition {
+            from,
+            target,
+            started: Instant::now(),
+        });
+    }
+
+    pub fn set_camera_from(&mut self, from: Navigation, target: Navigation) {
+        self.motion.view = from;
+        self.set_camera(target);
+    }
+
+    pub fn set_camera_immediate(&mut self, camera: Navigation) {
+        self.camera_transition = None;
+        self.exit();
+        self.motion.view = camera;
+    }
+
+    pub fn interrupt_camera(&mut self) {
+        self.camera_transition = None;
+    }
+
+    pub fn take_camera_commands(&mut self) -> Vec<(Command, Navigation, Navigation)> {
+        std::mem::take(&mut self.camera_commands)
     }
     pub fn composing(&self) -> bool {
         self.composing
@@ -227,6 +316,7 @@ impl Dispatcher {
 
     pub fn suspend(&mut self) {
         self.exit();
+        self.camera_transition = None;
         self.capture = None;
         self.motion.pointer = None;
         self.rect = Rect::NOTHING;
@@ -283,6 +373,15 @@ impl Dispatcher {
             self.integrated = self.frame;
             if self.motion.advance(ctx.input(|i| i.unstable_dt)) {
                 ctx.request_repaint();
+            }
+            if let Some(transition) = self.camera_transition {
+                if let Some(sample) = transition.sample(Instant::now()) {
+                    self.motion.view = sample;
+                    ctx.request_repaint_after(Duration::from_millis(8));
+                } else {
+                    self.motion.view = transition.target;
+                    self.camera_transition = None;
+                }
             }
         }
         if self.capture == Some(Capture::Orbit) {
@@ -393,9 +492,24 @@ impl Dispatcher {
         let frame = ctx.cumulative_frame_nr();
         self.widget_text = ctx.text_edit_focused();
         self.widget_layer = has_layer(ctx);
-        let pad = ctx
-            .data_mut(|d| d.remove_temp::<Vec<usize>>(numpad_id()))
+        let mut pad = ctx
+            .data_mut(|data| data.remove_temp::<Vec<usize>>(numpad_id()))
             .unwrap_or_default();
+        if let Some(native) =
+            ctx.data_mut(|data| data.remove_temp::<Vec<(Key, bool, bool)>>(numpad_id()))
+        {
+            let keys = key_edges(raw);
+            if keys
+                .clone()
+                .map(|(_, key, pressed)| (key, pressed))
+                .eq(native.iter().map(|&(key, pressed, _)| (key, pressed)))
+            {
+                pad.extend(
+                    keys.zip(native)
+                        .filter_map(|((index, _, _), (_, _, on_pad))| on_pad.then_some(index)),
+                );
+            }
+        }
         let start = self.last_serial + 1;
         self.collect(frame, raw, |index| {
             (start + index as u64, pad.contains(&index))
@@ -422,6 +536,7 @@ impl Dispatcher {
         serial: impl Fn(usize) -> (u64, bool),
     ) {
         self.deliveries.clear();
+        self.camera_commands.clear();
         if self.frame.is_some_and(|prev| frame <= prev) {
             raw.events.clear();
             return;
@@ -510,6 +625,9 @@ impl Dispatcher {
 
     fn route(&mut self, e: &Event, pad: bool, candidate: &mut bool) -> Route {
         use PointerButton::{Middle, Primary, Secondary};
+        if self.camera_transition.is_some() && self.is_camera_interrupt(e) {
+            self.interrupt_camera();
+        }
         match *e {
             Event::ModifiersChanged(m) => {
                 self.motion.shift = self.flying() && m.shift;
@@ -810,12 +928,25 @@ impl Dispatcher {
             }
             FlyMode => self.set_fly(!self.flying()),
             Fit => {
+                let from = self.motion.view;
                 self.exit();
                 self.motion.view.focus();
+                self.camera_commands.push((Fit, from, self.motion.view));
             }
             Home => {
+                let from = self.motion.view;
                 self.exit();
                 self.motion.view.reset();
+                self.camera_commands.push((Home, from, self.motion.view));
+            }
+            Projection if self.projection_locked => {
+                return emit(owner, Action::Disabled(Projection, Disabled::OutsideScope));
+            }
+            Projection => {
+                self.projection = match self.projection {
+                    ProjectionMode::Perspective => ProjectionMode::Orthographic,
+                    ProjectionMode::Orthographic => ProjectionMode::Perspective,
+                };
             }
             Grid => self.grid = !self.grid,
             Zen => self.zen = !self.zen,
@@ -838,6 +969,21 @@ impl Dispatcher {
             _ => {}
         }
         emit(owner, Action::Command(intent))
+    }
+
+    fn is_camera_interrupt(&self, event: &Event) -> bool {
+        match event {
+            Event::Key {
+                key: Key::W | Key::A | Key::S | Key::D | Key::Q | Key::E,
+                pressed: true,
+                ..
+            } => true,
+            Event::PointerButton { pressed: true, .. }
+            | Event::MouseWheel { .. }
+            | Event::Zoom(_) => true,
+            Event::PointerMoved(_) => self.capture.is_some() || self.flying(),
+            _ => false,
+        }
     }
 
     fn dismiss(&mut self) -> Route {
@@ -886,6 +1032,25 @@ impl Dispatcher {
 
 fn has_layer(ctx: &egui::Context) -> bool {
     ctx.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ctx)
+}
+
+fn key_edges(input: &RawInput) -> impl Iterator<Item = (usize, Key, bool)> + Clone + '_ {
+    input
+        .events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, event)| match event {
+            Event::Key { key, pressed, .. } => Some((i, *key, *pressed)),
+            _ => None,
+        })
+}
+
+/// Preserve key order independently of pointer events consumed by Studio's HUD.
+pub fn remember_keypad(ctx: &egui::Context, input: &RawInput, pad: &[usize]) {
+    let edges: Vec<_> = key_edges(input)
+        .map(|(i, key, pressed)| (key, pressed, pad.contains(&i)))
+        .collect();
+    ctx.data_mut(|data| data.insert_temp(numpad_id(), edges));
 }
 
 pub fn numpad_id() -> egui::Id {

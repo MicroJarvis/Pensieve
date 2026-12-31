@@ -1139,28 +1139,69 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
     assert!(d.native.app.targets.selected().is_empty());
     d.label("Scene overview");
 
-    // A double click enters the inline rename editor without moving the
-    // camera. Focus remains available through the explicit Focus menu item.
+    // Double-clicking the name edits it without moving the camera.
     d.click(d.label(&model_label));
     let viewport = d.sample();
     d.drag(viewport.center(), viewport.center() + vec2(32., 12.));
-    assert_ne!(
-        d.native.app.input.as_ref().unwrap().camera(),
-        pensieve_viewport::Navigation::default()
-    );
-    let camera = d.native.app.input.as_ref().unwrap().camera();
+    let before_focus = d.native.app.input.as_ref().unwrap().camera();
+    assert_ne!(before_focus, pensieve_viewport::Navigation::default());
     d.double_click(d.label(&model_label));
     assert!(d.shell().rename.is_some());
-    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), camera);
+    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), before_focus);
+    d.draw(vec![]);
+    let projection = d.native.app.input.as_ref().unwrap().projection();
+    for key in [Key::F, Key::Home, Key::Num5] {
+        assert!(d.ctx.text_edit_focused());
+        if key == Key::Num5 {
+            d.native.record_five(0x57);
+        }
+        d.press(key, false);
+        let dispatch = d.native.app.input.as_ref().unwrap();
+        assert!(
+            dispatch
+                .deliveries
+                .iter()
+                .any(|event| event.owner == Owner::Text(Text::Rename))
+        );
+        assert!(
+            dispatch
+                .deliveries
+                .iter()
+                .all(|event| event.action.is_none())
+        );
+        assert_eq!(dispatch.camera(), before_focus);
+        assert_eq!(dispatch.projection(), projection);
+        assert!(d.shell().rename.is_some());
+    }
     d.press(Key::Escape, false);
     d.draw(vec![]);
     assert!(d.shell().rename.is_none());
 
+    // The row's ID prefix is outside the editable name. Focus preserves the
+    // one-point fixture's sampled yaw and pitch rather than resetting them.
+    d.double_click(d.label(&model_label) - vec2(30., 0.));
+    assert!(d.shell().rename.is_none());
+    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), before_focus);
     d.open_menu(d.label(&model_label));
     d.choose("Focus");
-    assert_eq!(
-        d.native.app.input.as_ref().unwrap().camera(),
-        pensieve_viewport::Navigation::default()
+    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), before_focus);
+    // Make an ignored double-click observable even with this degenerate fixture.
+    d.draw(vec![
+        Event::PointerMoved(viewport.center()),
+        Event::Zoom(2.),
+    ]);
+    assert_ne!(d.native.app.input.as_ref().unwrap().camera(), before_focus);
+    d.double_click(d.label(&model_label) - vec2(30., 0.));
+    assert!(d.shell().rename.is_none());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while d.native.app.input.as_ref().unwrap().camera() != before_focus
+        && std::time::Instant::now() < deadline
+    {
+        d.draw(vec![]);
+    }
+    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), before_focus);
+    println!(
+        "LEFT-05 name rename owns F/Home/Numpad5, LEFT-03 ID prefix refocus after zoom and menu focus"
     );
 
     // Multi-selection is preserved when the selected row opens its menu.
@@ -1317,15 +1358,13 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
         assert_eq!(d.shell().collapsed_groups.contains(&first_group), folded);
     }
     d.drag(viewport.center(), viewport.center() + vec2(60., 30.));
-    assert_ne!(
-        d.native.app.input.as_ref().unwrap().camera(),
-        pensieve_viewport::Navigation::default()
-    );
+    let before_menu_focus = d.native.app.input.as_ref().unwrap().camera();
+    assert_ne!(before_menu_focus, pensieve_viewport::Navigation::default());
     d.open_menu(d.label(&model_label));
     d.choose("Focus");
     assert_eq!(
         d.native.app.input.as_ref().unwrap().camera(),
-        pensieve_viewport::Navigation::default()
+        before_menu_focus
     );
     d.open_menu(d.label(&model_label));
     d.choose("Export selected");
