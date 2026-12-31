@@ -34,6 +34,22 @@ pub enum SceneAction {
     ToggleFold(SceneNodeId),
 }
 
+/// Centralize the enabled-state contract so the rendered menu and frame-level
+/// regression tests share the same policy. Read-only scenes keep navigation
+/// and export available while write actions remain visibly disabled.
+pub fn menu_enabled(action: MenuAction, read_only: bool, merge_available: bool) -> bool {
+    match action {
+        MenuAction::Focus | MenuAction::ExportSelected => true,
+        MenuAction::MergeSelected => !read_only && merge_available,
+        MenuAction::NewGroup
+        | MenuAction::Duplicate
+        | MenuAction::Rename
+        | MenuAction::Delete
+        | MenuAction::ImportModel => !read_only,
+        MenuAction::ExpandAll | MenuAction::CollapseAll => true,
+    }
+}
+
 pub fn filtered_scene_ids(
     viewer: &Viewer,
     query: &str,
@@ -74,7 +90,7 @@ pub fn scene_panels(
         if !*compact_open {
             return Ok(Vec::new());
         }
-        return Ok(Panel::left("compact scene")
+        return Panel::left("compact scene")
             .exact_size((width * 0.56).min(255.))
             .resizable(false)
             .show(ui, |ui| {
@@ -96,7 +112,7 @@ pub fn scene_panels(
                     })
                     .inner
             })
-            .inner?);
+            .inner;
     }
     let actions = Panel::left("scene")
         .default_size(220.)
@@ -271,7 +287,7 @@ fn node_menu(
     menu_item(
         menu,
         "scene.menu.focus",
-        true,
+        menu_enabled(MenuAction::Focus, read_only, merge_available),
         language,
         actions,
         MenuAction::Focus,
@@ -279,7 +295,7 @@ fn node_menu(
     menu_item(
         menu,
         "scene.menu.new_group",
-        !read_only,
+        menu_enabled(MenuAction::NewGroup, read_only, merge_available),
         language,
         actions,
         MenuAction::NewGroup,
@@ -287,7 +303,7 @@ fn node_menu(
     menu_item(
         menu,
         "scene.menu.duplicate",
-        !read_only,
+        menu_enabled(MenuAction::Duplicate, read_only, merge_available),
         language,
         actions,
         MenuAction::Duplicate,
@@ -295,14 +311,14 @@ fn node_menu(
     menu_item(
         menu,
         "scene.menu.rename",
-        !read_only,
+        menu_enabled(MenuAction::Rename, read_only, merge_available),
         language,
         actions,
         MenuAction::Rename,
     );
     let merge = menu
         .add_enabled(
-            !read_only && merge_available,
+            menu_enabled(MenuAction::MergeSelected, read_only, merge_available),
             Button::new(text("scene.menu.merge_selected", language)),
         )
         .on_hover_text(text("scene.menu.merge_hint", language));
@@ -313,13 +329,13 @@ fn node_menu(
     menu_item(
         menu,
         "scene.menu.export_selected",
-        true,
+        menu_enabled(MenuAction::ExportSelected, read_only, merge_available),
         language,
         actions,
         MenuAction::ExportSelected,
     );
     let delete = menu.add_enabled(
-        !read_only,
+        menu_enabled(MenuAction::Delete, read_only, merge_available),
         Button::new(
             RichText::new(text("scene.menu.delete", language))
                 .color(egui::Color32::from_rgb(252, 165, 165)),
@@ -336,7 +352,7 @@ fn blank_menu(menu: &mut Ui, read_only: bool, language: Language, actions: &mut 
     menu_item(
         menu,
         "scene.menu.new_group",
-        !read_only,
+        menu_enabled(MenuAction::NewGroup, read_only, false),
         language,
         actions,
         MenuAction::NewGroup,
@@ -344,7 +360,7 @@ fn blank_menu(menu: &mut Ui, read_only: bool, language: Language, actions: &mut 
     menu_item(
         menu,
         "scene.menu.import_model",
-        !read_only,
+        menu_enabled(MenuAction::ImportModel, read_only, false),
         language,
         actions,
         MenuAction::ImportModel,
@@ -352,7 +368,7 @@ fn blank_menu(menu: &mut Ui, read_only: bool, language: Language, actions: &mut 
     menu_item(
         menu,
         "scene.menu.expand_all",
-        true,
+        menu_enabled(MenuAction::ExpandAll, read_only, false),
         language,
         actions,
         MenuAction::ExpandAll,
@@ -360,7 +376,7 @@ fn blank_menu(menu: &mut Ui, read_only: bool, language: Language, actions: &mut 
     menu_item(
         menu,
         "scene.menu.collapse_all",
-        true,
+        menu_enabled(MenuAction::CollapseAll, read_only, false),
         language,
         actions,
         MenuAction::CollapseAll,

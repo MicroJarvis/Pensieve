@@ -100,7 +100,7 @@ entries![
         "Select at least 2 Gaussian models"
     ),
     ("scene.menu.export_selected", "导出所选", "Export selected"),
-    ("scene.menu.delete", "删除", "Delete  ·  Del"),
+    ("scene.menu.delete", "删除  ·  Del", "Delete  ·  Del"),
     ("scene.menu.import_model", "导入模型", "Import model"),
     ("scene.menu.expand_all", "全部展开", "Expand all"),
     ("scene.menu.collapse_all", "全部折叠", "Collapse all"),

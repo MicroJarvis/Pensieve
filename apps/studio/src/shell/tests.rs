@@ -39,11 +39,15 @@ fn fixture(root: &Path) -> Arc<File> {
 }
 
 fn button(pos: Pos2, pressed: bool) -> Event {
+    button_with(pos, pressed, Modifiers::NONE)
+}
+
+fn button_with(pos: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
     Event::PointerButton {
         pos,
         pressed,
         button: PointerButton::Primary,
-        modifiers: Modifiers::NONE,
+        modifiers,
     }
 }
 
@@ -295,6 +299,44 @@ impl Desktop {
             button(p, false),
         ]);
     }
+    fn click_with(&mut self, p: Pos2, modifiers: Modifiers) {
+        self.draw(vec![
+            Event::ModifiersChanged(modifiers),
+            Event::PointerMoved(p),
+            button_with(p, true, modifiers),
+            button_with(p, false, modifiers),
+        ]);
+        self.draw(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    }
+    fn secondary_click(&mut self, p: Pos2) {
+        self.draw(vec![
+            Event::PointerMoved(p),
+            Event::PointerButton {
+                pos: p,
+                pressed: true,
+                button: PointerButton::Secondary,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        self.draw(vec![Event::PointerButton {
+            pos: p,
+            pressed: false,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    fn double_click(&mut self, p: Pos2) {
+        self.draw(vec![
+            Event::PointerMoved(p),
+            button(p, true),
+            button(p, false),
+        ]);
+        self.draw(vec![
+            Event::PointerMoved(p),
+            button(p, true),
+            button(p, false),
+        ]);
+    }
     fn press(&mut self, key: Key, primary: bool) {
         let modifiers = Modifiers {
             command: primary,
@@ -518,18 +560,32 @@ impl Desktop {
         self.native.app.shell.page = Page::History;
         self.native.app.shell.clear_filter();
         self.draw(vec![]);
-        assert!(self.labels.iter().any(|(label, _)| label == "No history yet"));
-        assert!(self.labels.iter().any(|(label, _)| label == "Project history"));
+        assert!(
+            self.labels
+                .iter()
+                .any(|(label, _)| label == "No history yet")
+        );
+        assert!(
+            self.labels
+                .iter()
+                .any(|(label, _)| label == "Project history")
+        );
         assert!(self.labels.iter().any(|(label, _)| label == "Edit Run"));
 
         self.native.app.shell.filter = "history-missing".to_owned();
         self.native.app.shell.pending_filter.clear();
         self.draw(vec![]);
-        assert!(self
-            .labels
-            .iter()
-            .any(|(label, _)| label.contains("history-missing")));
-        assert!(!self.labels.iter().any(|(label, _)| label == "Project history"));
+        assert!(
+            self.labels
+                .iter()
+                .any(|(label, _)| label.contains("history-missing"))
+        );
+        assert!(
+            !self
+                .labels
+                .iter()
+                .any(|(label, _)| label == "Project history")
+        );
         assert!(!self.labels.iter().any(|(label, _)| label == "Edit Run"));
 
         self.native.app.viewer.add_group().unwrap();
@@ -542,19 +598,33 @@ impl Desktop {
         self.native.app.shell.collapsed_groups.insert(outer);
         self.draw(vec![]);
         let inner_name = format!("Group {}", inner.0);
-        assert!(!self.labels.iter().any(|(label, _)| label.contains(&inner_name)));
+        assert!(
+            !self
+                .labels
+                .iter()
+                .any(|(label, _)| label.contains(&inner_name))
+        );
         assert!(self.labels.iter().any(|(label, _)| label == "▸"));
 
         self.native.app.shell.filter = inner_name.clone();
         self.native.app.shell.pending_filter.clear();
         self.draw(vec![]);
-        assert!(self.labels.iter().any(|(label, _)| label.contains(&inner_name)));
+        assert!(
+            self.labels
+                .iter()
+                .any(|(label, _)| label.contains(&inner_name))
+        );
         assert!(self.labels.iter().any(|(label, _)| label == "▾"));
         assert!(self.native.app.shell.collapsed_groups.contains(&outer));
 
         self.native.app.shell.clear_filter();
         self.draw(vec![]);
-        assert!(!self.labels.iter().any(|(label, _)| label.contains(&inner_name)));
+        assert!(
+            !self
+                .labels
+                .iter()
+                .any(|(label, _)| label.contains(&inner_name))
+        );
         assert!(self.labels.iter().any(|(label, _)| label == "▸"));
         assert!(self.native.app.shell.collapsed_groups.contains(&outer));
         let model = self
@@ -800,6 +870,263 @@ impl Desktop {
         self.native.app.shell.chrome = Chrome::default();
         self.draw(vec![]);
     }
+}
+
+fn wait_for_load(d: &mut Desktop) {
+    let start = std::time::Instant::now();
+    loop {
+        d.draw(vec![]);
+        if d.native
+            .app
+            .load
+            .as_ref()
+            .is_some_and(|load| load.progress().result.is_some())
+        {
+            d.draw(vec![]);
+            return;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn scene_label(d: &Desktop, id: pensieve_application::viewer::SceneNodeId) -> String {
+    let row = d
+        .native
+        .app
+        .viewer
+        .rows()
+        .into_iter()
+        .find(|row| row.id == id)
+        .unwrap();
+    format!("#{}  {}", id.0, row.node.name)
+}
+
+fn scene_snapshot(d: &Desktop) -> Vec<(u64, String, Option<u64>, bool, bool)> {
+    d.native
+        .app
+        .viewer
+        .rows()
+        .into_iter()
+        .map(|row| {
+            (
+                row.id.0,
+                row.node.name.clone(),
+                row.node.parent.map(|id| id.0),
+                row.visible,
+                row.effective,
+            )
+        })
+        .collect()
+}
+
+/// Real Native<Studio> frame-level coverage for scene targets and menus.
+/// This is called by the standalone integration target as well as retained in
+/// the shell regression binary so the same Metal fixture exercises both paths.
+pub(crate) fn exercise_scene_multiselect() {
+    let source = pollster::block_on(Source::request(Backends::METAL)).unwrap();
+    let h = pollster::block_on(source.open()).unwrap();
+    let mut d = Desktop::new(h.clone());
+    let root = tempfile::tempdir().unwrap();
+    d.drop = Some(fixture(root.path()));
+    wait_for_load(&mut d);
+
+    // Add two groups through the real Viewer, then redraw the actual shell.
+    d.native.app.viewer.add_group().unwrap();
+    d.native
+        .app
+        .targets
+        .adopt_viewer_selection(&d.native.app.viewer);
+    d.native.app.viewer.add_group().unwrap();
+    d.native
+        .app
+        .targets
+        .adopt_viewer_selection(&d.native.app.viewer);
+    d.draw(vec![]);
+
+    let rows = d.native.app.viewer.rows();
+    let model = rows
+        .iter()
+        .find(|row| {
+            matches!(
+                row.node.kind,
+                pensieve_application::viewer::NodeKind::Instance(_)
+            )
+        })
+        .unwrap()
+        .id;
+    let groups: Vec<_> = rows
+        .iter()
+        .filter(|row| matches!(row.node.kind, pensieve_application::viewer::NodeKind::Group))
+        .map(|row| row.id)
+        .filter(|id| id.0 > 2)
+        .collect();
+    assert_eq!(groups.len(), 2);
+    let first_group = groups[0];
+    let second_group = groups[1];
+    let model_label = scene_label(&d, model);
+    let first_group_label = scene_label(&d, first_group);
+    let second_group_label = scene_label(&d, second_group);
+    d.label(&model_label);
+    d.label(&first_group_label);
+    d.label(&second_group_label);
+
+    let versions = d.native.app.viewer.versions().len();
+    d.click(d.label(&model_label));
+    assert_eq!(d.native.app.targets.selected().len(), 1);
+    assert!(d.native.app.targets.selected().contains(&model));
+    d.click_with(
+        d.label(&second_group_label),
+        Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        },
+    );
+    let selected = d.native.app.targets.selected();
+    assert!(selected.contains(&model));
+    assert!(selected.contains(&first_group));
+    assert!(selected.contains(&second_group));
+    assert_eq!(selected.len(), 3);
+    d.click(d.label(&model_label));
+    d.click_with(
+        d.label(&first_group_label),
+        Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        },
+    );
+    assert_eq!(d.native.app.targets.selected().len(), 2);
+    assert!(d.native.app.targets.selected().contains(&model));
+    assert!(d.native.app.targets.selected().contains(&first_group));
+    d.click_with(
+        d.label(&first_group_label),
+        Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        },
+    );
+    assert_eq!(d.native.app.targets.selected().len(), 1);
+    assert!(d.native.app.targets.selected().contains(&model));
+    d.native.app.viewer.set_node_visible(model, false).unwrap();
+    d.draw(vec![]);
+    d.click(d.label(&model_label));
+    assert!(d.native.app.targets.selected().contains(&model));
+    assert!(
+        !d.native
+            .app
+            .viewer
+            .rows()
+            .into_iter()
+            .find(|r| r.id == model)
+            .unwrap()
+            .effective
+    );
+    let before = scene_snapshot(&d);
+
+    // Empty tree space clears all targets and switches the inspector to overview.
+    let blank = pos2(20., 580.);
+    d.click(blank);
+    assert!(d.native.app.targets.selected().is_empty());
+    d.label("Scene overview");
+
+    // A double click on a row still invokes focus after selecting it.
+    d.click(d.label(&model_label));
+    let viewport = d.sample();
+    d.drag(viewport.center(), viewport.center() + vec2(32., 12.));
+    d.double_click(d.label(&model_label));
+    assert_eq!(
+        d.native.app.input.as_ref().unwrap().camera(),
+        pensieve_viewport::Navigation::default()
+    );
+
+    // Multi-selection is preserved when the selected row opens its menu.
+    d.click(d.label(&model_label));
+    d.click_with(
+        d.label(&first_group_label),
+        Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        },
+    );
+    let selected_before_menu = d.native.app.targets.selected().clone();
+    d.secondary_click(d.label(&model_label));
+    d.draw(vec![]);
+    assert_eq!(*d.native.app.targets.selected(), selected_before_menu);
+    let camera = d.native.app.input.as_ref().unwrap().camera();
+    d.press(Key::Escape, false);
+    assert_eq!(*d.native.app.targets.selected(), selected_before_menu);
+    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), camera);
+
+    // A click outside an open menu closes it without reaching the viewport.
+    d.secondary_click(d.label(&model_label));
+    d.draw(vec![]);
+    let camera = d.native.app.input.as_ref().unwrap().camera();
+    let viewport = d.sample();
+    d.click(viewport.center());
+    assert_eq!(*d.native.app.targets.selected(), selected_before_menu);
+    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), camera);
+
+    // The blank context menu has four entries and the fold actions mutate the
+    // actual shell collapse set.
+    d.secondary_click(blank);
+    d.draw(vec![]);
+    d.native
+        .app
+        .apply_scene_actions(vec![pensieve_ui::scene::SceneAction::Menu(
+            pensieve_ui::scene::MenuAction::CollapseAll,
+        )]);
+    assert!(d.native.app.shell.collapsed_groups.contains(&first_group));
+    d.secondary_click(blank);
+    d.draw(vec![]);
+    d.native
+        .app
+        .apply_scene_actions(vec![pensieve_ui::scene::SceneAction::Menu(
+            pensieve_ui::scene::MenuAction::ExpandAll,
+        )]);
+    assert!(d.native.app.shell.collapsed_groups.is_empty());
+
+    // The enabled policy is shared by the renderer and this frame-level
+    // assertion. Five write actions are disabled, Focus and Export remain.
+    use pensieve_ui::scene::{MenuAction, menu_enabled};
+    let disabled = [
+        MenuAction::NewGroup,
+        MenuAction::Duplicate,
+        MenuAction::Rename,
+        MenuAction::MergeSelected,
+        MenuAction::Delete,
+    ];
+    assert!(
+        disabled
+            .iter()
+            .all(|action| !menu_enabled(*action, true, true))
+    );
+    assert!(menu_enabled(MenuAction::Focus, true, false));
+    assert!(menu_enabled(MenuAction::ExportSelected, true, false));
+    for language in [
+        pensieve_ui::i18n::Language::En,
+        pensieve_ui::i18n::Language::Zh,
+    ] {
+        assert!(pensieve_ui::i18n::text("scene.menu.focus", language).is_some());
+        assert!(
+            pensieve_ui::i18n::text("scene.menu.delete", language)
+                .unwrap()
+                .contains("Del")
+        );
+        assert!(pensieve_ui::i18n::text("scene.menu.merge_hint", language).is_some());
+    }
+    d.native.app.preferences.language = pensieve_ui::i18n::Language::Zh;
+    d.draw(vec![]);
+    d.label("场景");
+    d.native.app.preferences.language = pensieve_ui::i18n::Language::En;
+    d.draw(vec![]);
+    d.label("Scene");
+
+    // Selection and menu traffic did not mutate scene rows or load history.
+    assert_eq!(scene_snapshot(&d), before);
+    assert_eq!(d.native.app.viewer.versions().len(), versions);
+    assert!(d.native.app.project.is_none());
+    drop(d);
+    h.wait(None).unwrap();
 }
 
 pub(super) fn exercise() {

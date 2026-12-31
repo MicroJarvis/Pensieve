@@ -43,6 +43,12 @@ pub(crate) use existing::setup;
 
 pub(crate) use self::intent::{DropTarget, classify_drop, unsupported_drop_message};
 
+#[cfg(all(test, target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn scene_multiselect_metal_frames() {
+    shell::tests::exercise_scene_multiselect();
+}
+
 fn preview_hover(paths: Vec<PathBuf>) -> Option<intent::DropPreview> {
     (!paths.is_empty()).then(|| intent::preview_drop(paths))
 }
