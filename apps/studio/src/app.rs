@@ -51,6 +51,12 @@ pub(crate) fn scene_multiselect_metal_frames(
     shell::tests::exercise_scene_multiselect(check);
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn top_metal_frames(check: impl FnOnce(&mut shell::tests::Desktop, &Path)) {
+    shell::tests::exercise_top(check);
+}
+
 fn preview_hover(paths: Vec<PathBuf>) -> Option<intent::DropPreview> {
     (!paths.is_empty()).then(|| intent::preview_drop(paths))
 }
@@ -95,9 +101,10 @@ fn take_popup_events(
     ctx: &egui::Context,
     input: &mut egui::RawInput,
     buttons: &mut Vec<egui::PointerButton>,
+    top: Option<egui::Rect>,
 ) -> Vec<egui::Event> {
     use egui::{Event, Key, Popup};
-    let mut scene = pensieve_ui::scene::menu_rect(ctx);
+    let mut scene = top.or_else(|| pensieve_ui::scene::menu_rect(ctx));
     if !Popup::is_any_open(ctx) && buttons.is_empty() {
         return Vec::new();
     }
@@ -127,6 +134,10 @@ fn take_popup_events(
                     return false;
                 }
             }
+            Event::Key {
+                key: Key::ArrowDown | Key::ArrowUp | Key::Enter,
+                ..
+            } if top.is_some() => {}
             Event::Key {
                 key: Key::Escape, ..
             } if scene.is_some() => {
@@ -186,7 +197,10 @@ pub(crate) fn launch<A: eframe::App + 'static>(
         eprintln!("eframe format={:?}", state.target_format);
         let renderer = state.renderer.clone();
         pensieve_ui::apply_darkroom_theme(&cc.egui_ctx);
-        let studio = Studio::new(owner.clone(), renderer.clone())?;
+        let mut studio = Studio::new(owner.clone(), renderer.clone())?;
+        if let Some(path) = pensieve_studio::preferences::user_preferences() {
+            studio.load_preferences(path, &cc.egui_ctx);
+        }
         let native = Native::new(owner, renderer, wrap(studio));
         #[cfg(target_os = "macos")]
         let native = Native {
@@ -203,7 +217,310 @@ pub(crate) fn launch<A: eframe::App + 'static>(
 
 type Renderer = Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>;
 
+use pensieve_editor::document::{Document, Instance, Kind, Node, Scene};
+use pensieve_project::{Project, ProjectError, Workflow};
+use pensieve_ui::chrome::ProjectStatus;
+use std::path::Path;
+
+struct Mounted {
+    path: PathBuf,
+    metadata: pensieve_project::Metadata,
+    // Keep the actual OS lock (or reader pin) until close or transfer to the writer.
+    lease: Option<Arc<Project>>,
+    reader: bool,
+    // A disk workspace may contain editor history, datasets or runs which the
+    // model viewer cannot reconstruct. Never overwrite it with a viewer snapshot.
+    external: bool,
+}
+
+impl Mounted {
+    fn open(path: PathBuf) -> Result<Self, ProjectError> {
+        let (lease, reader) = match Project::open(&path) {
+            Ok(project) => (project, false),
+            Err(ProjectError::Busy) => (Project::open_read_only(&path)?, true),
+            Err(e) => return Err(e),
+        };
+        if lease.metadata().format_version != pensieve_project::FORMAT_VERSION {
+            return Err(ProjectError::UnsupportedVersion(
+                lease.metadata().format_version,
+            ));
+        }
+        Ok(Self {
+            path,
+            metadata: lease.metadata().clone(),
+            lease: Some(Arc::new(lease)),
+            reader,
+            external: true,
+        })
+    }
+}
+
+#[derive(Default)]
+struct ProjectState {
+    mounted: Option<Mounted>,
+    untitled: bool,
+    source: Option<PathBuf>,
+    saved: Option<Scene>,
+    announced: bool,
+    saving: Option<std::thread::JoinHandle<Result<(Mounted, Scene), ProjectError>>>,
+    failure: Option<&'static str>,
+}
+
+// Immutable host versions stay pinned for the duration of the background write.
+// Selection and camera motion are deliberately outside the document comparison.
+struct FrozenScene {
+    scene: Scene,
+    assets: Vec<Arc<pensieve_gpu::HostPoints>>,
+}
+
+impl FrozenScene {
+    fn document(&self, project: &Project) -> Result<Document, ProjectError> {
+        let points = self
+            .assets
+            .iter()
+            .map(|host| {
+                project
+                    .gaussian_asset(host.points().version())
+                    .map(|asset| Arc::new(asset.points))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Document::new(self.scene.clone(), points).map_err(ProjectError::Invalid)
+    }
+
+    fn create(&self, path: &Path, original: Option<&Project>) -> Result<Project, ProjectError> {
+        let id = format!(
+            "studio-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or(ProjectError::Invalid("name"))?;
+        Project::create_populated(path, &id, name, |p| {
+            if let Some(source) = original {
+                // Never silently drop training data or reconstruct lineage from guessed IDs.
+                if !source.dataset_ids()?.is_empty() || !source.run_ids()?.is_empty() {
+                    return Err(ProjectError::Invalid("project tools required"));
+                }
+                for version in source.gaussian_versions()? {
+                    let asset = source.gaussian_asset(version)?;
+                    p.save_gaussian_asset(
+                        &asset.points,
+                        asset.index.lineage,
+                        asset.index.chunk_size,
+                    )?;
+                }
+                if let Some(ws) = source.load_scene()? {
+                    p.save_scene(&ws.document, &ws.workflow)?;
+                }
+            } else {
+                for host in &self.assets {
+                    p.save_gaussian_asset(host.points(), Default::default(), 65536)?;
+                }
+                p.save_scene(&self.document(p)?, &Workflow::default())?;
+            }
+            Ok(())
+        })
+    }
+
+    fn publish(&self, project: Project, external: bool) -> Result<(), ProjectError> {
+        let (doc, workflow) = if external && let Some(ws) = project.load_scene()? {
+            (ws.document, ws.workflow)
+        } else {
+            (self.document(&project)?, Workflow::default())
+        };
+        let mut writer = project.into_save_session(doc, workflow)?;
+        writer.start(4096, |_| true)?;
+        let receipt = writer.finish()?;
+        writer.publish(&receipt)
+    }
+}
+
+impl Studio {
+    fn viewer_scene(&self) -> Scene {
+        use pensieve_application::viewer::NodeKind;
+        let Some(graph) = self.viewer.project() else {
+            return Scene::default();
+        };
+        let mut scene = Scene {
+            id: graph.scene_id().0,
+            ..Default::default()
+        };
+        for row in self.viewer.rows() {
+            let mut node = Node::new(
+                row.id.0,
+                row.node.parent.map(|id| id.0),
+                &row.node.name,
+                Kind::Group,
+            );
+            node.visible = row.visible;
+            if let NodeKind::Instance(asset) = row.node.kind {
+                let state = graph.instance(row.id).expect("viewer instance");
+                let mut model = Instance::new(self.viewer.versions()[&asset].version);
+                model.tint = state.tint;
+                model.opacity = state.opacity;
+                node.kind = Kind::Instance(model);
+                let (scale, rotation, position) =
+                    state.local.matrix().to_scale_rotation_translation();
+                node.local = pensieve_editor::Transform {
+                    translation: position.to_array(),
+                    rotation_xyzw: rotation.to_array(),
+                    scale: scale.to_array(),
+                };
+            }
+            scene.nodes.push(node);
+        }
+        scene
+    }
+
+    fn has_document(&self) -> bool {
+        self.document.mounted.is_some()
+            || self.document.untitled
+            || self.document.source.is_some()
+            || self.populated()
+    }
+
+    fn project_status(&self) -> ProjectStatus {
+        if self.document.saving.is_some() {
+            ProjectStatus::Saving
+        } else if self.document.failure.is_some() {
+            ProjectStatus::Failed
+        } else if self.scene_read_only() {
+            ProjectStatus::ReadOnly
+        } else if self.document.saved.as_ref() == Some(&self.viewer_scene()) {
+            ProjectStatus::Saved
+        } else {
+            ProjectStatus::Dirty
+        }
+    }
+
+    fn project_path(&self) -> Option<&Path> {
+        self.document
+            .mounted
+            .as_ref()
+            .map(|m| m.path.as_path())
+            .or(self.document.source.as_deref())
+    }
+
+    fn begin_save(&mut self, destination: Option<PathBuf>) {
+        let external = self.document.mounted.as_ref().is_some_and(|m| m.external);
+        if self.document.saving.is_some()
+            || !self.has_document()
+            || self.shell.busy
+            || (destination.is_none() && self.scene_read_only())
+        {
+            return;
+        }
+        let scene = self.viewer_scene();
+        let assets = scene
+            .versions()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|version| self.viewer.resolve(version))
+            .collect::<Result<Vec<_>, _>>();
+        let Ok(assets) = assets else {
+            self.document.failure = Some("project.save_failed");
+            return;
+        };
+        let frozen = FrozenScene { scene, assets };
+        let current = self.document.mounted.as_mut();
+        let Some(path) = destination
+            .as_ref()
+            .or_else(|| current.as_ref().map(|m| &m.path))
+            .cloned()
+        else {
+            return;
+        };
+        // Clone the pinned input, never reopen a mutable pathname for Save As.
+        let source = current
+            .as_ref()
+            .filter(|m| m.external && destination.is_some())
+            .and_then(|m| m.lease.clone());
+        let lease = if destination.is_none() {
+            current.and_then(|m| m.lease.take())
+        } else {
+            None
+        };
+        self.document.failure = None;
+        self.document.announced = false;
+        self.document.saving = Some(std::thread::spawn(move || {
+            let project = if destination.is_some() {
+                if external && source.is_none() {
+                    return Err(ProjectError::Changed);
+                }
+                frozen.create(&path, source.as_deref())?
+            } else {
+                frozen.publish(
+                    lease
+                        .and_then(Arc::into_inner)
+                        .ok_or(ProjectError::Changed)?,
+                    external,
+                )?;
+                Project::open(&path)?
+            };
+            Ok((
+                Mounted {
+                    path,
+                    metadata: project.metadata().clone(),
+                    lease: Some(Arc::new(project)),
+                    reader: false,
+                    external,
+                },
+                frozen.scene,
+            ))
+        }));
+    }
+
+    fn poll_save(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.document.saving else {
+            return;
+        };
+        // The first pass after invocation must expose progress even for an
+        // instant write. Subsequent passes only join a completed worker.
+        if !self.document.announced || !job.is_finished() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+        match self.document.saving.take().unwrap().join() {
+            Ok(Ok((mounted, scene))) => {
+                self.document.mounted = Some(mounted);
+                self.document.saved = Some(scene);
+                self.document.untitled = false;
+                self.input.as_mut().unwrap().context.read_only = false;
+            }
+            error => {
+                if let Some(m) = &mut self.document.mounted
+                    && m.lease.is_none()
+                {
+                    m.lease = Project::open(&m.path)
+                        .ok()
+                        .filter(|p| p.metadata() == &m.metadata)
+                        .map(Arc::new);
+                    m.reader = m.lease.is_none();
+                }
+                self.document.failure = Some(
+                    if matches!(
+                        error,
+                        Ok(Err(ProjectError::Invalid("project tools required")))
+                    ) {
+                        "project.unsupported"
+                    } else {
+                        "project.save_failed"
+                    },
+                );
+            }
+        }
+    }
+}
+
 pub(crate) struct Studio {
+    document: ProjectState,
+    preference_file: Option<PathBuf>,
+    fonts: pensieve_studio::fonts::FontManager,
     pub(crate) owner: Handles,
     renderer: Renderer,
     brush: BrushViewer,
@@ -332,7 +649,36 @@ impl Studio {
             image,
             completed: Arc::default(),
             preferences: Default::default(),
+            document: Default::default(),
+            preference_file: None,
+            fonts: Default::default(),
         })
+    }
+
+    fn load_preferences(&mut self, path: PathBuf, ctx: &egui::Context) {
+        use pensieve_studio::preferences::{PreferenceIssue, UiPreferences};
+        let load = UiPreferences::load(&path);
+        self.shell.warning = match load.issue {
+            Some(PreferenceIssue::Invalid) => Some("error.preference_invalid"),
+            Some(PreferenceIssue::Unreadable) => Some("error.preference_unreadable"),
+            _ => None,
+        };
+        self.preference_file = Some(path);
+        self.preferences = load.preferences;
+        self.shell.chrome.layout.widths = [
+            self.preferences.left_panel_width,
+            self.preferences.right_panel_width,
+        ];
+        ctx.set_zoom_factor(self.preferences.interface_scale);
+        self.set_language(ctx, self.preferences.language);
+    }
+
+    fn set_language(&mut self, ctx: &egui::Context, language: pensieve_ui::i18n::Language) {
+        self.preferences.language = self.fonts.apply(ctx, language);
+        if language != self.preferences.language {
+            self.shell.warning = Some("error.font_unavailable");
+        }
+        ctx.request_repaint();
     }
 
     fn suspend_selection(&mut self) {
@@ -447,14 +793,21 @@ impl Studio {
                     .import(*v, file.to_string())
                     .map(|()| {
                         self.targets.adopt_viewer_selection(&self.viewer);
+                        if self.document.source.is_none() && !self.document.untitled {
+                            self.document.source = self
+                                .path
+                                .as_deref()
+                                .and_then(|p| std::path::absolute(p).ok());
+                        }
                         self.fit_after_load = true;
                         let points = self.viewer.selected_asset().map_or(0, |asset| asset.points);
                         self.toast = Some((
-                            format!(
-                                "{} {file} · {points} points",
-                                pensieve_ui::i18n::text("loading.completed", language)
-                                    .unwrap_or("Import complete")
-                            ),
+                            pensieve_ui::i18n::format(
+                                "loading.toast",
+                                language,
+                                &[("points", &points.to_string()), ("file", &file)],
+                            )
+                            .unwrap(),
                             Instant::now() + Duration::from_secs(3),
                         ));
                         format!("Loaded asset {}", v.asset.0)
@@ -476,12 +829,13 @@ impl Studio {
             && Instant::now() < *until
         {
             egui::Area::new(egui::Id::new("studio-import-toast"))
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16., 8.))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16., 48.))
                 .order(egui::Order::Foreground)
                 .interactable(false)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.label(message);
+                        ui.set_max_width((ui.ctx().content_rect().width() - 48.).clamp(80., 450.));
+                        ui.add(egui::Label::new(message).truncate());
                     });
                 });
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -580,6 +934,17 @@ impl Studio {
     }
 
     fn open_path(&mut self, ui: &mut egui::Ui, path: PathBuf) {
+        if matches!(classify_drop(&path), DropTarget::Ply | DropTarget::Sog)
+            && (self.scene_read_only()
+                || self.document.mounted.as_ref().is_some_and(|m| m.external))
+        {
+            self.shell.warning = Some(if self.scene_read_only() {
+                "project.readonly_hint"
+            } else {
+                "project.loaded"
+            });
+            return;
+        }
         match classify_drop(&path) {
             DropTarget::Project => {
                 let project_path = if path
@@ -590,13 +955,16 @@ impl Studio {
                 } else {
                     path.clone()
                 };
-                self.project = Some(pensieve_ui::project::Desktop::startup(&project_path));
+                if self.input.is_some() && !self.shell.diagnostic {
+                    self.open_document(project_path);
+                } else {
+                    self.project = Some(pensieve_ui::project::Desktop::startup(&project_path));
+                }
                 self.error = None;
                 ui.ctx().request_repaint();
             }
             DropTarget::TrainingWorkspace => {
-                self.notice =
-                    Some("照片/视频重建配置向导尚未接入（Phase 2），未创建任务或修改场景。".into());
+                self.notice = Some(self.tr("picker.media_pending").into());
                 ui.ctx().request_repaint();
             }
             DropTarget::Unsupported => {
@@ -759,14 +1127,17 @@ impl Studio {
             | None => Operation::PickFile,
         };
         let filter = match card {
-            Some(pensieve_ui::WelcomeCard::Model) => Some(("3DGS model", &["ply", "sog"][..])),
+            Some(pensieve_ui::WelcomeCard::Model) => {
+                Some((self.tr("picker.model"), &["ply", "sog"][..]))
+            }
             Some(pensieve_ui::WelcomeCard::Project) => {
-                Some(("Pensieve project", &["pensieve", "json"][..]))
+                Some((self.tr("picker.project"), &["pensieve", "json"][..]))
             }
             Some(pensieve_ui::WelcomeCard::Media) | None => None,
-            Some(pensieve_ui::WelcomeCard::MediaVideo) => {
-                Some(("Video", &["mp4", "mov", "m4v", "mkv", "webm", "avi"][..]))
-            }
+            Some(pensieve_ui::WelcomeCard::MediaVideo) => Some((
+                self.tr("picker.video"),
+                &["mp4", "mov", "m4v", "mkv", "webm", "avi"][..],
+            )),
         };
         let mut port = Native {
             frame,
@@ -811,25 +1182,21 @@ impl Studio {
                     if !valid {
                         self.notice = Some(match card {
                             Some(pensieve_ui::WelcomeCard::Model) => {
-                                "模型入口只接受 .ply 或 .sog 文件。".into()
+                                self.tr("picker.model_error").into()
                             }
                             Some(pensieve_ui::WelcomeCard::Project) => {
-                                "工程入口只接受 .pensieve、project.json 或含 project.json 的目录。"
-                                    .into()
+                                self.tr("picker.project_error").into()
                             }
                             Some(pensieve_ui::WelcomeCard::Media)
                             | Some(pensieve_ui::WelcomeCard::MediaVideo) => {
-                                "媒体入口只接受照片目录或视频文件，当前选择已拒收。".into()
+                                self.tr("picker.media_error").into()
                             }
                             None => unsupported_drop_message(&path),
                         });
                     } else if card == Some(pensieve_ui::WelcomeCard::Media)
                         || card == Some(pensieve_ui::WelcomeCard::MediaVideo)
                     {
-                        self.notice = Some(
-                            "照片/视频重建配置向导尚未接入（Phase 2），未创建任务或修改场景。"
-                                .into(),
-                        );
+                        self.notice = Some(self.tr("picker.media_pending").into());
                     } else {
                         self.notice = None;
                         self.pending.push_back(path);
@@ -839,11 +1206,11 @@ impl Studio {
                 pensieve_studio::dialogs::Outcome::Cancelled
                 | pensieve_studio::dialogs::Outcome::CancelledOrUnavailable => {}
                 pensieve_studio::dialogs::Outcome::BackendUnavailable => {
-                    self.notice = Some("文件选择器当前不可用，请拖入受支持的文件或目录。".into());
+                    self.notice = Some(self.tr("picker.unavailable").into());
                     ctx.request_repaint();
                 }
                 pensieve_studio::dialogs::Outcome::PermissionDenied => {
-                    self.notice = Some("文件选择器被系统拒绝，请检查权限后重试。".into());
+                    self.notice = Some(self.tr("picker.denied").into());
                     ctx.request_repaint();
                 }
             }
@@ -856,7 +1223,8 @@ impl eframe::App for Studio {
         // The floating import card is rendered in the foreground, but it must
         // not become a viewport navigation owner. Keep its previous-frame
         // pointer events away from the dispatcher and restore them for egui.
-        let popup_events = take_popup_events(ctx, input, &mut self.shell.popup_buttons);
+        let top = self.shell.popup_rect(ctx);
+        let popup_events = take_popup_events(ctx, input, &mut self.shell.popup_buttons, top);
         let floating_events = take_floating_events(input, self.floating_rect());
         let scene_events = take_floating_events(input, self.shell.scene_rect);
         self.guard_docks(ctx, input);
@@ -873,7 +1241,7 @@ impl eframe::App for Studio {
         let drop_active = self.drop_preview.is_some()
             || !input.hovered_files.is_empty()
             || !input.dropped_files.is_empty();
-        if escape || self.drop_blocked() {
+        if escape || self.drop_blocked() || top.is_some() || self.document.saving.is_some() {
             input.hovered_files.clear();
             input.dropped_files.clear();
             self.drop_preview = None;
@@ -904,6 +1272,9 @@ impl eframe::App for Studio {
             }
             self.fit_after_load = false;
         }
+        let document = self.has_document();
+        let populated = self.populated();
+        let read_only = self.scene_read_only();
         if let Some(dispatch) = &mut self.input {
             let covered = self.actions.is_some()
                 || self.editor.is_some()
@@ -921,6 +1292,10 @@ impl eframe::App for Studio {
                         .as_ref()
                         .is_some_and(|l| l.progress().result.is_none()),
                 );
+                dispatch.context.project = document;
+                dispatch.context.assets = populated;
+                dispatch.context.read_only = read_only;
+                dispatch.context.busy |= self.document.saving.is_some();
                 dispatch.context.selected_nodes = self.targets.selected().len();
                 let search_id = egui::Id::new("studio.filter");
                 let search_focused = ctx.memory(|memory| memory.focused() == Some(search_id));
@@ -965,6 +1340,7 @@ impl eframe::App for Studio {
             Arc::ptr_eq(&self.renderer, &current.renderer),
             "foreign renderer"
         );
+        self.poll_save(ui.ctx());
         self.poll_welcome_dialog(ui.ctx());
         if let Some(preview) = &self.drop_preview {
             let painter = ui.ctx().layer_painter(egui::LayerId::new(
@@ -1079,7 +1455,7 @@ impl eframe::App for Studio {
                             owner: self.owner.clone(),
                             completed: self.completed.clone(),
                             image,
-                            lease: Some(lease),
+                            lease: Some(Arc::new(lease)),
                         },
                     ));
                 }
@@ -1160,7 +1536,7 @@ impl Studio {
                 if toggle && !clicked {
                     visible = !visible;
                 }
-                if (clicked || toggle)
+                if (clicked || toggle) && !self.scene_read_only()
                     && let Err(e) = self.viewer.set_visible(visible)
                 {
                     self.error = Some(e.to_string());
@@ -1371,11 +1747,16 @@ impl Studio {
                         .unwrap_or("Loading…"),
                 );
                 ui.ctx().request_repaint_after(Duration::from_millis(16));
+            } else if self.document.mounted.as_ref().is_some_and(|m| m.external) {
+                ui.centered_and_justified(|ui| ui.label(self.tr("project.loaded")));
             } else {
                 let preview = self.drop_preview.as_ref().map(|p| p.message());
-                if let Some(action) =
+                let action = if diagnostic {
                     pensieve_ui::welcome::show(ui, preview.as_deref(), self.drop_preview.is_some())
-                {
+                } else {
+                    pensieve_ui::chrome::welcome(ui, self.preferences.language, preview.as_deref())
+                };
+                if let Some(action) = action {
                     self.welcome_action = Some(action);
                 }
             }
@@ -1420,7 +1801,8 @@ impl Studio {
     }
 
     fn scene_read_only(&self) -> bool {
-        self.input.as_ref().is_some_and(|d| d.context.read_only)
+        self.document.mounted.as_ref().is_some_and(|m| m.reader)
+            || self.input.as_ref().is_some_and(|d| d.context.read_only)
             || self
                 .project
                 .as_ref()
@@ -1511,6 +1893,9 @@ impl Studio {
 
 impl Drop for Studio {
     fn drop(&mut self) {
+        if let Some(job) = self.document.saving.take() {
+            let _ = job.join();
+        }
         self.photos = None;
         self.training = None;
         if let Some(load) = self.load.take() {

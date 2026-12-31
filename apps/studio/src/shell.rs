@@ -22,6 +22,83 @@ mod jobs;
 #[allow(dead_code)]
 pub(crate) mod tests;
 
+use pensieve_ui::{
+    chrome::ProjectStatus,
+    i18n::{self, Language},
+};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Item {
+    New,
+    Open,
+    Recent,
+    Save,
+    SaveAs,
+    Info,
+    Welcome,
+    Import,
+    Media,
+    Export,
+    Language(Language),
+    Scale(u8),
+    Reset,
+    Preferences,
+    Project,
+    Actions,
+    Photos,
+    Inspect,
+    Training,
+    Edit,
+    Script,
+    Diagnostics,
+}
+
+type Entry = (Item, &'static str);
+const PROJECT: &[Entry] = &[
+    (Item::New, "project.new"),
+    (Item::Open, "project.open"),
+    (Item::Recent, "project.recent"),
+    (Item::Save, "project.save"),
+    (Item::SaveAs, "project.save_as"),
+    (Item::Info, "project.properties"),
+    (Item::Welcome, "project.welcome"),
+];
+const IMPORT: &[Entry] = &[
+    (Item::Import, "scene.menu.import_model"),
+    (Item::Media, "menu.media"),
+    (Item::Export, "export.title"),
+];
+const LANGUAGES: &[Entry] = &[
+    (Item::Language(Language::Zh), "ZH"),
+    (Item::Language(Language::En), "EN"),
+];
+const SCALES: &[Entry] = &[
+    (Item::Scale(90), "90%"),
+    (Item::Scale(100), "100%"),
+    (Item::Scale(115), "115%"),
+    (Item::Scale(125), "125%"),
+];
+const SETTINGS: &[Entry] = &[(Item::Reset, "menu.reset")];
+const PREFERENCES: &[Entry] = &[(Item::Preferences, "menu.preferences")];
+const DEVELOPER: &[Entry] = &[
+    (Item::Project, "menu.project"),
+    (Item::Actions, "menu.actions"),
+    (Item::Photos, "menu.photos"),
+    (Item::Inspect, "menu.inspect"),
+    (Item::Training, "menu.training"),
+    (Item::Edit, "dock.edit_run"),
+    (Item::Script, "menu.script"),
+    (Item::Diagnostics, "menu.diagnostics"),
+];
+impl Shell {
+    pub(super) fn popup_rect(&self, ctx: &egui::Context) -> Option<Rect> {
+        self.popup
+            .filter(|(id, _)| egui::Popup::is_id_open(ctx, *id))
+            .map(|(_, r)| r)
+    }
+}
+
 const MODES: [(Mode, Icon, &str, &str); 5] = [
     (Mode::Inspect, Icon::Eye, "Inspect", "mode.inspect"),
     (Mode::Clean, Icon::Clean, "Clean", "mode.clean"),
@@ -45,12 +122,20 @@ enum Dialog {
     Import,
     Export,
     Commands,
+    Preferences,
+    Open,
+    SaveAs,
+    Discard(Item),
 }
 
 #[derive(Default)]
 pub(super) struct Shell {
     pub(super) diagnostic: bool,
-    chrome: Chrome,
+    pub(super) chrome: Chrome,
+    popup: Option<(egui::Id, Rect)>,
+    highlight: Option<Item>,
+    open_after_discard: Option<PathBuf>,
+    pub(super) warning: Option<&'static str>,
     mode: Mode,
     playing: bool,
     playhead: f64,
@@ -62,7 +147,7 @@ pub(super) struct Shell {
     dialog: Dialog,
     queued: Option<&'static str>,
     path: String,
-    busy: bool,
+    pub(super) busy: bool,
     jobs: jobs::Tasks,
     center: Option<Rect>,
     overlay: Option<Rect>,
@@ -148,8 +233,8 @@ impl Shell {
 }
 
 impl Studio {
-    fn populated(&self) -> bool {
-        !self.viewer.versions().is_empty()
+    pub(super) fn populated(&self) -> bool {
+        self.viewer.project().is_some_and(|p| p.nodes().len() > 2)
     }
 
     // The dispatcher owns keyboard scope, repeats, IME and pointer capture.
@@ -247,8 +332,11 @@ impl Studio {
     // Buttons and the palette invoke the same registry and availability
     // checks as the raw hook. Never accept an empty-scene Train shortcut.
     fn invoke_shell(&mut self, id: &str) {
+        let document = self.has_document();
         let d = self.input.as_mut().unwrap();
         d.sync_scene(&self.viewer, self.selecting, self.shell.busy);
+        d.context.project = document;
+        d.context.busy |= self.document.saving.is_some();
         if let Some(Action::Command(intent)) = d.invoke(id) {
             self.execute_shell(intent.command);
         }
@@ -257,6 +345,25 @@ impl Studio {
 
     fn execute_shell(&mut self, command: Command) {
         use Command::*;
+        if matches!(command, Save | SaveAs) {
+            if self
+                .disabled(if command == Save {
+                    Item::Save
+                } else {
+                    Item::SaveAs
+                })
+                .is_some()
+            {
+                return;
+            }
+            if command == SaveAs || self.document.mounted.is_none() {
+                self.shell.dialog = Dialog::SaveAs;
+                self.shell.path.clear();
+            } else {
+                self.begin_save(None);
+            }
+            return;
+        }
         if !self.populated() {
             return;
         }
@@ -306,77 +413,413 @@ impl Studio {
         }
     }
 
-    fn menu(&mut self, ui: &mut Ui) {
-        ui.set_min_width(theme::MENU_WIDTH);
-        ui.add_enabled_ui(!self.shell.busy, |ui| {
-            if ui.button("Import model").clicked() {
-                self.shell.dialog = Dialog::Import;
-                ui.close();
+    pub(super) fn tr(&self, key: &str) -> &'static str {
+        i18n::text(key, self.preferences.language).unwrap()
+    }
+
+    fn disabled(&self, item: Item) -> Option<&'static str> {
+        use Item::*;
+        let empty = !self.has_document();
+        let saving = self.document.saving.is_some();
+        match item {
+            Recent => Some("project.recent_hint"),
+            Save if empty => Some("project.missing_save"),
+            SaveAs if empty => Some("project.missing_copy"),
+            Info if empty => Some("project.missing_info"),
+            Save | Import if self.scene_read_only() => Some("project.readonly_hint"),
+            Import if self.document.mounted.as_ref().is_some_and(|m| m.external) => {
+                Some("project.loaded")
             }
-            if ui.button("Project").clicked() {
-                self.project = Some(Default::default());
-                ui.close();
+            Export if self.viewer.preview().is_none() && self.result.is_none() => {
+                Some("state.empty_scene")
             }
-            if ui.button("Project actions").clicked() {
-                self.actions = Some(Default::default());
-                ui.close();
+            Info | Scale(_) | Language(_) | Preferences | Reset => None,
+            _ if saving => Some("project.busy"),
+            _ if self.shell.busy || !self.pending.is_empty() => Some("project.import_busy"),
+            _ => None,
+        }
+    }
+
+    fn clear_document(&mut self) -> bool {
+        let nodes = self
+            .viewer
+            .rows()
+            .iter()
+            .filter(|row| row.id.0 > 2)
+            .map(|row| row.id)
+            .collect();
+        if self.viewer.remove_selected(&nodes).is_err() {
+            self.shell.warning = Some("error.generic");
+            return false;
+        }
+        for id in [1, 2] {
+            if self.viewer.project().is_some() {
+                let _ = self
+                    .viewer
+                    .set_node_visible(pensieve_core::SceneNodeId(id), true);
             }
-            ui.separator();
-            if ui.button("Train photos / video").clicked() {
-                self.photos = Some(Default::default());
-                ui.close();
+        }
+        self.viewer.clear_selected();
+        self.targets = Default::default();
+        self.selections.clear();
+        self.load = None;
+        self.path = None;
+        self.toast = None;
+        self.document = Default::default();
+        self.shell.clear_filter();
+        self.shell.collapsed_groups.clear();
+        self.shell.page = Page::Scene;
+        if let Some(d) = &mut self.input {
+            d.context.read_only = false;
+            d.reset_view();
+        }
+        true
+    }
+
+    pub(super) fn open_document(&mut self, path: PathBuf) {
+        if self.document.saving.is_some() {
+            return;
+        }
+        if self.needs_confirmation() {
+            self.shell.open_after_discard = Some(path);
+            self.shell.dialog = Dialog::Discard(Item::Open);
+            return;
+        }
+        self.mount_document(path);
+    }
+
+    fn mount_document(&mut self, path: PathBuf) {
+        let result = std::path::absolute(path)
+            .map_err(pensieve_project::ProjectError::from)
+            .and_then(super::Mounted::open);
+        match result {
+            Ok(mounted) => {
+                if self.clear_document() {
+                    self.document.mounted = Some(mounted);
+                    self.document.saved = Some(self.viewer_scene());
+                }
             }
-            if ui.button("Inspect reconstruction").clicked() {
-                self.inspection = Some(Default::default());
-                ui.close();
+            Err(_) => self.shell.warning = Some("project.open_failed"),
+        }
+    }
+
+    fn needs_confirmation(&self) -> bool {
+        self.has_document()
+            && matches!(
+                self.project_status(),
+                ProjectStatus::Dirty | ProjectStatus::Failed
+            )
+    }
+
+    fn leave(&mut self, item: Item) {
+        if item == Item::Open {
+            if let Some(path) = self.shell.open_after_discard.take() {
+                self.mount_document(path);
+            } else {
+                self.shell.path.clear();
+                self.shell.dialog = Dialog::Open;
             }
-            if ui.button("Training").clicked() {
-                self.training = Some(Default::default());
-                ui.close();
+        } else if self.clear_document() {
+            self.document.untitled = item == Item::New;
+        }
+    }
+
+    fn activate_top(&mut self, item: Item, ctx: &egui::Context) {
+        use Item::*;
+        if self.disabled(item).is_some() {
+            return;
+        }
+        match item {
+            New | Welcome | Open => {
+                self.shell.open_after_discard = None;
+                if self.needs_confirmation() {
+                    self.shell.dialog = Dialog::Discard(item);
+                } else {
+                    self.leave(item);
+                }
             }
-            ui.separator();
-            if ui.button("Edit Run").clicked() {
-                self.editor = Some(Default::default());
-                ui.close();
+            Recent => (),
+            Save | SaveAs => self.execute_shell(if item == Save {
+                Command::Save
+            } else {
+                Command::SaveAs
+            }),
+            Info => egui::Popup::open_id(ctx, egui::Id::new("studio.project.info")),
+            Import => self.shell.open_import(),
+            Export => self.shell.open_export(),
+            Media | Photos => self.photos = Some(Default::default()),
+            Project => self.project = Some(Default::default()),
+            Actions => self.actions = Some(Default::default()),
+            Inspect => self.inspection = Some(Default::default()),
+            Training => self.training = Some(Default::default()),
+            Edit | Script => self.editor = Some(Default::default()),
+            Diagnostics => self.shell.diagnostic = true,
+            Language(lang) => self.set_language(ctx, lang),
+            Scale(n) => {
+                self.preferences.interface_scale = f32::from(n) / 100.;
+                ctx.set_zoom_factor(self.preferences.interface_scale);
             }
-            ui.weak("Developer");
-            if ui.button("Replay Edit Script").clicked() {
-                self.editor = Some(Default::default());
-                ui.close();
+            Reset => {
+                if self.shell.chrome.focused() {
+                    self.shell.chrome.focus();
+                }
+                self.shell.chrome.layout.widths = [None; 2];
+                self.shell.chrome.layout.tray.height = None;
             }
-            if ui.button("Scene diagnostics").clicked() {
-                self.shell.diagnostic = true;
-                ui.close();
+            Preferences => self.shell.dialog = Dialog::Preferences,
+        }
+        ctx.request_repaint();
+    }
+
+    fn menu_button(&mut self, ui: &mut Ui, (item, key): Entry, chosen: &mut Option<Item>) {
+        let reason = self.disabled(item);
+        let (label, current) = match item {
+            Item::Language(lang) => (key, lang == self.preferences.language),
+            Item::Scale(scale) => (
+                key,
+                self.preferences.interface_scale == f32::from(scale) / 100.,
+            ),
+            _ => (self.tr(key), false),
+        };
+        let shortcut = match item {
+            Item::Save => "⌘S",
+            Item::SaveAs => "⇧⌘S",
+            Item::Open => ".pensieve",
+            _ => "",
+        };
+        let selected = Some(item) == self.shell.highlight && reason.is_none();
+        let mut button = Button::selectable(selected || current, label);
+        if selected {
+            button = button.fill(theme::MODE_FILL);
+        }
+        if !shortcut.is_empty() {
+            button = button.shortcut_text(shortcut);
+        }
+        let response = ui.add_enabled(reason.is_none(), button);
+        if selected {
+            response.scroll_to_me(None);
+        }
+        if let Some(key) = reason {
+            response.on_disabled_hover_text(self.tr(key));
+        } else if response.clicked() {
+            *chosen = Some(item);
+        }
+    }
+
+    fn settings(&mut self, ui: &mut Ui, chosen: &mut Option<Item>) {
+        for (key, entries) in [("menu.language", LANGUAGES), ("menu.zoom", SCALES)] {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.;
+                ui.spacing_mut().button_padding.x = 3.;
+                ui.label(self.tr(key));
+                for &entry in entries {
+                    self.menu_button(ui, entry, chosen);
+                }
+            });
+        }
+        for &entry in SETTINGS {
+            self.menu_button(ui, entry, chosen);
+        }
+    }
+
+    fn menu(&mut self, ui: &mut Ui) -> Option<Item> {
+        ui.set_width(theme::MENU_WIDTH - 14.);
+        ui.spacing_mut().item_spacing.y = 1.;
+        ui.spacing_mut().interact_size.y = 18.;
+        let enabled: Vec<_> = [
+            PROJECT,
+            IMPORT,
+            LANGUAGES,
+            SCALES,
+            SETTINGS,
+            PREFERENCES,
+            DEVELOPER,
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|&(item, _)| self.disabled(item).is_none().then_some(item))
+        .collect();
+        let mut chosen = None;
+        if ui.input(|i| {
+            i.pointer.delta() != egui::Vec2::ZERO || i.smooth_scroll_delta != egui::Vec2::ZERO
+        }) {
+            self.shell.highlight = None;
+        }
+        for key in [Key::ArrowDown, Key::ArrowUp, Key::Enter] {
+            if !ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key)) {
+                continue;
             }
+            let pos = enabled
+                .iter()
+                .position(|i| Some(*i) == self.shell.highlight);
+            let n = enabled.len();
+            if key == Key::Enter {
+                chosen = pos.map(|i| enabled[i]);
+            } else {
+                let index = if key == Key::ArrowDown {
+                    pos.map_or(0, |i| (i + 1) % n)
+                } else {
+                    pos.unwrap_or(0).checked_sub(1).unwrap_or(n - 1)
+                };
+                self.shell.highlight = Some(enabled[index]);
+            }
+        }
+        let height = (ui.ctx().content_rect().height() - 60.).max(60.);
+        ui.set_max_height(height);
+        ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                for (group, entries) in [
+                    ("menu.files", PROJECT),
+                    ("menu.import", IMPORT),
+                    ("menu.view", PREFERENCES),
+                    ("menu.developer", DEVELOPER),
+                ] {
+                    if group != "menu.files" {
+                        ui.separator();
+                    }
+                    ui.weak(self.tr(group));
+                    if group == "menu.view" {
+                        self.settings(ui, &mut chosen);
+                    }
+                    for &entry in entries {
+                        self.menu_button(ui, entry, &mut chosen);
+                    }
+                }
+            });
         });
-        if ui.button("Reset panel sizes").clicked() {
-            if self.shell.chrome.focused() {
-                self.shell.chrome.focus();
+        chosen
+    }
+
+    fn brand_menu(&mut self, ui: &mut Ui, width: f32) {
+        self.shell.popup = None;
+        let logo = chrome::brand(ui, width < 650.);
+        if logo.clicked() {
+            self.shell.highlight = None;
+        }
+        let popup = egui::Popup::menu(&logo)
+            .id(egui::Id::new("studio.main.menu"))
+            .width(theme::MENU_WIDTH)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        if let Some(shown) = popup.show(|ui| self.menu(ui)) {
+            self.shell.popup = Some((egui::Id::new("studio.main.menu"), shown.response.rect));
+            if let Some(item) = shown.inner {
+                egui::Popup::close_all(ui.ctx());
+                self.activate_top(item, ui.ctx());
             }
-            self.shell.chrome.layout.widths = [None; 2];
-            self.shell.chrome.layout.tray.height = None;
-            ui.close();
+        }
+        if !self.has_document() {
+            return;
+        }
+        let path = self.project_path().map(|path| {
+            path.to_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| pensieve_studio::preferences::escaped_path(path))
+        });
+        let name = self
+            .document
+            .mounted
+            .as_ref()
+            .map(|m| m.metadata.name.clone())
+            .or_else(|| {
+                self.document
+                    .source
+                    .as_ref()?
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .or_else(|| self.viewer.selected_asset().map(|a| a.name.to_owned()))
+            .unwrap_or_else(|| self.tr("project.untitled").to_owned());
+        let status = self.project_status();
+        if status == ProjectStatus::Saving {
+            self.document.announced = true;
+        }
+        let description = path.as_deref().unwrap_or_else(|| self.tr("project.local"));
+        let capsule = chrome::project_capsule(
+            ui,
+            &name,
+            status,
+            self.preferences.language,
+            if width < 740. {
+                114.
+            } else if width < 1100. {
+                154.
+            } else {
+                206.
+            },
+        )
+        .on_hover_text(description);
+        let id = egui::Id::new("studio.project.info");
+        let popup = egui::Popup::from_toggle_button_response(&capsule)
+            .id(id)
+            .width(300.);
+        if let Some(shown) = popup.show(|ui| {
+            ui.set_width(280.);
+            ui.strong(&name);
+            ui.colored_label(status.color(), status.label(self.preferences.language));
+            if let Some(m) = &self.document.mounted {
+                ui.label(
+                    i18n::format(
+                        "project.generation",
+                        self.preferences.language,
+                        &[("revision", &m.metadata.revision.to_string())],
+                    )
+                    .unwrap(),
+                );
+            }
+            ui.add(Label::new(description).wrap());
+            if let Some(path) = &path
+                && ui.button(self.tr("project.copy_path")).clicked()
+            {
+                ui.ctx().copy_text(path.clone());
+                ui.close();
+            }
+            if let Some(reason) = self.document.failure {
+                ui.colored_label(ProjectStatus::Failed.color(), self.tr(reason));
+            }
+            if self.scene_read_only() {
+                ui.label(self.tr("project.readonly_hint"));
+            }
+            for item in [Item::Save, Item::SaveAs] {
+                if self.disabled(item).is_none()
+                    && ui
+                        .button(self.tr(if item == Item::Save {
+                            "project.save"
+                        } else {
+                            "project.save_as"
+                        }))
+                        .clicked()
+                {
+                    self.activate_top(item, ui.ctx());
+                    ui.close();
+                }
+            }
+        }) {
+            self.shell.popup = Some((id, shown.response.rect));
         }
     }
 
     fn top(&mut self, ui: &mut Ui, width: f32, telemetry: TelemetryReadout) {
         let compact = width < 960.;
         let loaded = self.populated();
-        ui.menu_button(if width < 520. { "P" } else { "Pensieve" }, |ui| {
-            self.menu(ui)
-        });
+        self.brand_menu(ui, width);
         ui.add_enabled_ui(loaded, |ui| {
             self.side_toggle(ui, Side::Left, compact);
             for (i, (mode, icon, label, id)) in MODES.iter().enumerate() {
+                let label = if self.preferences.language == Language::En {
+                    *label
+                } else {
+                    self.tr(id)
+                };
                 let enabled = *mode != Mode::Edit || self.viewer.visible() == Some(true);
                 ui.add_enabled_ui(enabled, |ui| {
                     if tool(
                         ui,
                         *icon,
                         label,
-                        compact,
+                        compact || (self.has_document() && width < 1100.),
                         self.shell.mode == *mode,
                         &format!("{label} ({})", i + 1),
+                        self.tr("menu.load_first"),
                     )
                     .clicked()
                     {
@@ -392,17 +835,20 @@ impl Studio {
             if ui
                 .add_enabled(
                     loaded || self.result.is_some(),
-                    Button::new(egui::RichText::new("Export").color(egui::Color32::WHITE))
-                        .fill(theme::ACCENT),
+                    Button::new(
+                        egui::RichText::new(self.tr("export.title")).color(egui::Color32::WHITE),
+                    )
+                    .fill(theme::ACCENT),
                 )
                 .clicked()
             {
                 self.shell.dialog = Dialog::Export;
             }
             if self.path.is_some()
+                && !self.scene_read_only()
                 && !self.shell.busy
-                && width >= 740.
-                && ui.button("Reopen").clicked()
+                && width >= 1100.
+                && ui.button(self.tr("menu.reopen")).clicked()
             {
                 self.pending.push_back(self.path.clone().unwrap());
             }
@@ -417,11 +863,21 @@ impl Studio {
             !layout.collapsed[side as usize]
         };
         let (icon, text) = if side == Side::Left {
-            (Icon::LeftPanel, "Navigation")
+            (Icon::LeftPanel, self.tr("menu.navigation"))
         } else {
-            (Icon::RightPanel, "Inspector")
+            (Icon::RightPanel, self.tr("inspector.title"))
         };
-        if tool(ui, icon, text, true, active, text).clicked() {
+        if tool(
+            ui,
+            icon,
+            text,
+            true,
+            active,
+            text,
+            self.tr("menu.load_first"),
+        )
+        .clicked()
+        {
             self.shell.chrome.toggle_side(side, compact);
         }
     }
@@ -430,7 +886,12 @@ impl Studio {
         let tray = self.shell.chrome.layout.tray;
         let loaded = self.populated();
         ui.add_enabled_ui(loaded, |ui| {
-            for (tab, icon, name) in Drawer::TABS {
+            for (tab, icon, _) in Drawer::TABS {
+                let name = self.tr(match tab {
+                    Drawer::Tasks => "menu.tasks",
+                    Drawer::Timeline => "drawer.timeline",
+                    Drawer::Histogram => "menu.histogram",
+                });
                 if tool(
                     ui,
                     icon,
@@ -438,6 +899,7 @@ impl Studio {
                     width < 740.,
                     tray.open && tray.tab == tab,
                     name,
+                    self.tr("menu.load_first"),
                 )
                 .clicked()
                 {
@@ -450,7 +912,8 @@ impl Studio {
                 "Toggle",
                 true,
                 false,
-                "Toggle drawer",
+                self.tr("menu.toggle"),
+                self.tr("menu.load_first"),
             )
             .clicked()
             {
@@ -464,16 +927,27 @@ impl Studio {
                 if tool(
                     ui,
                     Icon::Zen,
-                    "Focus",
+                    self.tr("menu.focus"),
                     width < 740.,
                     self.shell.chrome.focused(),
-                    "Focus (Tab)",
+                    &format!("{} (Tab)", self.tr("menu.focus")),
+                    self.tr("menu.load_first"),
                 )
                 .clicked()
                 {
                     self.invoke_shell("view.zen");
                 }
-                if tool(ui, Icon::Command, "Commands", true, false, "Commands").clicked() {
+                if tool(
+                    ui,
+                    Icon::Command,
+                    self.tr("menu.commands"),
+                    true,
+                    false,
+                    self.tr("menu.commands"),
+                    self.tr("menu.load_first"),
+                )
+                .clicked()
+                {
                     self.shell.dialog = Dialog::Commands;
                 }
             });
@@ -491,26 +965,37 @@ impl Studio {
                     self.preferences.language,
                 );
                 ui.separator();
-                ui.heading(MODES.iter().find(|m| m.0 == self.shell.mode).unwrap().2);
+                ui.heading(self.tr(MODES.iter().find(|m| m.0 == self.shell.mode).unwrap().3));
                 ui.separator();
                 if let Some(mut visible) = self.viewer.visible()
-                    && ui.checkbox(&mut visible, "Visible").changed()
+                    && ui
+                        .add_enabled(
+                            !self.scene_read_only(),
+                            egui::Checkbox::new(&mut visible, self.tr("scene.visible")),
+                        )
+                        .changed()
                     && let Err(e) = self.viewer.set_visible(visible)
                 {
                     self.error = Some(e.to_string());
                 }
-                ui.checkbox(&mut self.guides, "Axes");
+                let axes = self.tr("menu.axes");
+                ui.checkbox(&mut self.guides, axes);
                 if let Some(asset) = self.viewer.selected_asset() {
                     ui.strong(asset.name);
-                    ui.monospace(format!(
-                        "{} points\n{} SH coefficients\n{} bytes",
-                        asset.points, asset.sh_count, asset.bytes
-                    ));
+                    for (key, arg, value) in [
+                        ("scene.points", "count", asset.points.to_string()),
+                        ("scene.sh", "count", asset.sh_count.to_string()),
+                        ("scene.parameters", "bytes", asset.bytes.to_string()),
+                    ] {
+                        ui.monospace(
+                            i18n::format(key, self.preferences.language, &[(arg, &value)]).unwrap(),
+                        );
+                    }
                 }
                 ui.separator();
                 match self.shell.mode {
                     Mode::Inspect => {
-                        ui.label("Drag to orbit · scroll to zoom\nRight drag to fly · F to fit");
+                        ui.label(self.tr("menu.nav_help"));
                     }
                     Mode::Clean => {
                         if let Some(node) = self.viewer.preview()
@@ -521,22 +1006,22 @@ impl Studio {
                         }
                     }
                     Mode::Edit => {
-                        if ui.button("Edit Run").clicked() {
+                        if ui.button(self.tr("dock.edit_run")).clicked() {
                             self.editor = Some(Default::default());
                         }
                     }
                     Mode::Train => {
                         ui.add_enabled_ui(!self.shell.busy, |ui| {
-                            if ui.button("Train photos / video").clicked() {
+                            if ui.button(self.tr("menu.photos")).clicked() {
                                 self.photos = Some(Default::default());
                             }
-                            if ui.button("Training").clicked() {
+                            if ui.button(self.tr("menu.training")).clicked() {
                                 self.training = Some(Default::default());
                             }
                         });
                     }
                     Mode::Animate => {
-                        if ui.button("Timeline").clicked() {
+                        if ui.button(self.tr("drawer.timeline")).clicked() {
                             self.shell.chrome.toggle_drawer(Drawer::Timeline);
                         }
                     }
@@ -750,7 +1235,7 @@ impl Studio {
                     if ui
                         .button(
                             pensieve_ui::i18n::text("dock.edit_run", language)
-                                .unwrap_or("Edit Run"),
+                                .unwrap_or(self.tr("dock.edit_run")),
                         )
                         .clicked()
                     {
@@ -788,26 +1273,44 @@ impl Studio {
                 }
             }
             Drawer::Timeline => {
-                ui.heading("Timeline");
+                ui.heading(self.tr("drawer.timeline"));
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
                             self.shell.mode == Mode::Animate,
-                            Button::new(if self.shell.playing { "Pause" } else { "Play" }),
+                            Button::new(self.tr(if self.shell.playing {
+                                "menu.pause"
+                            } else {
+                                "menu.play"
+                            })),
                         )
                         .clicked()
                     {
                         self.invoke_shell("timeline.play");
                     }
-                    ui.monospace(format!("Frame {}", self.shell.playhead as u64));
+                    ui.monospace(
+                        i18n::format(
+                            "menu.frame",
+                            self.preferences.language,
+                            &[("frame", &(self.shell.playhead as u64).to_string())],
+                        )
+                        .unwrap(),
+                    );
                 });
             }
             Drawer::Histogram => {
-                ui.heading("Histogram");
+                ui.heading(self.tr("menu.histogram"));
                 if let Some(asset) = self.viewer.selected_asset() {
-                    ui.monospace(format!("{} points", asset.points));
+                    ui.monospace(
+                        i18n::format(
+                            "scene.points",
+                            self.preferences.language,
+                            &[("count", &asset.points.to_string())],
+                        )
+                        .unwrap(),
+                    );
                 }
-                ui.weak("No distribution computed");
+                ui.weak(self.tr("menu.no_distribution"));
             }
         });
     }
@@ -820,17 +1323,68 @@ impl Studio {
         let response = egui::Modal::new(egui::Id::new("studio.dialog")).show(ui.ctx(), |ui| {
             ui.set_max_width(460.);
             match dialog {
+                Dialog::Open | Dialog::SaveAs => {
+                    let open = dialog == Dialog::Open;
+                    ui.heading(self.tr(if open {
+                        "project.open"
+                    } else {
+                        "project.save_as"
+                    }));
+                    ui.label(self.tr(if open {
+                        "project.path"
+                    } else {
+                        "project.destination"
+                    }));
+                    ui.add(
+                        TextEdit::singleline(&mut self.shell.path)
+                            .id(egui::Id::new("studio.project.path"))
+                            .desired_width(380.),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.shell.path.trim().is_empty(),
+                            Button::new(self.tr(if open { "menu.open" } else { "project.save" })),
+                        )
+                        .clicked()
+                    {
+                        let path = PathBuf::from(self.shell.path.trim());
+                        if open {
+                            self.mount_document(path);
+                        } else if let Ok(path) = std::path::absolute(path) {
+                            self.begin_save(Some(path));
+                        } else {
+                            self.document.failure = Some("project.save_failed");
+                        }
+                        ui.close();
+                    }
+                }
+                Dialog::Discard(item) => {
+                    ui.label(self.tr("project.discard"));
+                    if ui.button(self.tr("project.discard_confirm")).clicked() {
+                        self.leave(item);
+                        ui.close();
+                    }
+                }
+                Dialog::Preferences => {
+                    ui.heading(self.tr("menu.preferences"));
+                    let mut chosen = None;
+                    self.settings(ui, &mut chosen);
+                    if let Some(item) = chosen {
+                        self.activate_top(item, ui.ctx());
+                    }
+                }
+
                 Dialog::Import => {
-                    ui.heading("Import model");
-                    ui.label("Path to PLY or SOG");
+                    ui.heading(self.tr("scene.menu.import_model"));
+                    ui.label(self.tr("menu.model_path"));
                     ui.text_edit_singleline(&mut self.shell.path);
-                    if ui.button("Open").clicked() {
+                    if ui.button(self.tr("menu.open")).clicked() {
                         self.pending.push_back(self.shell.path.trim().into());
                         ui.close();
                     }
                 }
                 Dialog::Export => {
-                    ui.heading("Export");
+                    ui.heading(self.tr("export.title"));
                     if self.result.is_some() {
                         if photos::summary(ui, self) {
                             self.result = None;
@@ -842,12 +1396,12 @@ impl Studio {
                         .and_then(|id| self.viewer.target(id).ok())
                         .map(|t| t.expected)
                     {
-                        ui.label("PLY path");
+                        ui.label(self.tr("menu.ply_path"));
                         ui.text_edit_singleline(&mut self.save_as);
-                        ui.label("SOG path");
+                        ui.label(self.tr("menu.sog_path"));
                         ui.text_edit_singleline(&mut self.save_sog_as);
-                        let ply = ui.button("Export PLY").clicked();
-                        if ui.button("Export SOG").clicked() || ply {
+                        let ply = ui.button(self.tr("menu.export_ply")).clicked();
+                        if ui.button(self.tr("menu.export_sog")).clicked() || ply {
                             let path = if ply {
                                 &self.save_as
                             } else {
@@ -872,7 +1426,13 @@ impl Studio {
                                     &pensieve_core::Cancellation::default(),
                                 )
                             };
-                            self.export_status = Some(self.shell.jobs.exported(job, path, saved));
+                            let key = if saved.is_ok() {
+                                "menu.export_complete"
+                            } else {
+                                "menu.export_error"
+                            };
+                            self.shell.jobs.exported(job, path, saved);
+                            self.export_status = Some(self.tr(key).into());
                         }
                         if let Some(s) = &self.export_status {
                             ui.label(s);
@@ -880,9 +1440,9 @@ impl Studio {
                     }
                 }
                 Dialog::Commands => {
-                    ui.heading("Commands");
-                    for (_, _, label, id) in MODES {
-                        if ui.button(label).clicked() {
+                    ui.heading(self.tr("menu.commands"));
+                    for (_, _, _, id) in MODES {
+                        if ui.button(self.tr(id)).clicked() {
                             self.shell.queued = Some(id);
                             ui.close();
                         }
@@ -890,25 +1450,33 @@ impl Studio {
                 }
                 Dialog::None => {}
             }
-            if ui.button("Close").clicked() {
+            if ui.button(self.tr("action.close")).clicked() {
                 ui.close();
             }
         });
-        if response.should_close() {
+        if response.should_close() && self.shell.dialog == dialog {
             self.shell.dialog = Dialog::None;
         }
     }
 
     pub(super) fn workspace(&mut self, ui: &mut Ui, current: &egui_wgpu::RenderState) {
+        let initial = self.preferences.clone();
         self.shell.scene_rect = None;
         let screen = ui.available_rect_before_wrap();
         let width = screen.width();
         let narrow = width < 960.;
         self.job_frame(ui);
+        if self.preferences.language != initial.language {
+            self.set_language(ui.ctx(), self.preferences.language);
+        }
         self.collect_scene();
         let loaded = self.populated();
         if !loaded {
             self.shell.chrome = Chrome::default();
+            self.shell.chrome.layout.widths = [
+                self.preferences.left_panel_width,
+                self.preferences.right_panel_width,
+            ];
             self.shell.mode = Mode::Inspect;
             self.shell.playing = false;
             self.selecting = false;
@@ -932,15 +1500,9 @@ impl Studio {
                     continue;
                 }
                 let mut preference = layout.widths[index];
-                if side == Side::Left && preference.is_none() {
-                    preference = Some(240.);
-                }
                 chrome::dock(ui, side, width, &mut preference, fraction, |ui| {
                     self.sidebar(ui, side)
                 });
-                if side == Side::Left && preference.is_none() {
-                    preference = Some(240.);
-                }
                 self.shell.chrome.layout.widths[index] = preference;
             }
         }
@@ -975,6 +1537,33 @@ impl Studio {
             self.shell.jobs.dialog(ui);
         } else {
             self.dialogs(ui);
+        }
+        if let Some(reason) = self.shell.warning {
+            egui::Area::new(egui::Id::new("studio.preference.warning"))
+                .anchor(Align2::CENTER_BOTTOM, vec2(0., -36.))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(self.tr(reason));
+                            if ui.button(self.tr("action.close")).clicked() {
+                                self.shell.warning = None;
+                            }
+                        });
+                    });
+                });
+        }
+        [
+            self.preferences.left_panel_width,
+            self.preferences.right_panel_width,
+        ] = self.shell.chrome.layout.widths;
+        if self.preferences != initial {
+            if let Some(path) = &self.preference_file
+                && self.preferences.save(path).is_err()
+            {
+                self.shell.warning = Some("error.preference_write");
+            }
+            ui.ctx().request_repaint();
         }
         self.sync_shell();
     }

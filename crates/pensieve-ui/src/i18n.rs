@@ -45,6 +45,213 @@ macro_rules! entries {
 }
 
 entries![
+    ("picker.model", "3DGS 模型", "3DGS model"),
+    ("picker.project", "Pensieve 工程", "Pensieve project"),
+    ("picker.video", "视频", "Video"),
+    (
+        "picker.model_error",
+        "模型入口只接受 .ply 或 .sog 文件。",
+        "Choose a .ply or .sog file."
+    ),
+    (
+        "picker.project_error",
+        "工程入口只接受 .pensieve、project.json 或含 project.json 的目录。",
+        "Choose a .pensieve project or project.json."
+    ),
+    (
+        "picker.media_error",
+        "媒体入口只接受照片目录或视频文件，当前选择已拒收。",
+        "Choose a photo folder or video file."
+    ),
+    (
+        "picker.media_pending",
+        "照片/视频重建配置向导尚未接入（Phase 2），未创建任务或修改场景。",
+        "Media setup is planned for Phase 2. No tasks or scene changes were made."
+    ),
+    (
+        "picker.unavailable",
+        "文件选择器当前不可用，请拖入受支持的文件或目录。",
+        "File picker unavailable. Drop a supported file or folder."
+    ),
+    (
+        "picker.denied",
+        "文件选择器被系统拒绝，请检查权限后重试。",
+        "File selection denied. Check permissions and try again."
+    ),
+    ("menu.files", "工程", "Project files"),
+    (
+        "loading.toast",
+        "加载完成 {file} · {points} 个点",
+        "Import complete {file} · {points} points"
+    ),
+    ("welcome.darkroom", "光学暗房", "Optical darkroom"),
+    (
+        "welcome.drop",
+        "拖入模型、照片或工程",
+        "Drop a model, photos or a project"
+    ),
+    (
+        "welcome.formats",
+        ".ply / .sog / 照片文件夹 / 视频 / .pensieve",
+        ".ply / .sog / photo folder / video / .pensieve"
+    ),
+    ("welcome.open", "打开文件…", "Open file…"),
+    ("welcome.begin", "从一个清晰的入口开始", "Get started"),
+    (
+        "welcome.model",
+        "导入 3DGS 模型\n.ply / .sog\n导入为当前场景新资产",
+        "Import a 3DGS model\n.ply / .sog\nAdd to this scene"
+    ),
+    (
+        "welcome.media",
+        "照片 / 视频重建\n照片目录 / 视频\n进入重建与训练配置",
+        "Photo / video reconstruction\nPhoto folder / video\nConfigure training"
+    ),
+    (
+        "welcome.project",
+        "恢复 Pensieve 工程\n.pensieve / project.json\n打开工程工作区",
+        "Restore a Pensieve project\n.pensieve / project.json\nOpen workspace"
+    ),
+    ("welcome.video", "视频文件", "Video file"),
+    ("project.properties", "工程属性", "Project Properties"),
+    ("project.failed", "保存失败", "Save failed"),
+    ("project.untitled", "未命名工程", "Untitled project"),
+    (
+        "project.local",
+        "本地工程，尚未保存到磁盘",
+        "Local project, not saved to disk yet"
+    ),
+    (
+        "project.readonly_hint",
+        "当前为只读模式，请使用另存为",
+        "Read-only mode. Please use Save As."
+    ),
+    (
+        "project.busy",
+        "保存期间不可重复操作",
+        "Wait for the current save to finish."
+    ),
+    (
+        "project.missing_save",
+        "请先新建工程或导入模型再保存",
+        "Create a project or import a model before saving."
+    ),
+    (
+        "project.missing_copy",
+        "请先打开工程或导入模型再另存为",
+        "Open a project or import a model before saving a copy."
+    ),
+    (
+        "project.missing_info",
+        "打开工程后可查看工程属性",
+        "Open a project to view its properties."
+    ),
+    (
+        "project.recent_hint",
+        "最近工程列表尚未开放",
+        "Recent projects are not available yet."
+    ),
+    ("project.welcome", "返回欢迎页", "Return to Welcome"),
+    (
+        "project.discard",
+        "放弃未保存的改动并继续？",
+        "Discard unsaved changes and continue?"
+    ),
+    ("project.discard_confirm", "放弃改动", "Discard changes"),
+    (
+        "project.path",
+        "工程目录（.pensieve）",
+        "Project directory (.pensieve)"
+    ),
+    (
+        "project.destination",
+        "请输入新的 .pensieve 目录路径，已有目录不会被替换。",
+        "Enter a new .pensieve directory path. Existing directories will be preserved."
+    ),
+    (
+        "project.open_failed",
+        "无法打开此工程，请核对路径或使用工程恢复。",
+        "Cannot open this project. Check the path or use project recovery."
+    ),
+    (
+        "project.save_failed",
+        "无法保存，请检查权限、磁盘空间或另存到新目录。",
+        "Could not save. Check permissions and disk space or save to a new directory."
+    ),
+    (
+        "project.unsupported",
+        "此工程含本视图无法完整复制的数据，请使用工程工具。",
+        "This view cannot copy all project data. Use the project tools."
+    ),
+    (
+        "project.loaded",
+        "工程已打开，可在工程工具中查看场景及历史。",
+        "Project opened. Use project tools to inspect its scene and history."
+    ),
+    (
+        "project.generation",
+        "修订 {revision}",
+        "Revision {revision}"
+    ),
+    (
+        "project.import_busy",
+        "请等待导入完成",
+        "Wait for import to finish."
+    ),
+    ("menu.project", "工程", "Project"),
+    ("menu.actions", "工程操作", "Project actions"),
+    ("menu.import", "导入", "Import"),
+    ("menu.media", "导入照片或视频", "Import photos or video"),
+    ("menu.photos", "照片 / 视频训练", "Train photos / video"),
+    ("menu.inspect", "检查重建", "Inspect reconstruction"),
+    ("menu.training", "训练", "Training"),
+    ("menu.view", "视图", "View"),
+    ("menu.preferences", "偏好设置", "Preferences"),
+    ("menu.language", "语言", "Language"),
+    ("menu.zoom", "界面缩放", "UI scale"),
+    ("menu.reset", "重置面板宽度", "Reset panel widths"),
+    ("menu.developer", "开发者工具", "Developer"),
+    ("menu.script", "回放 Edit Script", "Replay Edit Script"),
+    ("menu.diagnostics", "场景诊断", "Scene diagnostics"),
+    ("menu.reopen", "重新打开", "Reopen"),
+    ("menu.navigation", "导航", "Navigation"),
+    ("menu.commands", "命令", "Commands"),
+    ("menu.focus", "专注", "Focus"),
+    ("menu.toggle", "切换抽屉", "Toggle drawer"),
+    ("menu.tasks", "任务", "Tasks"),
+    ("menu.histogram", "直方图", "Histogram"),
+    ("menu.axes", "坐标轴", "Axes"),
+    (
+        "menu.nav_help",
+        "拖动旋转 · 滚动缩放\n右键拖动飞行 · F 适配视图",
+        "Drag to orbit · scroll to zoom\nRight drag to fly · F to fit"
+    ),
+    ("menu.load_first", "请先加载模型", "Load a model first"),
+    ("menu.model_path", "PLY 或 SOG 路径", "Path to PLY or SOG"),
+    ("menu.open", "打开", "Open"),
+    ("menu.play", "播放", "Play"),
+    ("menu.pause", "暂停", "Pause"),
+    ("menu.frame", "帧 {frame}", "Frame {frame}"),
+    (
+        "menu.no_distribution",
+        "尚无分布数据",
+        "No distribution computed"
+    ),
+    ("menu.export_ply", "导出 PLY", "Export PLY"),
+    ("menu.export_sog", "导出 SOG", "Export SOG"),
+    ("menu.ply_path", "PLY 路径", "PLY path"),
+    ("menu.sog_path", "SOG 路径", "SOG path"),
+    (
+        "menu.export_error",
+        "导出失败，请查看任务详情。",
+        "Export failed. See Tasks for details."
+    ),
+    ("menu.export_complete", "导出完成", "Export complete"),
+    (
+        "error.preference_write",
+        "无法保存界面偏好，请检查配置目录权限。",
+        "Could not save preferences. Check access to the configuration directory."
+    ),
     ("mode.inspect", "浏览", "Inspect"),
     ("mode.clean", "清理", "Clean"),
     ("mode.edit", "编辑", "Edit"),
@@ -121,7 +328,7 @@ entries![
     ("project.saved", "已保存", "Saved"),
     ("project.dirty", "未保存改动", "Unsaved"),
     ("project.saving", "异步保存中…", "Saving…"),
-    ("project.readonly", "只读", "Read-Only"),
+    ("project.readonly", "只读", "Read-only"),
     ("project.new", "新建工程", "New Project"),
     ("project.open", "打开工程", "Open Project"),
     ("project.save", "保存工程", "Save Project"),

@@ -6,8 +6,29 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "ae5ffb7804e3bcc8b92395d1b4e724e2d6fe9678b9d6ca823eab92b4b9f202aa"
+inputs_sha256 = "777ffb00ce4a8e39ecd037da794dd87031a9bc436d0c58e47a3756df87bf140e"
 
+
+# UI-P1-A6 (#205), item 589. Existing native device and local fixtures only.
+[ui_p1_a6]
+base_commit = "137eb737f4fecad9c94d1d57b48acbe1245470da"
+branch = "ui-p1-a6-menu-filename-dirty-scale"
+spec = ["TOP-01", "TOP-02"]
+source_inputs = [
+  "apps/studio/src/app.rs",
+  "apps/studio/src/preferences.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/src/shell/tests.rs",
+  "apps/studio/tests/top_menu_project_capsule.rs",
+  "crates/pensieve-ui/src/chrome.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio top_menu_project_capsule::menu_and_capsule_native_metal",
+  "pensieve-studio app::shell::fixed_layout_mode_shell_metal",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
+]
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
 [ui_p1_b2]
@@ -197,9 +218,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "022f7145e126475fd4c07c38024d21104a337e2d69bf5a81bb9c4ad1d25a2912"
-test = "022f7145e126475fd4c07c38024d21104a337e2d69bf5a81bb9c4ad1d25a2912"
-clippy = "022f7145e126475fd4c07c38024d21104a337e2d69bf5a81bb9c4ad1d25a2912"
+all = "f6288c0761fcaee64919cdd9bfa546b5ddb4d7d7d64df06109ce403be84e2a3e"
+test = "f6288c0761fcaee64919cdd9bfa546b5ddb4d7d7d64df06109ce403be84e2a3e"
+clippy = "f6288c0761fcaee64919cdd9bfa546b5ddb4d7d7d64df06109ce403be84e2a3e"
 
 
 [code]
@@ -326,9 +347,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "4df2b8cba0fca79514a0873e5516e891065cd17fd7ede5d657582d1f2e566888"
-test = "4df2b8cba0fca79514a0873e5516e891065cd17fd7ede5d657582d1f2e566888"
-clippy = "4df2b8cba0fca79514a0873e5516e891065cd17fd7ede5d657582d1f2e566888"
+all = "c082a9821d75686a7eadea3cd7b02a866fff4ec941f3ad711b797cdb8b2ad8cb"
+test = "c082a9821d75686a7eadea3cd7b02a866fff4ec941f3ad711b797cdb8b2ad8cb"
+clippy = "c082a9821d75686a7eadea3cd7b02a866fff4ec941f3ad711b797cdb8b2ad8cb"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.

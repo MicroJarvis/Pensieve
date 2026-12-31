@@ -152,7 +152,12 @@ fn adjustable(
         if reset {
             *preference = None;
             ui.ctx().request_repaint();
-        } else if (rect.size()[axis] - size).abs() > 0.01 {
+        } else if (rect.size()[axis] - size).abs() > 0.01
+            && ui
+                .ctx()
+                .read_response(id.with("__resize"))
+                .is_some_and(|r| r.dragged() || r.drag_stopped())
+        {
             *preference = Some(rect.size()[axis]);
         }
     }
@@ -169,10 +174,7 @@ pub fn dock(
 ) -> Rect {
     let wide = width >= 1440.;
     let (default, range) = match side {
-        Side::Left => (
-            if wide { 228. } else { 204. },
-            180.0..=(340.0_f32.min(width * 0.32)).floor(),
-        ),
+        Side::Left => (240., 180.0..=(340.0_f32.min(width * 0.32)).floor()),
         Side::Right => (if wide { 276. } else { 252. }, 240.0..=400.),
     };
     adjustable(ui, Some(side), preference, default, range, fraction, body)
@@ -229,6 +231,7 @@ pub fn tool(
     compact: bool,
     selected: bool,
     hint: &str,
+    disabled_hint: &str,
 ) -> Response {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let text = ui
@@ -283,5 +286,185 @@ pub fn tool(
     }
     response
         .on_hover_text(hint)
-        .on_disabled_hover_text("Load a model first")
+        .on_disabled_hover_text(disabled_hint)
+}
+
+pub fn brand(ui: &mut Ui, compact: bool) -> Response {
+    let response = ui.allocate_response(vec2(if compact { 30. } else { 92. }, 30.), Sense::click());
+    let rect = response.rect;
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(
+            rect,
+            theme::CONTROL_RADIUS,
+            egui::Color32::from_rgb(39, 42, 48),
+        );
+    }
+    Icon::Aperture.paint(
+        ui.painter(),
+        rect.left_center() + vec2(15., 0.),
+        18.,
+        theme::PRIMARY,
+    );
+    if !compact {
+        ui.painter().text(
+            rect.left_center() + vec2(28., 0.),
+            Align2::LEFT_CENTER,
+            "Pensieve",
+            egui::TextStyle::Button.resolve(ui.style()),
+            theme::PRIMARY,
+        );
+    }
+    response.on_hover_text("Pensieve")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProjectStatus {
+    Saved,
+    Dirty,
+    Saving,
+    Failed,
+    ReadOnly,
+}
+
+impl ProjectStatus {
+    pub fn label(self, lang: crate::i18n::Language) -> &'static str {
+        crate::i18n::text(
+            match self {
+                Self::Saved => "project.saved",
+                Self::Dirty => "project.dirty",
+                Self::Saving => "project.saving",
+                Self::Failed => "project.failed",
+                Self::ReadOnly => "project.readonly",
+            },
+            lang,
+        )
+        .unwrap()
+    }
+    pub fn color(self) -> egui::Color32 {
+        use egui::Color32;
+        match self {
+            Self::Saved => Color32::from_rgb(34, 197, 94),
+            Self::Dirty => Color32::from_rgb(245, 158, 11),
+            Self::Saving | Self::ReadOnly => Color32::from_rgb(59, 130, 246),
+            Self::Failed => Color32::from_rgb(239, 68, 68),
+        }
+    }
+}
+
+pub fn project_capsule(
+    ui: &mut Ui,
+    name: &str,
+    status: ProjectStatus,
+    lang: crate::i18n::Language,
+    width: f32,
+) -> Response {
+    let response = ui.allocate_response(vec2(width, 32.), Sense::click());
+    let r = response.rect;
+    let paint = ui.painter().with_clip_rect(r);
+    paint.rect_filled(
+        r,
+        6.,
+        if response.hovered() {
+            theme::ELEVATED
+        } else {
+            theme::PANEL
+        },
+    );
+    let origin = r.left_center() + vec2(11., 0.);
+    paint.circle_filled(origin, 4., status.color());
+    let mut x = origin.x + 10.;
+    if status == ProjectStatus::ReadOnly {
+        Icon::Lock.paint(&paint, origin + vec2(17., 0.), 14., status.color());
+        x += 17.;
+    }
+    let start = egui::pos2(x, r.top() + 8.);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        name.into(),
+        egui::TextStyle::Button.resolve(ui.style()),
+        theme::PRIMARY,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width((r.right() - x - 5.).max(1.));
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    paint.galley(
+        start - vec2(0., galley.size().y / 2.),
+        galley,
+        theme::PRIMARY,
+    );
+    paint.text(
+        egui::pos2(x, r.bottom() - 8.),
+        Align2::LEFT_CENTER,
+        status.label(lang),
+        egui::FontId::proportional(11.),
+        status.color(),
+    );
+    response
+}
+
+/// Localized Studio presentation. The diagnostic canvas and the desktop both
+/// emit the same intents, keeping the native picker outside the UI crate.
+pub fn welcome(
+    ui: &mut Ui,
+    language: crate::i18n::Language,
+    preview: Option<&str>,
+) -> Option<crate::WelcomeAction> {
+    use crate::{WelcomeAction, WelcomeCard};
+    use egui::{Button, RichText};
+    let tr = |key| crate::i18n::text(key, language).unwrap();
+    let mut action = None;
+    ui.vertical_centered(|ui| {
+        ui.add_space(42.);
+        ui.label(RichText::new("PENSIEVE").size(28.).strong());
+        ui.weak(tr("welcome.darkroom"));
+        ui.add_space(24.);
+        let w = (ui.available_width() - 56.).clamp(120., 660.);
+        Frame::new()
+            .fill(theme::PANEL)
+            .inner_margin(20.)
+            .corner_radius(12.)
+            .stroke((
+                1.5,
+                if preview.is_some() {
+                    theme::ACCENT
+                } else {
+                    theme::MUTED
+                },
+            ))
+            .show(ui, |ui| {
+                ui.set_width(w);
+                ui.heading(tr("welcome.drop"));
+                ui.label(preview.unwrap_or_else(|| tr("welcome.formats")));
+                ui.add_space(12.);
+                if ui.button(tr("welcome.open")).clicked() {
+                    action = Some(WelcomeAction::OpenFile);
+                }
+            });
+        ui.add_space(28.);
+        ui.weak(tr("welcome.begin"));
+        ui.add_space(10.);
+        ui.allocate_ui_with_layout(
+            vec2(w, 126.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                for (card, key) in [
+                    (WelcomeCard::Model, "welcome.model"),
+                    (WelcomeCard::Media, "welcome.media"),
+                    (WelcomeCard::Project, "welcome.project"),
+                ] {
+                    if ui
+                        .add_sized(
+                            vec2((w - 2. * ui.spacing().item_spacing.x) / 3., 126.),
+                            Button::new(tr(key)).wrap(),
+                        )
+                        .clicked()
+                    {
+                        action = Some(WelcomeAction::Card(card));
+                    }
+                }
+            },
+        );
+        if ui.small_button(tr("welcome.video")).clicked() {
+            action = Some(WelcomeAction::MediaVideo);
+        }
+    });
+    action
 }
