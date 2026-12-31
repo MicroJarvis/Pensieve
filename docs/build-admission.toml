@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "516b2512e8b53e591a7169c028dc24fbe9d9783cae85e3476db31788cbb8ff2c"
+inputs_sha256 = "8debf5bb0c4bc5111556a2cc4a2e7ad6c0a03175ae52cd5486563a0567de8669"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -424,6 +424,44 @@ metal = [
 ]
 baseline_verification = "cargo test -p pensieve-studio --test scene_multiselect_menu app::shell::fixed_layout_mode_shell_metal -- --nocapture at da1dd17c722f91e3d242b0c6b6bddc0d931a3f76 exited 0 and emitted SHELL METAL Existing; D2 focus test module was aligned to app:: for the same exact child selector"
 navigation_baseline_verification = "python3 -B tools/recheck_navigation.py at detached da1dd17c722f91e3d242b0c6b6bddc0d931a3f76 tree 6dc83ca2392869e9197356dea3a3f23e01b20d37 exited 0 with all max_abs=[0,0,0,0]; the same command at D2 HEAD initially exited 1 at apps/studio/tests/metal/viewport.rs:186 with max_abs=[255,255,255,0], then exited 0 after diagnostic HUD isolation and shortcut-state fix"
+
+# UI-P1-D2 R2 (#225): single-source camera transitions, world-normalized focus
+# bounds, axis preset hit testing, and Focus/Home input arbitration.
+[ui_p1_d2_r2]
+base_commit = "0570eed5840a5956ba148d812b208beaa013f034"
+branch = "ui-p1-d2-focus-gizmo-presets"
+spec = ["VP-03", "VP-04", "VP-11", "VP-23", "R2"]
+source_inputs = [
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-viewport/src/tests.rs",
+  "crates/pensieve-ui/src/hud.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "apps/studio/src/input/mod.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/src/shell/tests.rs",
+  "apps/studio/tests/focus_gizmo_presets.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-viewport navigation::tests::focus_bounds_uses_center_and_half_meter_degenerate_radius",
+  "pensieve-viewport tests::focus_bounds_degenerate_and_clamped_distance_are_deterministic",
+  "pensieve-studio focus_gizmo_presets::focus_bounds_degenerate_and_clamped_distance_are_deterministic",
+  "pensieve-studio focus_gizmo_presets::hud_focus_double_click_and_axis_click_are_consumed",
+  "pensieve-studio focus_gizmo_presets::hud_keyboard_focus_and_catalog_are_bilingual",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+  "pensieve-studio app::shell::fixed_layout_mode_shell_metal",
+  "pensieve-studio scoped_input::fly_all_axes_shift_wheel_and_release",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
+]
+metal = [
+  "pensieve-studio metal::replacement_cases_headless_metal",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+  "pensieve-studio scene_multiselect_menu::scene_multiselect_menu_native_metal_frames",
+  "pensieve-studio app::shell::fixed_layout_mode_shell_metal",
+]
+focus_transition = "180ms smooth transition owned by input::Dispatcher; Fit/Home/F/Focus and axis presets write one camera source, with pointer/scroll/fly interruption preserving the current sample"
+world_bounds = "selected instance or Group subtree first, otherwise visible scene; instance local matrices are applied before target and scene AABBs are normalized"
 
 # UI-P1-D3 (#226): orthographic projection parity for viewport and Brush,
 # including the real headless Metal replacement case and CPU/GPU ledger closure.

@@ -39,6 +39,7 @@ pub struct Hud {
     drag_last: Option<Pos2>,
     pending: Vec<Action>,
     last_focus_click: Option<f64>,
+    focus_enabled: bool,
 }
 
 impl Hud {
@@ -49,6 +50,8 @@ impl Hud {
         self.dragging = false;
         self.drag_last = None;
         self.pending.clear();
+        self.pointer = None;
+        self.focus_enabled = false;
     }
 
     pub fn rects(&self) -> [Option<Rect>; 3] {
@@ -97,7 +100,7 @@ impl Hud {
                 } => {
                     self.pointer = Some(pos);
                     if pressed {
-                        if self.focus_rect.is_some_and(|r| r.contains(pos)) {
+                        if self.focus_enabled && self.focus_rect.is_some_and(|r| r.contains(pos)) {
                             if self
                                 .last_focus_click
                                 .is_some_and(|previous| now.is_finite() && now - previous < 0.35)
@@ -114,7 +117,8 @@ impl Hud {
                             if let Some((_, preset, _)) = self
                                 .axis_points
                                 .iter()
-                                .find(|(point, _, _)| point.distance(pos) <= 13.0)
+                                .filter(|(point, _, _)| point.distance(pos) <= 13.0)
+                                .max_by(|(_, _, a), (_, _, b)| a.total_cmp(b))
                             {
                                 self.pending.push(Action::Preset(*preset));
                             } else {
@@ -176,10 +180,35 @@ impl Hud {
         clean: bool,
         language: Language,
     ) {
+        self.show_with_focus(
+            painter,
+            viewport,
+            navigation,
+            scene_present,
+            scene_present,
+            inspect,
+            clean,
+            language,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_with_focus(
+        &mut self,
+        painter: &Painter,
+        viewport: Rect,
+        navigation: Navigation,
+        scene_present: bool,
+        focus_enabled: bool,
+        inspect: bool,
+        clean: bool,
+        language: Language,
+    ) {
         if !scene_present || !viewport.is_positive() {
             self.clear();
             return;
         }
+        self.focus_enabled = focus_enabled;
 
         let axis = Rect::from_min_size(
             Pos2::new(viewport.right() - 12. - 64., viewport.top() + 12.),
@@ -226,7 +255,7 @@ impl Hud {
             };
             let near = depth >= 0.;
             let radius = if self.pointer.is_some_and(|p| p.distance(point) < 13.) {
-                8.5
+                7.5
             } else {
                 6.5
             };
@@ -268,12 +297,16 @@ impl Hud {
                 ("hud.right", AxisPreset::Right),
                 ("hud.isometric", AxisPreset::Isometric),
             ];
-            let width = labels.len() as f32 * 64. + 16.;
+            let width = (labels.len() as f32 * 64. + 16.).min(viewport.width() - 16.);
             let left = (viewport.center().x - width * 0.5)
                 .min(axis.left() - width - 8.)
                 .max(viewport.left() + 8.);
-            let bar =
-                Rect::from_min_size(Pos2::new(left, viewport.top() + 12.), Vec2::new(width, 28.));
+            let top = if left + width <= axis.left() - 8. {
+                viewport.top() + 12.
+            } else {
+                (axis.bottom() + 8.).min(viewport.bottom() - 36.)
+            };
+            let bar = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, 28.));
             self.inspect_rect = Some(bar);
             painter.rect_filled(bar, 8., Color32::from_rgba_unmultiplied(22, 28, 40, 230));
             let item_width = (bar.width() - 16.) / labels.len() as f32;
@@ -299,12 +332,21 @@ impl Hud {
             self.inspect_rect = None;
         }
 
+        let focus_width = 136.;
         let focus = Rect::from_min_size(
-            Pos2::new(viewport.right() - 12. - 104., viewport.bottom() - 12. - 30.),
-            Vec2::new(136., 30.),
+            Pos2::new(
+                viewport.right() - 12. - focus_width,
+                viewport.bottom() - 12. - 30.,
+            ),
+            Vec2::new(focus_width, 30.),
         );
         self.focus_rect = Some(focus);
-        painter.rect_filled(focus, 7., Color32::from_rgba_unmultiplied(22, 28, 40, 235));
+        let focus_alpha = if focus_enabled { 235 } else { 120 };
+        painter.rect_filled(
+            focus,
+            7.,
+            Color32::from_rgba_unmultiplied(22, 28, 40, focus_alpha),
+        );
         painter.rect_stroke(
             focus,
             7.,
@@ -320,8 +362,37 @@ impl Hud {
                 i18n::text("hud.reset", language).unwrap_or("Reset  Home")
             ),
             egui::TextStyle::Small.resolve(&egui::Style::default()),
-            Color32::WHITE,
+            Color32::from_rgba_unmultiplied(255, 255, 255, focus_alpha),
         );
+    }
+
+    pub fn avoid_focus_rect(&mut self, avoid: Option<Rect>, viewport: Rect) {
+        let Some(avoid) = avoid else {
+            return;
+        };
+        let Some(current) = self.focus_rect else {
+            return;
+        };
+        if !current.intersects(avoid) {
+            return;
+        }
+        let width = current.width();
+        let candidate = Rect::from_min_size(
+            Pos2::new(
+                (avoid.left() - 8. - width).max(viewport.left() + 8.),
+                current.top(),
+            ),
+            Vec2::new(width, current.height()),
+        );
+        if !candidate.intersects(avoid) {
+            self.focus_rect = Some(candidate);
+        } else {
+            let top = (avoid.top() - 8. - current.height()).max(viewport.top() + 8.);
+            self.focus_rect = Some(Rect::from_min_size(
+                Pos2::new(current.left(), top),
+                Vec2::new(width, current.height()),
+            ));
+        }
     }
 
     fn inspect_preset(&self, pos: Pos2) -> AxisPreset {
@@ -341,15 +412,15 @@ impl AxisPreset {
     pub fn target(self, current: Navigation) -> Navigation {
         let mut target = current;
         match self {
-            Self::PositiveX => target.set_angles(0., 0.),
-            Self::NegativeX => target.set_angles(std::f64::consts::PI, 0.),
-            Self::PositiveY => target.set_angles(0., -std::f64::consts::FRAC_PI_2),
-            Self::NegativeY => target.set_angles(0., std::f64::consts::FRAC_PI_2),
-            Self::PositiveZ => target.set_angles(std::f64::consts::FRAC_PI_2, 0.),
-            Self::NegativeZ => target.set_angles(-std::f64::consts::FRAC_PI_2, 0.),
+            Self::PositiveX => target.set_angles(-std::f64::consts::FRAC_PI_2, 0.),
+            Self::NegativeX => target.set_angles(std::f64::consts::FRAC_PI_2, 0.),
+            Self::PositiveY => target.set_angles(0., std::f64::consts::FRAC_PI_2),
+            Self::NegativeY => target.set_angles(0., -std::f64::consts::FRAC_PI_2),
+            Self::PositiveZ => target.set_angles(0., 0.),
+            Self::NegativeZ => target.set_angles(std::f64::consts::PI, 0.),
             Self::Front => target.set_angles(0., 0.),
-            Self::Top => target.set_angles(0., -std::f64::consts::FRAC_PI_2),
-            Self::Right => target.set_angles(std::f64::consts::FRAC_PI_2, 0.),
+            Self::Top => target.set_angles(0., std::f64::consts::FRAC_PI_2),
+            Self::Right => target.set_angles(-std::f64::consts::FRAC_PI_2, 0.),
             Self::Isometric => {
                 target.set_angles(std::f64::consts::FRAC_PI_4, -std::f64::consts::FRAC_PI_6)
             }

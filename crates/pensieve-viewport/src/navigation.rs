@@ -86,32 +86,44 @@ impl Navigation {
         self.distance = Self::default().distance;
     }
 
-    /// Focus a world-space extent while preserving the current viewing
-    /// direction. Degenerate and non-finite extents use a 0.5 m safety radius
-    /// and all physical distances share the navigation clamp.
-    pub fn focus_bounds(&mut self, bounds: Option<(DVec3, DVec3)>) {
-        let (min, max) = bounds.unwrap_or((DVec3::ZERO, DVec3::ZERO));
-        let center = (min + max) * 0.5;
-        let extent = (max - min).abs().max_element();
-        let radius = if center.is_finite() && extent.is_finite() && extent > 0.0 {
-            (extent * 0.5).max(0.5)
-        } else {
-            0.5
+    /// Focus a target extent inside a scene extent while preserving the current
+    /// viewing direction. Navigation stores pivot and distance in scene-radius
+    /// units. This keeps the same camera rig valid for a single model and a
+    /// transformed multi-instance scene.
+    pub fn focus_bounds(&mut self, target: Option<(DVec3, DVec3)>, scene: Option<(DVec3, DVec3)>) {
+        let Some((target_min, target_max)) = target else {
+            self.focus();
+            return;
         };
-        if center.is_finite() {
-            self.pivot = center;
+        let (scene_center, scene_radius) = Self::scene_frame(scene);
+        let target_center = (target_min + target_max) * 0.5;
+        let target_extent = (target_max - target_min).abs().max_element();
+        let target_radius =
+            if target_center.is_finite() && target_extent.is_finite() && target_extent > 0.0 {
+                (target_extent * 0.5).max(0.5)
+            } else {
+                0.5
+            };
+        self.pivot = if target_center.is_finite() {
+            (target_center - scene_center) / scene_radius
         } else {
-            self.pivot = DVec3::ZERO;
-        }
-        self.distance =
-            (radius * Self::default().distance).clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE);
+            DVec3::ZERO
+        };
+        self.distance = (target_radius * Self::default().distance / scene_radius).clamp(
+            Self::MIN_DISTANCE / scene_radius,
+            Self::MAX_DISTANCE / scene_radius,
+        );
     }
 
     /// Return a target camera for a world-space extent without mutating self.
-    pub fn focused(self, bounds: Option<(DVec3, DVec3)>) -> Self {
-        let mut target = self;
-        target.focus_bounds(bounds);
-        target
+    pub fn focused(
+        self,
+        target_bounds: Option<(DVec3, DVec3)>,
+        scene: Option<(DVec3, DVec3)>,
+    ) -> Self {
+        let mut view = self;
+        view.focus_bounds(target_bounds, scene);
+        view
     }
 
     /// Compute a finite world-space AABB from point positions. This keeps the
@@ -134,15 +146,43 @@ impl Navigation {
         any.then_some((min.to_array(), max.to_array()))
     }
 
-    pub fn focused_arrays(self, bounds: Option<([f64; 3], [f64; 3])>) -> Self {
-        bounds.map_or_else(
-            || self.focused(None),
-            |(min, max)| self.focused(Some((DVec3::from_array(min), DVec3::from_array(max)))),
-        )
+    pub fn focused_arrays(
+        self,
+        target: Option<([f64; 3], [f64; 3])>,
+        scene: Option<([f64; 3], [f64; 3])>,
+    ) -> Self {
+        let target = target.map(|(min, max)| (DVec3::from_array(min), DVec3::from_array(max)));
+        let scene = scene.map(|(min, max)| (DVec3::from_array(min), DVec3::from_array(max)));
+        let mut view = self;
+        view.focus_bounds(target, scene);
+        view
     }
 
-    pub fn focus_bounds_arrays(&mut self, bounds: Option<([f64; 3], [f64; 3])>) {
-        *self = self.focused_arrays(bounds);
+    pub fn focus_bounds_arrays(
+        &mut self,
+        target: Option<([f64; 3], [f64; 3])>,
+        scene: Option<([f64; 3], [f64; 3])>,
+    ) {
+        *self = self.focused_arrays(target, scene);
+    }
+
+    fn scene_frame(bounds: Option<(DVec3, DVec3)>) -> (DVec3, f64) {
+        let Some((min, max)) = bounds else {
+            return (DVec3::ZERO, 1.0);
+        };
+        let center = (min + max) * 0.5;
+        let extent = (max - min).abs().max_element();
+        let radius = if center.is_finite() && extent.is_finite() {
+            (extent * 0.5).max(0.5)
+        } else {
+            0.5
+        };
+        let center = if center.is_finite() {
+            center
+        } else {
+            DVec3::ZERO
+        };
+        (center, radius)
     }
 
     /// Smoothly interpolate camera state. Yaw follows the shortest arc and
@@ -197,13 +237,10 @@ impl Navigation {
         bounds: Option<(DVec3, DVec3)>,
     ) -> Result<Camera, CameraError> {
         let size = UVec2::from(size);
-        let (min, max) = bounds.unwrap_or_default();
-        let center = (min + max) * 0.5;
-        let radius = (max - min).max_element() * 0.5;
-        let radius = if radius == 0. { 1. } else { radius };
+        let (center, radius) = Self::scene_frame(bounds);
         let rotation = self.orientation().conjugate();
         let pivot = center + self.pivot * radius;
-        let distance = self.distance * radius;
+        let distance = (self.distance * radius).clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE);
         Ok(Camera {
             pose: Pose::new(rotation, DVec3::Z * distance - rotation * pivot)?,
             intrinsics: Intrinsics::new(
@@ -222,13 +259,7 @@ impl Navigation {
     /// The physical eye-to-focus distance for the current navigation and
     /// bounds. This is the distance used when converting to orthographic.
     pub fn focus_distance(self, bounds: Option<(DVec3, DVec3)>) -> f64 {
-        let (min, max) = bounds.unwrap_or_default();
-        let radius = (max - min).max_element() * 0.5;
-        let radius = if radius.is_finite() && radius > 0.0 {
-            radius
-        } else {
-            1.0
-        };
+        let (_, radius) = Self::scene_frame(bounds);
         (self.distance * radius).clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE)
     }
 
@@ -349,10 +380,18 @@ mod tests {
     #[test]
     fn focus_bounds_uses_center_and_half_meter_degenerate_radius() {
         let mut view = Navigation::default();
-        view.focus_bounds(Some((DVec3::splat(3.0), DVec3::splat(3.0))));
-        assert_eq!(view.pivot, DVec3::splat(3.0));
-        assert_eq!(view.distance, 2.0);
-        view.focus_bounds(Some((DVec3::ZERO, DVec3::splat(1.0e9))));
-        assert_eq!(view.distance, Navigation::MAX_DISTANCE);
+        let target = Some((DVec3::splat(3.0), DVec3::splat(3.0)));
+        let scene = Some((DVec3::ZERO, DVec3::splat(10.0)));
+        view.focus_bounds(target, scene);
+        assert_eq!(view.pivot, DVec3::splat(-0.4));
+        assert_eq!(view.focus_distance(scene), 2.0);
+        view.focus_bounds(
+            Some((DVec3::ZERO, DVec3::splat(1.0e9))),
+            Some((DVec3::ZERO, DVec3::splat(1.0e9))),
+        );
+        assert_eq!(
+            view.focus_distance(Some((DVec3::ZERO, DVec3::splat(1.0e9)))),
+            Navigation::MAX_DISTANCE
+        );
     }
 }

@@ -1112,15 +1112,14 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
     d.click(d.label(&model_label));
     let viewport = d.sample();
     d.drag(viewport.center(), viewport.center() + vec2(32., 12.));
-    assert_ne!(
-        d.native.app.input.as_ref().unwrap().camera(),
-        pensieve_viewport::Navigation::default()
-    );
+    let before_focus = d.native.app.input.as_ref().unwrap().camera();
+    assert_ne!(before_focus, pensieve_viewport::Navigation::default());
     d.double_click(d.label(&model_label));
-    assert_eq!(
-        d.native.app.input.as_ref().unwrap().camera(),
-        pensieve_viewport::Navigation::default()
-    );
+    // Focus is a smooth command. The degenerate one-point fixture resolves to
+    // the same normalized target while preserving yaw and pitch, so it must
+    // leave the sampled camera stable instead of applying the old reset-view
+    // shortcut.
+    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), before_focus);
 
     // Multi-selection is preserved when the selected row opens its menu.
     d.click(d.label(&model_label));
@@ -1276,15 +1275,13 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
         assert_eq!(d.shell().collapsed_groups.contains(&first_group), folded);
     }
     d.drag(viewport.center(), viewport.center() + vec2(60., 30.));
-    assert_ne!(
-        d.native.app.input.as_ref().unwrap().camera(),
-        pensieve_viewport::Navigation::default()
-    );
+    let before_menu_focus = d.native.app.input.as_ref().unwrap().camera();
+    assert_ne!(before_menu_focus, pensieve_viewport::Navigation::default());
     d.open_menu(d.label(&model_label));
     d.choose("Focus");
     assert_eq!(
         d.native.app.input.as_ref().unwrap().camera(),
-        pensieve_viewport::Navigation::default()
+        before_menu_focus
     );
     d.open_menu(d.label(&model_label));
     d.choose("Export selected");
