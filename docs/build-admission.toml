@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "202bf9fe2d43b688fc82458e06ea896ef9ce43fabb157d3d731ef093e570adb1"
+inputs_sha256 = "fb19caae72b036ea68a844f8d82d5e06d2a8ef7912480ae2d6a4d18bd2f90b7e"
 
 
 # UI-P1-F1 (#230), item 606. Draft-only preflight, no publishing job.
@@ -254,6 +254,37 @@ tests = [
   "pensieve-editor document::scene_commands_tests::composite_scene_commands_undo_and_redo_each_exact_snapshot",
 ]
 
+# UI-P1-C4 (#220): scene-tree transactions, import attachment, rename and
+# deletion history. Native frame regressions remain platform-gated on Metal.
+[ui_p1_c4]
+base_commit = "9289c0f41a97735304dd80d41c6d3925b7e52f48"
+branch = "ui-p1-c4-import-group-delete-transactions"
+spec = ["LEFT-04", "LEFT-05", "LEFT-07", "LEFT-08"]
+source_inputs = [
+  "crates/pensieve-application/src/viewer.rs",
+  "crates/pensieve-application/src/viewer/versions.rs",
+  "crates/pensieve-ui/src/scene.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/scene_bridge.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/src/dialogs.rs",
+  "apps/studio/src/shell/tests.rs",
+  "apps/studio/tests/scene_transactions.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio scene_transactions::c4_native_scene_transactions",
+  "pensieve-studio scene_transactions::scene_bridge_reports_non_destructive_injected_failure",
+  "pensieve-studio scene_transactions::c4_scene_actions_and_catalog_are_bilingual",
+  "pensieve-studio scene_multiselect_menu::scene_multiselect_menu_native_metal_frames",
+  "pensieve-studio scene_tabs_search::headless_egui_renders_bilingual_tabs_and_search_empty_state",
+  "pensieve-studio scene_tabs_search::search_contract_covers_debounce_boundary_inputs",
+  "pensieve-studio loading_stages::four_stages_keep_point_and_byte_counters_and_card_delay",
+  "pensieve-studio exit_workbench_guard::native_metal_close_guard_covers_clean_and_dirty_frames",
+  "pensieve-studio top_menu_project_capsule::menu_and_capsule_native_metal",
+]
+
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
 [isolation]
 internal = "weight-free-validation"
@@ -268,9 +299,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "8f49bbff891279d36171370f57cc2e32f4d287d3528c3f4bcbef7ef3532b4e47"
-test = "8f49bbff891279d36171370f57cc2e32f4d287d3528c3f4bcbef7ef3532b4e47"
-clippy = "8f49bbff891279d36171370f57cc2e32f4d287d3528c3f4bcbef7ef3532b4e47"
+all = "fd31897a5c49ecff5440fee27040f6c162680ceaaf25b24f14b136b5fa9330d5"
+test = "fd31897a5c49ecff5440fee27040f6c162680ceaaf25b24f14b136b5fa9330d5"
+clippy = "fd31897a5c49ecff5440fee27040f6c162680ceaaf25b24f14b136b5fa9330d5"
 
 
 [code]
@@ -397,9 +428,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "7448bfec39b5208115f43cf817ff95fea68aa397665b06bc75af0923205b9cf1"
-test = "7448bfec39b5208115f43cf817ff95fea68aa397665b06bc75af0923205b9cf1"
-clippy = "7448bfec39b5208115f43cf817ff95fea68aa397665b06bc75af0923205b9cf1"
+all = "c0addebd5673db5fb7155e73f3670b363d0693a15f0898ec507498e80d0452be"
+test = "c0addebd5673db5fb7155e73f3670b363d0693a15f0898ec507498e80d0452be"
+clippy = "c0addebd5673db5fb7155e73f3670b363d0693a15f0898ec507498e80d0452be"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.

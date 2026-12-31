@@ -65,6 +65,7 @@ pub(crate) struct Desktop {
     pub(crate) fills: Vec<(Rect, egui::Color32)>,
     pub(crate) copied: Option<String>,
     pub(crate) dots: Vec<(Pos2, egui::Color32)>,
+    pub(crate) lines: Vec<([Pos2; 2], egui::Stroke)>,
     drop: Option<Arc<File>>,
     target: Option<Texture>,
 }
@@ -116,6 +117,7 @@ impl Desktop {
             fills: vec![],
             copied: None,
             dots: vec![],
+            lines: vec![],
             drop: None,
             target: None,
         }
@@ -149,9 +151,11 @@ impl Desktop {
                 _ => None,
             });
         self.dots.clear();
+        self.lines.clear();
         self.fills.clear();
         for shape in &output.shapes {
             match &shape.shape {
+                egui::Shape::LineSegment { points, stroke } => self.lines.push((*points, *stroke)),
                 egui::Shape::Circle(c) if c.center.y < 40. => self.dots.push((c.center, c.fill)),
                 egui::Shape::Rect(r) => self.fills.push((r.rect, r.fill)),
                 _ => (),
@@ -279,7 +283,7 @@ impl Desktop {
         }
     }
 
-    fn snapshot(&self, name: &str) {
+    pub(crate) fn snapshot(&self, name: &str) {
         let Some(root) = std::env::var_os("PENSIEVE_SHELL_CAPTURE") else {
             return;
         };
@@ -406,7 +410,7 @@ impl Desktop {
             modifiers: Modifiers::NONE,
         }]);
     }
-    fn double_click(&mut self, p: Pos2) {
+    pub(crate) fn double_click(&mut self, p: Pos2) {
         self.draw(vec![
             Event::PointerMoved(p),
             button(p, true),
@@ -610,6 +614,18 @@ impl Desktop {
         self.press(Key::Tab, false);
         assert!(!self.shell().chrome.focused());
         self.label("Export 3DGS model");
+        let scene = self.native.app.viewer.scene_state().unwrap();
+        let history = self.native.app.scene_bridge.cursor();
+        let camera = self.native.app.input.as_ref().unwrap().camera();
+        self.press(Key::F2, false);
+        self.press(Key::Z, true);
+        self.drag(self.label("#3  shell.ply"), self.label("#1  Models"));
+        assert_eq!(self.shell().dialog, Dialog::Export);
+        assert!(self.shell().rename.is_none());
+        assert_eq!(self.native.app.scene_bridge.cursor(), history);
+        assert_eq!(self.native.app.viewer.scene_state().unwrap(), scene);
+        assert_eq!(self.native.app.input.as_ref().unwrap().camera(), camera);
+        println!("C4/F1 export blocks F2, undo and scene drag");
         self.click(self.label("Close"));
         self.draw(vec![]);
         self.top_item("Legacy direct export");
@@ -990,7 +1006,7 @@ fn scene_label(d: &Desktop, id: pensieve_application::viewer::SceneNodeId) -> St
         .into_iter()
         .find(|row| row.id == id)
         .unwrap();
-    format!("#{}  {}", id.0, row.node.name)
+    format!("#{}  {}", id.0, row.name)
 }
 
 impl Desktop {
@@ -1068,6 +1084,10 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
     d.draw(vec![]);
     let version = d.native.app.viewer.target(model).unwrap().expected;
     let other = d.native.app.viewer.instantiate(version, sibling).unwrap();
+    // The fixture was built outside Studio history. Treat that complete graph
+    // as the baseline for the selection and menu isolation assertions below.
+    assert_eq!(d.native.app.scene_bridge.undo_len(), 1);
+    d.native.app.scene_bridge = Default::default();
     let other_label = scene_label(&d, other);
     d.draw(vec![]);
     let sibling_label = scene_label(&d, sibling);
@@ -1141,18 +1161,86 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
     assert!(d.native.app.targets.selected().is_empty());
     d.label("Scene overview");
 
-    // A double click on a row still invokes focus after selecting it.
+    // Double-clicking the name edits it without moving the camera.
     d.click(d.label(&model_label));
     let viewport = d.sample();
     d.drag(viewport.center(), viewport.center() + vec2(32., 12.));
     let before_focus = d.native.app.input.as_ref().unwrap().camera();
     assert_ne!(before_focus, pensieve_viewport::Navigation::default());
     d.double_click(d.label(&model_label));
-    // Focus is a smooth command. The degenerate one-point fixture resolves to
-    // the same normalized target while preserving yaw and pitch, so it must
-    // leave the sampled camera stable instead of applying the old reset-view
-    // shortcut.
+    assert!(d.shell().rename.is_some());
     assert_eq!(d.native.app.input.as_ref().unwrap().camera(), before_focus);
+    d.draw(vec![]);
+    let projection = d.native.app.input.as_ref().unwrap().projection();
+    for key in [Key::F, Key::Home, Key::Num5] {
+        assert!(d.ctx.text_edit_focused());
+        if key == Key::Num5 {
+            d.native.record_five(0x57);
+        }
+        d.press(key, false);
+        let dispatch = d.native.app.input.as_ref().unwrap();
+        assert!(
+            dispatch
+                .deliveries
+                .iter()
+                .any(|event| event.owner == Owner::Text(Text::Rename))
+        );
+        assert!(
+            dispatch
+                .deliveries
+                .iter()
+                .all(|event| event.action.is_none())
+        );
+        assert_eq!(dispatch.camera(), before_focus);
+        assert_eq!(dispatch.projection(), projection);
+        assert!(d.shell().rename.is_some());
+    }
+    let rename = d.shell().rename.clone();
+    d.press(Key::E, true);
+    assert!(d.native.app.export.is_none());
+    assert_eq!(d.shell().rename, rename);
+    assert!(d.ctx.text_edit_focused());
+    assert!(
+        d.native
+            .app
+            .input
+            .as_ref()
+            .unwrap()
+            .deliveries
+            .iter()
+            .any(|e| e.owner == Owner::Text(Text::Rename))
+    );
+    println!("C4/F1 inline rename owns primary E");
+    d.press(Key::Escape, false);
+    d.draw(vec![]);
+    assert!(d.shell().rename.is_none());
+
+    // The row's ID prefix is outside the editable name. Focus preserves the
+    // one-point fixture's sampled yaw and pitch rather than resetting them.
+    d.double_click(d.label(&model_label) - vec2(30., 0.));
+    assert!(d.shell().rename.is_none());
+    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), before_focus);
+    d.open_menu(d.label(&model_label));
+    d.choose("Focus");
+    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), before_focus);
+    // Make an ignored double-click observable even with this degenerate fixture.
+    d.draw(vec![
+        Event::PointerMoved(viewport.center()),
+        Event::Zoom(2.),
+    ]);
+    assert_ne!(d.native.app.input.as_ref().unwrap().camera(), before_focus);
+    d.double_click(d.label(&model_label) - vec2(30., 0.));
+    assert!(d.shell().rename.is_none());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while d.native.app.input.as_ref().unwrap().camera() != before_focus
+        && std::time::Instant::now() < deadline
+    {
+        d.draw(vec![]);
+    }
+    assert_eq!(d.native.app.input.as_ref().unwrap().camera(), before_focus);
+    println!(
+        "LEFT-05 name rename owns F/Home/Numpad5, LEFT-03 ID prefix refocus after zoom and menu focus"
+    );
 
     // Multi-selection is preserved when the selected row opens its menu.
     d.click(d.label(&model_label));
@@ -1348,6 +1436,9 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
         d.native.app.viewer.project().unwrap().nodes()[&created].parent,
         Some(sibling)
     );
+    assert!(d.native.app.scene_draft().is_some());
+    d.press(Key::Escape, false);
+    d.draw(vec![]);
     d.click(d.label(&sibling_label));
     d.click_with(d.label(&scene_label(&d, created)), Modifiers::COMMAND);
     let graph = d.native.app.viewer.project().unwrap().clone();
@@ -1634,6 +1725,8 @@ impl Desktop {
         self.top_gestures();
         let original = self.native.app.viewer.project().unwrap().clone();
         let status = self.native.app.project_status();
+        let history = self.native.app.scene_bridge.cursor();
+        assert_eq!(history, 1);
         let rect = self.sample();
         self.drag(rect.left_center(), rect.left_center() + vec2(30., 0.));
         self.drag(rect.right_center(), rect.right_center() - vec2(36., 0.));
@@ -1674,7 +1767,8 @@ impl Desktop {
         assert_eq!(self.native.app.project_status(), status);
         assert_eq!(self.native.app.viewer.project(), Some(&original));
         let d = self.native.app.input.as_ref().unwrap();
-        assert!(!d.context.can_undo && !d.context.can_redo);
+        assert_eq!(self.native.app.scene_bridge.cursor(), history);
+        assert!(d.context.can_undo && !d.context.can_redo);
         println!(
             "TOP-01 widths {resized:?} -> {rect:?} cleared, ZH/EN, zoom 90/115/125/100 persisted + reloaded, unchanged graph/status/history"
         );

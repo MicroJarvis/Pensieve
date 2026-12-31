@@ -7,18 +7,18 @@ use std::{
 mod merge;
 mod versions;
 pub use merge::{MergeHistory, MergeInput, MergeStorage, MergeTarget};
-use pensieve_scene::AssetId;
 pub use versions::{Origin, Target, Version};
 
 use pensieve_gpu::{AssetError, Gpu};
-use pensieve_scene::{
-    EvaluatedScene, GraphError, ObjectId, PointVersion, Project, SceneId, SceneNode,
-};
-pub use pensieve_scene::{NodeKind, SceneNodeId};
+pub use pensieve_scene::{AssetId, NodeKind, PointVersion, Project, SceneNode, SceneNodeId};
+use pensieve_scene::{EvaluatedScene, GraphError, ObjectId, SceneId};
 use pensieve_viewport::ModelRequest;
 
-const ROOT: SceneNodeId = SceneNodeId(1);
-const IMPORTS: SceneNodeId = SceneNodeId(2);
+/// The two graph nodes owned by the Studio document shell.
+pub const SCENE_ROOT: SceneNodeId = SceneNodeId(1);
+pub const IMPORTS_ROOT: SceneNodeId = SceneNodeId(2);
+const ROOT: SceneNodeId = SCENE_ROOT;
+const IMPORTS: SceneNodeId = IMPORTS_ROOT;
 
 pub struct Viewer {
     identity: Arc<()>,
@@ -31,11 +31,29 @@ pub struct Viewer {
     selected: Option<SceneNodeId>,
     preview: Option<SceneNodeId>,
     hidden_groups: BTreeSet<SceneNodeId>,
+    scene_names: BTreeMap<SceneNodeId, String>,
+}
+
+/// Complete CPU state required by the Studio scene transaction layer.
+///
+/// The graph is cloned before a transaction is attempted. This lets the UI
+/// validate all graph edges and selection references before publishing one
+/// replacement to the GPU. `next_node` is monotonic across undo and redo so a
+/// deleted node ID is never reused by a later edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneState {
+    pub project: Project,
+    pub selected: Option<SceneNodeId>,
+    pub preview: Option<SceneNodeId>,
+    pub hidden_groups: BTreeSet<SceneNodeId>,
+    pub names: BTreeMap<SceneNodeId, String>,
+    pub next_node: u64,
 }
 
 pub struct Row<'a> {
     pub id: SceneNodeId,
     pub node: &'a SceneNode,
+    pub name: &'a str,
     pub depth: usize,
     pub visible: bool,
     pub effective: bool,
@@ -63,10 +81,69 @@ impl Viewer {
             selected: None,
             preview: None,
             hidden_groups: BTreeSet::new(),
+            scene_names: BTreeMap::new(),
         }
     }
     pub fn gpu(&self) -> &Gpu {
         &self.gpu
+    }
+
+    /// Capture the scene and all Studio-owned scene presentation state.
+    pub fn scene_state(&self) -> Option<SceneState> {
+        Some(SceneState {
+            project: self.project()?.clone(),
+            selected: self.selected,
+            preview: self.preview,
+            hidden_groups: self.hidden_groups.clone(),
+            names: self.scene_names.clone(),
+            next_node: self.next_node,
+        })
+    }
+
+    /// Publish a previously validated scene state in one GPU graph swap.
+    ///
+    /// Asset references are checked before the swap. Selection and visibility
+    /// state are changed only after `replace_scene` succeeds, so a rejected
+    /// upload or binding cannot leave a half-applied UI transaction.
+    pub fn apply_scene_state(&mut self, state: &SceneState) -> Result<(), AssetError> {
+        for asset in state.project.referenced_assets() {
+            if self.gpu.asset_store().get(asset).is_none() {
+                return Err(AssetError::Missing(asset));
+            }
+        }
+        // Version metadata outlives individual attachments, including imports
+        // added after this history snapshot was taken.
+        let mut graph = state.project.clone();
+        if let Some(current) = self.project() {
+            for (&id, asset) in current.assets() {
+                if !graph.assets().contains_key(&id) {
+                    graph.add_asset(id, asset.name.clone())?;
+                }
+            }
+        }
+        self.edit()?.replace_scene(graph)?;
+        let ids = state.project.nodes();
+        self.selected = state.selected.filter(|id| ids.contains_key(id));
+        self.preview = state.preview.filter(|id| {
+            ids.get(id)
+                .is_some_and(|node| matches!(node.kind, NodeKind::Instance(_)))
+        });
+        self.hidden_groups = state
+            .hidden_groups
+            .iter()
+            .copied()
+            .filter(|id| ids.get(id).is_some_and(|node| node.kind == NodeKind::Group))
+            .collect();
+        self.scene_names = state
+            .names
+            .iter()
+            .filter(|(id, name)| {
+                ids.contains_key(id) && !name.is_empty() && name.chars().count() <= 128
+            })
+            .map(|(id, name)| (*id, name.clone()))
+            .collect();
+        self.next_node = self.next_node.max(state.next_node);
+        Ok(())
     }
 
     /// A training worker may render and publish but cannot mutate the scene.
@@ -254,6 +331,11 @@ impl Viewer {
             rows.push(Row {
                 id,
                 node,
+                name: self
+                    .scene_names
+                    .get(&id)
+                    .map(String::as_str)
+                    .unwrap_or(&node.name),
                 depth: ancestors.len(),
                 visible,
                 effective,
