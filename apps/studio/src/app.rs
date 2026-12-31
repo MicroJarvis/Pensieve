@@ -385,6 +385,14 @@ impl Studio {
             || self.populated()
     }
 
+    fn project_path(&self) -> Option<&Path> {
+        self.document
+            .mounted
+            .as_ref()
+            .map(|m| m.path.as_path())
+            .or(self.document.source.as_deref())
+    }
+
     fn project_status(&self) -> ProjectStatus {
         if self.document.saving.is_some() {
             ProjectStatus::Saving
@@ -397,14 +405,6 @@ impl Studio {
         } else {
             ProjectStatus::Dirty
         }
-    }
-
-    fn project_path(&self) -> Option<&Path> {
-        self.document
-            .mounted
-            .as_ref()
-            .map(|m| m.path.as_path())
-            .or(self.document.source.as_deref())
     }
 
     fn exit_dirty(&self) -> bool {
@@ -427,22 +427,25 @@ impl Studio {
     }
 
     fn exit_save_availability(&self) -> SaveAvailability {
+        if self.document.saving.is_some() {
+            return SaveAvailability::disabled("exit.save_busy");
+        }
         if self.exit_active_task() {
             return SaveAvailability::disabled("exit.task_active");
         }
         if self.scene_read_only() {
             return SaveAvailability::disabled("exit.save_readonly");
         }
-        if self.document.saving.is_some() {
-            return SaveAvailability::disabled("exit.save_busy");
-        }
-        if self.project_path().is_none() {
+        if self.document.mounted.is_none() {
             return SaveAvailability::disabled("exit.save_missing_path");
         }
         SaveAvailability::enabled()
     }
 
     pub(super) fn request_exit(&mut self, intent: ExitIntent, ctx: &egui::Context) -> bool {
+        if !matches!(intent, ExitIntent::OpenProject) {
+            self.shell.clear_open_after_discard();
+        }
         let dirty = self.exit_dirty();
         let active = self.exit_active_task();
         match self.exit_guard.request(intent, dirty, active) {
@@ -486,14 +489,19 @@ impl Studio {
         self.shell.busy = false;
     }
 
-    fn begin_save(&mut self, destination: Option<PathBuf>) {
+    fn begin_save(&mut self, destination: Option<PathBuf>, for_exit: bool) -> bool {
         let external = self.document.mounted.as_ref().is_some_and(|m| m.external);
         if self.document.saving.is_some()
             || !self.has_document()
             || self.shell.busy
             || (destination.is_none() && self.scene_read_only())
         {
-            return;
+            if for_exit {
+                self.document.failure = Some("project.save_failed");
+                self.save_in_flight = false;
+                self.exit_guard.set_error("exit.save_failed");
+            }
+            return false;
         }
         let scene = self.viewer_scene();
         let assets = scene
@@ -504,7 +512,11 @@ impl Studio {
             .collect::<Result<Vec<_>, _>>();
         let Ok(assets) = assets else {
             self.document.failure = Some("project.save_failed");
-            return;
+            if for_exit {
+                self.save_in_flight = false;
+                self.exit_guard.set_error("exit.save_failed");
+            }
+            return false;
         };
         let frozen = FrozenScene { scene, assets };
         let current = self.document.mounted.as_mut();
@@ -513,7 +525,12 @@ impl Studio {
             .or_else(|| current.as_ref().map(|m| &m.path))
             .cloned()
         else {
-            return;
+            if for_exit {
+                self.document.failure = Some("project.save_failed");
+                self.save_in_flight = false;
+                self.exit_guard.set_error("exit.save_failed");
+            }
+            return false;
         };
         // Clone the pinned input, never reopen a mutable pathname for Save As.
         let source = current
@@ -527,6 +544,7 @@ impl Studio {
         };
         self.document.failure = None;
         self.document.announced = false;
+        self.save_in_flight = for_exit;
         self.document.saving = Some(std::thread::spawn(move || {
             let project = if destination.is_some() {
                 if external && source.is_none() {
@@ -553,6 +571,7 @@ impl Studio {
                 frozen.scene,
             ))
         }));
+        true
     }
 
     fn poll_save(&mut self, ctx: &egui::Context) {
@@ -562,20 +581,25 @@ impl Studio {
         // The first pass after invocation must expose progress even for an
         // instant write. Subsequent passes only join a completed worker.
         if !self.document.announced || !job.is_finished() {
+            self.document.announced = true;
             ctx.request_repaint_after(Duration::from_millis(16));
             return;
         }
         match self.document.saving.take().unwrap().join() {
             Ok(Ok((mounted, scene))) => {
+                let save_for_exit = self.save_in_flight;
+                self.save_in_flight = false;
                 self.document.mounted = Some(mounted);
                 self.document.saved = Some(scene);
                 self.document.untitled = false;
                 self.input.as_mut().unwrap().context.read_only = false;
-                if let Some(pending) = self.exit_guard.take() {
+                if save_for_exit && let Some(pending) = self.exit_guard.take() {
                     self.perform_pending_exit(pending, ctx);
                 }
             }
             error => {
+                let save_for_exit = self.save_in_flight;
+                self.save_in_flight = false;
                 if let Some(m) = &mut self.document.mounted
                     && m.lease.is_none()
                 {
@@ -585,7 +609,7 @@ impl Studio {
                         .map(Arc::new);
                     m.reader = m.lease.is_none();
                 }
-                if self.exit_guard.pending().is_some() {
+                if save_for_exit && self.exit_guard.pending().is_some() {
                     self.exit_guard.set_error("exit.save_failed");
                 }
                 self.document.failure = Some(
@@ -636,6 +660,7 @@ pub(crate) struct Studio {
     pub(crate) input: Option<pensieve_studio::input::Dispatcher>,
     pub(crate) exit_guard: pensieve_ui::exit::ExitGuard,
     close_approved: bool,
+    save_in_flight: bool,
     controls: pensieve_ui::CameraControls,
     active: Option<AssetId>,
     #[cfg(test)]
@@ -713,6 +738,7 @@ impl Studio {
             input: None,
             exit_guard: Default::default(),
             close_approved: false,
+            save_in_flight: false,
             controls: Default::default(),
             active: None,
             #[cfg(test)]
@@ -1455,11 +1481,16 @@ impl eframe::App for Studio {
             self.exit_save_availability(),
         ) {
             match action {
-                ExitAction::Cancel => self.exit_guard.clear(),
+                ExitAction::Cancel => {
+                    self.save_in_flight = false;
+                    self.shell.clear_open_after_discard();
+                    self.exit_guard.clear();
+                }
                 ExitAction::Discard => {
                     if self.document.saving.is_some() {
                         self.exit_guard.set_error("exit.save_busy");
                     } else {
+                        self.save_in_flight = false;
                         let pending = self.exit_guard.take().expect("pending exit");
                         self.cancel_exit_tasks();
                         self.perform_pending_exit(pending, ui.ctx());
@@ -1467,7 +1498,7 @@ impl eframe::App for Studio {
                 }
                 ExitAction::Save => {
                     if self.exit_save_availability().enabled {
-                        self.begin_save(None);
+                        self.begin_save(None, true);
                     }
                 }
             }

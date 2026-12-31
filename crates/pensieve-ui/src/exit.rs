@@ -1,6 +1,6 @@
 //! Shared leave-workbench guard state machine and modal.
 use crate::i18n::{self, Language};
-use egui::{Button, Id, Key, Modal};
+use egui::{Button, Id, Modal};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExitIntent {
@@ -41,16 +41,8 @@ impl ExitGuard {
         self.pending
     }
 
-    pub fn error(&self) -> Option<&'static str> {
-        self.error
-    }
-
     pub fn set_error(&mut self, key: &'static str) {
         self.error = Some(key);
-    }
-
-    pub fn clear_error(&mut self) {
-        self.error = None;
     }
 
     pub fn request(&mut self, intent: ExitIntent, dirty: bool, active_task: bool) -> GuardDecision {
@@ -73,6 +65,7 @@ impl ExitGuard {
     }
 
     pub fn take(&mut self) -> Option<PendingExit> {
+        self.error = None;
         self.pending.take()
     }
 
@@ -106,7 +99,9 @@ impl ExitGuard {
                     Button::new(i18n::text("exit.save_leave", language).unwrap()),
                 );
                 if !save.enabled {
-                    save_button.on_disabled_hover_text(i18n::text(save.reason, language).unwrap());
+                    if let Some(reason) = save.reason {
+                        save_button.on_disabled_hover_text(i18n::text(reason, language).unwrap());
+                    }
                 } else if save_button.clicked() {
                     action = Some(ExitAction::Save);
                 }
@@ -130,30 +125,26 @@ impl ExitGuard {
             action
         }
     }
-
-    pub fn consume_escape(ctx: &egui::Context) -> bool {
-        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SaveAvailability {
     pub enabled: bool,
-    pub reason: &'static str,
+    pub reason: Option<&'static str>,
 }
 
 impl SaveAvailability {
     pub const fn enabled() -> Self {
         Self {
             enabled: true,
-            reason: "exit.save_unavailable",
+            reason: None,
         }
     }
 
     pub const fn disabled(reason: &'static str) -> Self {
         Self {
             enabled: false,
-            reason,
+            reason: Some(reason),
         }
     }
 }

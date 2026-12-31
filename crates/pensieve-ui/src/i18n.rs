@@ -59,7 +59,6 @@ entries![
     ("exit.save_leave", "保存并离开", "Save and leave"),
     ("exit.discard_leave", "放弃改动并离开", "Discard and leave"),
     ("exit.cancel", "取消", "Cancel"),
-    ("exit.save_unavailable", "保存不可用", "Save is unavailable"),
     (
         "exit.save_readonly",
         "只读工程无法保存，请使用另存为。",
@@ -79,11 +78,6 @@ entries![
         "exit.save_failed",
         "保存失败，工程和当前场景保持不变。",
         "Save failed. The project and current scene were left unchanged."
-    ),
-    (
-        "exit.save_required",
-        "存在未保存改动时需要先保存。",
-        "Save is required while unsaved changes exist."
     ),
     (
         "exit.task_active",

@@ -92,6 +92,10 @@ const DEVELOPER: &[Entry] = &[
     (Item::Diagnostics, "menu.diagnostics"),
 ];
 impl Shell {
+    pub(super) fn clear_open_after_discard(&mut self) {
+        self.open_after_discard = None;
+    }
+
     pub(super) fn popup_rect(&self, ctx: &egui::Context) -> Option<Rect> {
         self.popup
             .filter(|(id, _)| egui::Popup::is_id_open(ctx, *id))
@@ -363,7 +367,7 @@ impl Studio {
                 self.shell.dialog = Dialog::SaveAs;
                 self.shell.path.clear();
             } else {
-                self.begin_save(None);
+                self.begin_save(None, false);
             }
             return;
         }
@@ -480,9 +484,6 @@ impl Studio {
     }
 
     pub(super) fn open_document(&mut self, path: PathBuf, ctx: &egui::Context) {
-        if self.document.saving.is_some() {
-            return;
-        }
         self.shell.open_after_discard = Some(path);
         if self.request_exit(pensieve_ui::exit::ExitIntent::OpenProject, ctx)
             && self.exit_guard.pending().is_none()
@@ -1351,7 +1352,7 @@ impl Studio {
                         if open {
                             self.mount_document(path);
                         } else if let Ok(path) = std::path::absolute(path) {
-                            self.begin_save(Some(path));
+                            self.begin_save(Some(path), false);
                         } else {
                             self.document.failure = Some("project.save_failed");
                         }
