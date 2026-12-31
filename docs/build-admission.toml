@@ -588,6 +588,13 @@ tests = [
   "pensieve-studio orthographic_picking_projection::orthographic_pick_query_preserves_projection_mode",
   "pensieve-studio orthographic_picking_projection::orthographic_half_height_falls_back_for_invalid_fov",
 ]
+metal = [
+  "pensieve-brush orthographic_metal::orthographic_replacement_cases_headless_metal",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+  "pensieve-studio metal::replacement_cases_headless_metal",
+]
+debug_admission_summary = "Targeted Debug gates 01-10 passed. cargo test --workspace reached 61 passed and 1 existing pensieve-application external::tests::loopmap_isolation_control cleanup timeout, so the full Debug workspace gate remains blocked outside the D4 write set."
+release_admission_summary = "cargo test --workspace --release exited 0. Independent Debug and Release doc-tests exited 0. Studio and Brush Metal replacement cases exited 0 with four-ledger zero diagnostics."
 projection_contract = "PickQuery and screen tools carry ProjectionMode with an optional OrthographicProjection. Legacy constructors and methods remain Perspective by default."
 
 
