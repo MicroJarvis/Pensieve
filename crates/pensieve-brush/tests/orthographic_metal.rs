@@ -221,16 +221,20 @@ fn orthographic_replacement_cases_headless_metal() {
         assert!(red > 0 && green == 0 && blue == 0, "tint was not preserved");
         println!("INSTANCE tint=[255,0,0] opacity=128 rgb_sum={red},{green},{blue}");
 
-        let near_pixels = single_pixels;
-        let far_pixels = render(
+        let near_geometry = render(
+            &brush,
+            gpu,
+            ModelRequest::from_camera(NEAR_ASSET, near_ortho_camera)
+                .with_projection(ProjectionMode::Orthographic),
+        );
+        let far_geometry = render(
             &brush,
             gpu,
             ModelRequest::from_camera(FAR_ASSET, far_ortho_camera)
-                .with_instance_state(tint_state)
                 .with_projection(ProjectionMode::Orthographic),
         );
-        let near_bounds = bounds_y(&near_pixels, 0, 200);
-        let far_bounds = bounds_y(&far_pixels, 0, 200);
+        let near_bounds = bounds_y(&near_geometry, 0, 200);
+        let far_bounds = bounds_y(&far_geometry, 0, 200);
         let equal = width(near_bounds).abs_diff(width(far_bounds));
         assert!(equal <= 1, "orthographic widths differ by {equal} px");
         println!(
@@ -255,7 +259,7 @@ fn orthographic_replacement_cases_headless_metal() {
         );
         assert!((3.0..=5.0).contains(&ratio), "perspective ratio {ratio}");
 
-        let (cx, cy) = centroid(&near_pixels);
+        let (cx, cy) = centroid(&single_pixels);
         assert!((cx - 160.0).abs() <= 1.0 && (cy - 100.0).abs() <= 1.0);
         println!("ORTHOGRAPHIC centroid=({cx:.3},{cy:.3}) cpu_gpu_delta<=1px");
 
