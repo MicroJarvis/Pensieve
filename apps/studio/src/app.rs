@@ -295,7 +295,7 @@ pub(crate) struct Studio {
     training: Option<training::Workspace>,
     pub(crate) input: Option<pensieve_studio::input::Dispatcher>,
     controls: pensieve_ui::CameraControls,
-    hud: pensieve_ui::hud::Hud,
+    pub(crate) hud: pensieve_ui::hud::Hud,
     viewport_rect: Option<egui::Rect>,
     hud_navigation: Option<Navigation>,
     hud_baseline: Option<Navigation>,
@@ -933,6 +933,17 @@ impl eframe::App for Studio {
         self.hud
             .capture(&hud_events, input.time.unwrap_or_default());
         self.hud.capture_keys(&shortcut_events);
+        if !input.focused
+            || input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::WindowFocused(false) | egui::Event::PointerGone
+                )
+            })
+        {
+            self.hud.clear();
+            self.hud_interrupt = true;
+        }
         self.hud_interrupt |= self.viewport_rect.is_some_and(|rect| {
             input.events.iter().any(|event| match event {
                 egui::Event::PointerButton { pos, pressed, .. } => *pressed && rect.contains(*pos),
@@ -1040,7 +1051,6 @@ impl eframe::App for Studio {
                 }
                 self.dispatch_shell();
                 restore_floating_events(input, shortcut_events.clone());
-                restore_floating_events(input, hud_events.clone());
                 restore_floating_events(input, scene_events);
                 restore_floating_events(input, popup_events);
                 restore_floating_events(input, floating_events);
@@ -1058,7 +1068,6 @@ impl eframe::App for Studio {
         restore_floating_events(input, popup_events);
         restore_floating_events(input, floating_events);
         restore_floating_events(input, shortcut_events);
-        restore_floating_events(input, hud_events);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

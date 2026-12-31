@@ -5,6 +5,11 @@ use pensieve_ui::{
 };
 use pensieve_viewport::Navigation;
 
+#[cfg(target_os = "macos")]
+#[path = "../src/app.rs"]
+#[allow(dead_code)]
+mod native_app;
+
 fn key(key: Key) -> Event {
     Event::Key {
         key,
@@ -83,4 +88,106 @@ fn hud_keyboard_focus_and_catalog_are_bilingual() {
         assert!(i18n::text(key, Language::Zh).is_some());
         assert!(i18n::text(key, Language::En).is_some());
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn focus_gizmo_presets_native_metal_frames() {
+    use native_app::scene_multiselect_metal_frames;
+    use std::time::Duration;
+
+    scene_multiselect_metal_frames(|desktop, model, _other, _blank| {
+        desktop.click(desktop.label(model));
+        for _ in 0..3 {
+            desktop.draw(vec![]);
+        }
+        let hud_focus = desktop.native.app.hud.rects()[1].expect("Focus HUD rect");
+        let axis = desktop.native.app.hud.rects()[0].expect("axis HUD rect");
+        let before_project = desktop.native.app.viewer.project().cloned();
+        let before_camera = desktop.native.app.input.as_ref().unwrap().camera();
+
+        desktop.draw(vec![
+            Event::PointerMoved(hud_focus.center()),
+            click(hud_focus.center()),
+        ]);
+        desktop.draw(vec![]);
+        assert_eq!(desktop.native.app.viewer.project().cloned(), before_project);
+        assert_eq!(
+            desktop.native.app.input.as_ref().unwrap().camera(),
+            before_camera,
+            "Focus click must not penetrate to the camera dispatcher"
+        );
+
+        desktop.draw(vec![click(hud_focus.center())]);
+        desktop.draw(vec![]);
+        assert_eq!(desktop.native.app.viewer.project().cloned(), before_project);
+
+        let negative_x = axis.center() + Vec2::new(-24., 0.);
+        desktop.draw(vec![Event::PointerMoved(negative_x), click(negative_x)]);
+        for _ in 0..3 {
+            desktop.draw(vec![]);
+        }
+        let start = desktop
+            .native
+            .app
+            .sampled_request
+            .as_ref()
+            .unwrap()
+            .navigation();
+        assert_eq!(
+            desktop.native.app.input.as_ref().unwrap().camera(),
+            before_camera,
+            "axis preset click must not penetrate to the camera dispatcher"
+        );
+
+        std::thread::sleep(Duration::from_millis(100));
+        desktop.draw(vec![]);
+        for _ in 0..3 {
+            desktop.draw(vec![]);
+        }
+        let midpoint = desktop
+            .native
+            .app
+            .sampled_request
+            .as_ref()
+            .unwrap()
+            .navigation();
+        assert_ne!(
+            midpoint, start,
+            "axis preset should move by the 90 ms midpoint"
+        );
+        assert_ne!(
+            midpoint, before_camera,
+            "midpoint must be a real transition sample"
+        );
+
+        std::thread::sleep(Duration::from_millis(120));
+        desktop.draw(vec![]);
+        for _ in 0..3 {
+            desktop.draw(vec![]);
+        }
+        let settled = desktop
+            .native
+            .app
+            .sampled_request
+            .as_ref()
+            .unwrap()
+            .navigation();
+        assert_ne!(settled, midpoint);
+        assert_eq!(
+            desktop.native.app.input.as_ref().unwrap().camera(),
+            before_camera,
+            "HUD transition must leave dispatcher ownership unchanged"
+        );
+        // The shared shell fixture resumes with a strict postcondition that
+        // all groups are expanded. Restore that state after exercising HUD
+        // routing so this standalone Metal check cannot contaminate the
+        // retained shell regression.
+        desktop.open_menu(_blank);
+        desktop.choose("Expand all");
+        desktop.draw(vec![]);
+        println!(
+            "PASS Native<Studio> Metal focus_gizmo_presets focus/double-click/axis midpoint/settled consumption"
+        );
+    });
 }
