@@ -929,7 +929,10 @@ impl Studio {
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         let hud_events = take_hud_events(input, &self.hud);
-        let shortcut_events = take_camera_shortcuts(input, self.viewport_rect.is_some());
+        let shortcut_events = take_camera_shortcuts(
+            input,
+            self.viewport_rect.is_some() && self.input.is_some() && !self.shell.diagnostic,
+        );
         self.hud
             .capture(&hud_events, input.time.unwrap_or_default());
         self.hud.capture_keys(&shortcut_events);
@@ -1296,6 +1299,7 @@ impl Studio {
         live: Navigation,
         bounds: Option<([f64; 3], [f64; 3])>,
         ctx: &egui::Context,
+        smooth: bool,
     ) -> Navigation {
         if self.hud_interrupt {
             if let Some(override_view) = self.hud_navigation {
@@ -1311,29 +1315,41 @@ impl Studio {
             match action {
                 pensieve_ui::hud::Action::Focus => {
                     let target = effective.focused_arrays(bounds);
-                    self.hud_transition = Some(CameraTransition {
+                    self.hud_transition = smooth.then(|| CameraTransition {
                         from: effective,
                         target,
                         started: Instant::now(),
                     });
+                    if !smooth {
+                        effective = target;
+                        self.hud_navigation = Some(target);
+                    }
                     self.hud_baseline = Some(live);
                 }
                 pensieve_ui::hud::Action::Reset => {
                     let target = Navigation::default();
-                    self.hud_transition = Some(CameraTransition {
+                    self.hud_transition = smooth.then(|| CameraTransition {
                         from: effective,
                         target,
                         started: Instant::now(),
                     });
+                    if !smooth {
+                        effective = target;
+                        self.hud_navigation = Some(target);
+                    }
                     self.hud_baseline = Some(live);
                 }
                 pensieve_ui::hud::Action::Preset(preset) => {
                     let target = preset.target(effective);
-                    self.hud_transition = Some(CameraTransition {
+                    self.hud_transition = smooth.then(|| CameraTransition {
                         from: effective,
                         target,
                         started: Instant::now(),
                     });
+                    if !smooth {
+                        effective = target;
+                        self.hud_navigation = Some(target);
+                    }
                     self.hud_baseline = Some(live);
                 }
                 pensieve_ui::hud::Action::Orbit { yaw, pitch } => {
@@ -1344,7 +1360,7 @@ impl Studio {
                 }
             }
         }
-        if let Some(transition) = self.hud_transition {
+        if smooth && let Some(transition) = self.hud_transition {
             if let Some(sample) = transition.sample(Instant::now()) {
                 effective = sample;
                 ctx.request_repaint_after(Duration::from_millis(8));
@@ -1356,6 +1372,13 @@ impl Studio {
             }
         } else if let Some(override_view) = self.hud_navigation {
             effective = override_view;
+        }
+        if !smooth {
+            // Diagnostic replay keeps the legacy one-frame camera contract.
+            // Do not carry a HUD override into the next raw-input batch.
+            self.hud_navigation = None;
+            self.hud_baseline = None;
+            self.hud_transition = None;
         }
         effective
     }
@@ -1507,8 +1530,12 @@ impl Studio {
                 } else {
                     self.controls.update(ui.ctx(), rect)
                 };
-                let navigation =
-                    self.resolve_hud_navigation(live_navigation, self.focus_bounds(), ui.ctx());
+                let navigation = self.resolve_hud_navigation(
+                    live_navigation,
+                    self.focus_bounds(),
+                    ui.ctx(),
+                    !diagnostic,
+                );
                 request.with_navigation(navigation)
             } else {
                 self.controls.cancel();
@@ -1587,15 +1614,23 @@ impl Studio {
             let clean = self.input.as_ref().is_some_and(|dispatch| {
                 matches!(dispatch.context.mode, pensieve_ui::commands::Mode::Clean)
             });
-            self.hud.show(
-                &painter,
-                rect,
-                displayed.navigation(),
-                self.focus_bounds().is_some(),
-                inspect,
-                clean,
-                self.preferences.language,
-            );
+            if diagnostic {
+                // The legacy diagnostic inspector is the pixel oracle for
+                // the viewport and samples the full image rect. Keep its
+                // reference pixels free of Studio HUD overlays. The scoped
+                // Studio workspace below remains the production HUD path.
+                self.hud.clear();
+            } else {
+                self.hud.show(
+                    &painter,
+                    rect,
+                    displayed.navigation(),
+                    self.focus_bounds().is_some(),
+                    inspect,
+                    clean,
+                    self.preferences.language,
+                );
+            }
             (rect, image, Some(frame))
         } else {
             let busy = self

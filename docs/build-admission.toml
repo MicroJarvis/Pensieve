@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "fa902b8583f0d57d8ceb2b8b19edce93d04ed39454a79d62300004b53666c0ce"
+inputs_sha256 = "516b2512e8b53e591a7169c028dc24fbe9d9783cae85e3476db31788cbb8ff2c"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -423,6 +423,7 @@ metal = [
   "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
 ]
 baseline_verification = "cargo test -p pensieve-studio --test scene_multiselect_menu app::shell::fixed_layout_mode_shell_metal -- --nocapture at da1dd17c722f91e3d242b0c6b6bddc0d931a3f76 exited 0 and emitted SHELL METAL Existing; D2 focus test module was aligned to app:: for the same exact child selector"
+navigation_baseline_verification = "python3 -B tools/recheck_navigation.py at detached da1dd17c722f91e3d242b0c6b6bddc0d931a3f76 tree 6dc83ca2392869e9197356dea3a3f23e01b20d37 exited 0 with all max_abs=[0,0,0,0]; the same command at D2 HEAD initially exited 1 at apps/studio/tests/metal/viewport.rs:186 with max_abs=[255,255,255,0], then exited 0 after diagnostic HUD isolation and shortcut-state fix"
 
 # UI-P1-D3 (#226): orthographic projection parity for viewport and Brush,
 # including the real headless Metal replacement case and CPU/GPU ledger closure.

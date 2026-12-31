@@ -18,7 +18,7 @@ fn view(lens: Distortion) -> Frustum {
 }
 
 #[test]
-fn navigation_axis_endpoints_are_six_finite_signed_directions() {
+fn axis_endpoints_are_six_finite_signed_directions() {
     let view = Navigation::default();
     let endpoints = view.axis_endpoints();
     assert_eq!(endpoints.len(), 6);
