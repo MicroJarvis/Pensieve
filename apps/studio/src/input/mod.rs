@@ -8,7 +8,7 @@ use pensieve_ui::commands::{
     COMMANDS, Command, Context, Disabled, Intent, Mode, Platform, Registry, Shortcut,
 };
 use pensieve_ui::i18n::Language;
-use pensieve_viewport::Navigation;
+use pensieve_viewport::{Navigation, ProjectionMode};
 use std::{
     collections::BTreeSet,
     time::{Duration, Instant},
@@ -148,6 +148,7 @@ pub struct Dispatcher {
     widget_layer: bool,
     camera_transition: Option<CameraTransition>,
     camera_commands: Vec<(Command, Navigation, Navigation)>,
+    projection: ProjectionMode,
 }
 
 impl Default for Dispatcher {
@@ -184,6 +185,7 @@ impl Default for Dispatcher {
             widget_layer: false,
             camera_transition: None,
             camera_commands: Vec::new(),
+            projection: ProjectionMode::Perspective,
         }
     }
 }
@@ -218,6 +220,20 @@ impl Dispatcher {
     }
     pub fn camera(&self) -> Navigation {
         self.motion.view
+    }
+
+    pub fn projection(&self) -> ProjectionMode {
+        if self.context.mode == Mode::Animate {
+            ProjectionMode::Perspective
+        } else {
+            self.projection
+        }
+    }
+
+    pub fn set_projection(&mut self, projection: ProjectionMode) {
+        if self.context.mode != Mode::Animate {
+            self.projection = projection;
+        }
     }
 
     /// Start the only camera transition owner. The sampled value is written
@@ -899,6 +915,14 @@ impl Dispatcher {
                 self.exit();
                 self.motion.view.reset();
                 self.camera_commands.push((Home, from, self.motion.view));
+            }
+            Projection => {
+                if self.context.mode != Mode::Animate {
+                    self.projection = match self.projection {
+                        ProjectionMode::Perspective => ProjectionMode::Orthographic,
+                        ProjectionMode::Orthographic => ProjectionMode::Perspective,
+                    };
+                }
             }
             Grid => self.grid = !self.grid,
             Zen => self.zen = !self.zen,

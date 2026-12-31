@@ -276,6 +276,17 @@ impl Navigation {
         OrthographicProjection::half_height_for(self.focus_distance(bounds), fov_y)
     }
 
+    pub fn ortho_half_height_arrays(
+        self,
+        size: [u32; 2],
+        bounds: Option<([f64; 3], [f64; 3])>,
+    ) -> f64 {
+        self.ortho_half_height(
+            size,
+            bounds.map(|(min, max)| (DVec3::from_array(min), DVec3::from_array(max))),
+        )
+    }
+
     /// World axes projected into screen coordinates for the UI overlay.
     pub fn axes(self) -> [[f32; 2]; 3] {
         [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| {

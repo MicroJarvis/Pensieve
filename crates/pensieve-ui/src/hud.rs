@@ -3,7 +3,7 @@
 
 use crate::i18n::{self, Language};
 use egui::{Color32, Event, Key, Painter, PointerButton, Pos2, Rect, Stroke, Vec2};
-use pensieve_viewport::Navigation;
+use pensieve_viewport::{Navigation, ProjectionMode};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AxisPreset {
@@ -26,6 +26,8 @@ pub enum Action {
     Reset,
     Preset(AxisPreset),
     Orbit { yaw: f64, pitch: f64 },
+    Fly(bool),
+    Projection(ProjectionMode),
 }
 
 #[derive(Default)]
@@ -33,6 +35,8 @@ pub struct Hud {
     axis_rect: Option<Rect>,
     focus_rect: Option<Rect>,
     inspect_rect: Option<Rect>,
+    mode_rect: Option<Rect>,
+    projection_rect: Option<Rect>,
     axis_points: [(Pos2, AxisPreset, f32); 6],
     pointer: Option<Pos2>,
     dragging: bool,
@@ -47,6 +51,8 @@ impl Hud {
         self.axis_rect = None;
         self.focus_rect = None;
         self.inspect_rect = None;
+        self.mode_rect = None;
+        self.projection_rect = None;
         self.dragging = false;
         self.drag_last = None;
         self.pending.clear();
@@ -54,8 +60,14 @@ impl Hud {
         self.focus_enabled = false;
     }
 
-    pub fn rects(&self) -> [Option<Rect>; 3] {
-        [self.axis_rect, self.focus_rect, self.inspect_rect]
+    pub fn rects(&self) -> [Option<Rect>; 5] {
+        [
+            self.axis_rect,
+            self.focus_rect,
+            self.inspect_rect,
+            self.mode_rect,
+            self.projection_rect,
+        ]
     }
 
     pub fn captures(&self, pos: Pos2) -> bool {
@@ -113,6 +125,17 @@ impl Hud {
                             }
                         } else if self.inspect_rect.is_some_and(|r| r.contains(pos)) {
                             self.pending.push(Action::Preset(self.inspect_preset(pos)));
+                        } else if self.mode_rect.is_some_and(|r| r.contains(pos)) {
+                            let rect = self.mode_rect.unwrap();
+                            self.pending.push(Action::Fly(pos.x >= rect.center().x));
+                        } else if self.projection_rect.is_some_and(|r| r.contains(pos)) {
+                            let rect = self.projection_rect.unwrap();
+                            self.pending
+                                .push(Action::Projection(if pos.x < rect.center().x {
+                                    ProjectionMode::Perspective
+                                } else {
+                                    ProjectionMode::Orthographic
+                                }));
                         } else if self.axis_rect.is_some_and(|r| r.contains(pos)) {
                             if let Some((_, preset, _)) = self
                                 .axis_points
@@ -206,6 +229,38 @@ impl Hud {
         clean: bool,
         language: Language,
     ) {
+        self.show_with_projection(
+            painter,
+            viewport,
+            navigation,
+            scene_present,
+            focus_enabled,
+            avoid,
+            inspect,
+            clean,
+            language,
+            false,
+            ProjectionMode::Perspective,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_with_projection(
+        &mut self,
+        painter: &Painter,
+        viewport: Rect,
+        navigation: Navigation,
+        scene_present: bool,
+        focus_enabled: bool,
+        avoid: Option<Rect>,
+        inspect: bool,
+        clean: bool,
+        language: Language,
+        fly: bool,
+        projection: ProjectionMode,
+        animate: bool,
+    ) {
         if !scene_present || !viewport.is_positive() {
             self.clear();
             return;
@@ -293,6 +348,106 @@ impl Hud {
                 axis.center(),
                 33.,
                 Stroke::new(1., Color32::from_rgba_unmultiplied(220, 230, 255, 130)),
+            );
+        }
+
+        let capsule_width = 112.;
+        let capsule = Rect::from_min_size(
+            Pos2::new(axis.left() - capsule_width - 8., axis.bottom() + 8.),
+            Vec2::new(capsule_width, 24.),
+        );
+        self.mode_rect = Some(capsule);
+        painter.rect_filled(
+            capsule,
+            8.,
+            Color32::from_rgba_unmultiplied(22, 28, 40, 230),
+        );
+        let mode_mid = capsule.left() + capsule.width() * 0.5;
+        painter.text(
+            Pos2::new(
+                capsule.left() + capsule.width() * if fly { 0.75 } else { 0.25 },
+                capsule.center().y,
+            ),
+            egui::Align2::CENTER_CENTER,
+            if fly {
+                i18n::text("hud.fly", language).unwrap_or("Fly")
+            } else {
+                i18n::text("hud.orbit", language).unwrap_or("Orbit")
+            },
+            egui::TextStyle::Small.resolve(&egui::Style::default()),
+            Color32::WHITE,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(mode_mid, capsule.top() + 4.),
+                Pos2::new(mode_mid, capsule.bottom() - 4.),
+            ],
+            Stroke::new(1., Color32::from_rgb(80, 94, 115)),
+        );
+        let projection_rect = Rect::from_min_size(
+            Pos2::new(axis.left() - capsule_width - 8., capsule.bottom() + 4.),
+            Vec2::new(capsule_width, 24.),
+        );
+        self.projection_rect = Some(projection_rect);
+        painter.rect_filled(
+            projection_rect,
+            8.,
+            Color32::from_rgba_unmultiplied(22, 28, 40, if animate { 120 } else { 230 }),
+        );
+        let projection_mid = projection_rect.left() + projection_rect.width() * 0.5;
+        painter.text(
+            Pos2::new(
+                projection_rect.left() + projection_rect.width() * 0.25,
+                projection_rect.center().y,
+            ),
+            egui::Align2::CENTER_CENTER,
+            i18n::text("hud.persp", language).unwrap_or("Persp"),
+            egui::TextStyle::Small.resolve(&egui::Style::default()),
+            Color32::from_rgba_unmultiplied(
+                255,
+                255,
+                255,
+                if projection == ProjectionMode::Perspective {
+                    255
+                } else {
+                    150
+                },
+            ),
+        );
+        painter.text(
+            Pos2::new(
+                projection_rect.left() + projection_rect.width() * 0.75,
+                projection_rect.center().y,
+            ),
+            egui::Align2::CENTER_CENTER,
+            i18n::text("hud.ortho", language).unwrap_or("Ortho"),
+            egui::TextStyle::Small.resolve(&egui::Style::default()),
+            Color32::from_rgba_unmultiplied(
+                255,
+                255,
+                255,
+                if projection == ProjectionMode::Orthographic && !animate {
+                    255
+                } else {
+                    120
+                },
+            ),
+        );
+        painter.line_segment(
+            [
+                Pos2::new(projection_mid, projection_rect.top() + 4.),
+                Pos2::new(projection_mid, projection_rect.bottom() - 4.),
+            ],
+            Stroke::new(1., Color32::from_rgb(80, 94, 115)),
+        );
+        if animate {
+            painter.text(
+                projection_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                i18n::text("hud.ortho_disabled", language)
+                    .unwrap_or("Ortho disabled during Animate"),
+                egui::TextStyle::Small.resolve(&egui::Style::default()),
+                Color32::from_rgb(210, 215, 225),
             );
         }
 

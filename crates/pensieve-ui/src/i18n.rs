@@ -511,6 +511,15 @@ entries![
     ("hud.axis_x", "X 轴", "X axis"),
     ("hud.axis_y", "Y 轴", "Y axis"),
     ("hud.axis_z", "Z 轴", "Z axis"),
+    (
+        "hud.ortho_disabled",
+        "运镜播放中禁用正交投影",
+        "Orthographic projection is disabled during Animate"
+    ),
+    ("hud.ortho", "正交", "Ortho"),
+    ("hud.persp", "透视", "Persp"),
+    ("hud.orbit", "环绕", "Orbit"),
+    ("hud.fly", "飞行", "Fly"),
 ];
 
 pub fn entry(key: &str) -> Option<&'static Entry> {

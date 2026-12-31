@@ -1,4 +1,5 @@
 use super::*;
+use pensieve_viewport::OrthographicProjection;
 use pensieve_viewport::click::PixelBrush;
 
 impl BrushViewer {
@@ -13,6 +14,19 @@ impl BrushViewer {
         scene: Option<&EvaluatedScene>,
         mode: PickingMode,
     ) -> Result<Vec<PointRef>, Failure> {
+        self.pick_brush_with_projection(gpu, camera, stroke, instance, scene, mode, None)
+    }
+
+    pub fn pick_brush_with_projection(
+        &self,
+        gpu: &Gpu,
+        camera: Camera,
+        stroke: &PixelBrush,
+        instance: PickInstance<'_>,
+        scene: Option<&EvaluatedScene>,
+        mode: PickingMode,
+        orthographic: Option<OrthographicProjection>,
+    ) -> Result<Vec<PointRef>, Failure> {
         let model = scene.map_or_else(|| instance.points.parameters(), |s| s.parameters());
         let store = gpu.asset_store();
         let _host = store.cpu_ledger().reserve(
@@ -20,7 +34,8 @@ impl BrushViewer {
                 .checked_mul(160)
                 .ok_or("brush size overflow")?,
         )?;
-        let mut points = instance.brush_points(camera, scene, stroke)?;
+        let mut points =
+            instance.brush_points_with_projection(camera, scene, stroke, orthographic)?;
         let point_ref = |id| PointRef {
             version: instance.version,
             id,
@@ -74,16 +89,23 @@ impl BrushViewer {
                 }
                 cells.push([x, y, start, u32::try_from(ids.len())?]);
             }
-            let winners = self.project_picks(gpu, camera, &transforms, &logits, |projection| {
-                pensieve_gpu::picking::brush_winners(
-                    gpu,
-                    projection,
-                    &cells,
-                    mode == PickingMode::DepthFiltered,
-                    VISIBLE_CONTRIBUTION_THRESHOLD,
-                    &mask,
-                )
-            })?;
+            let winners = self.project_picks(
+                gpu,
+                camera,
+                &transforms,
+                &logits,
+                orthographic,
+                |projection| {
+                    pensieve_gpu::picking::brush_winners(
+                        gpu,
+                        projection,
+                        &cells,
+                        mode == PickingMode::DepthFiltered,
+                        VISIBLE_CONTRIBUTION_THRESHOLD,
+                        &mask,
+                    )
+                },
+            )?;
             if winners.len() != cells.len() {
                 return Err("incomplete brush readback".into());
             }

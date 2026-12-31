@@ -1866,6 +1866,16 @@ impl Studio {
                         dispatch.set_camera_immediate(next);
                     }
                 }
+                pensieve_ui::hud::Action::Projection(projection) => {
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.set_projection(projection);
+                    }
+                }
+                pensieve_ui::hud::Action::Fly(enabled) => {
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.set_fly(enabled);
+                    }
+                }
             }
         }
         self.input
@@ -2022,7 +2032,12 @@ impl Studio {
                 } else {
                     self.apply_hud_actions(live_navigation)
                 };
-                request.with_navigation(navigation)
+                let request = request.with_navigation(navigation);
+                if let Some(dispatch) = &self.input {
+                    request.with_projection(dispatch.projection())
+                } else {
+                    request
+                }
             } else {
                 self.controls.cancel();
                 if let Some(dispatch) = &mut self.input {
@@ -2104,7 +2119,17 @@ impl Studio {
                 // Studio workspace below remains the production HUD path.
                 self.hud.clear();
             } else {
-                self.hud.show_with_focus(
+                let (fly, projection, animate) = self.input.as_ref().map_or(
+                    (false, pensieve_viewport::ProjectionMode::Perspective, false),
+                    |dispatch| {
+                        (
+                            dispatch.flying(),
+                            dispatch.projection(),
+                            matches!(dispatch.context.mode, pensieve_ui::commands::Mode::Animate),
+                        )
+                    },
+                );
+                self.hud.show_with_projection(
                     &painter,
                     rect,
                     displayed.navigation(),
@@ -2114,6 +2139,9 @@ impl Studio {
                     inspect,
                     clean,
                     self.preferences.language,
+                    fly,
+                    projection,
+                    animate,
                 );
             }
             (rect, image, Some(frame))

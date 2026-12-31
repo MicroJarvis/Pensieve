@@ -557,6 +557,38 @@ tests = [
   "pensieve-brush orthographic_metal::orthographic_replacement_cases_headless_metal",
 ]
 
+# UI-P1-D4 (#227): one orthographic projection source for display and screen
+# picking, plus projection and navigation HUD arbitration.
+[ui_p1_d4]
+base_commit = "8bf752a59cde13f6cf5d330ffb504a166aecf52e"
+branch = "ui-p1-d4-orthographic-picking"
+spec = ["UI-P1-D4", "VP-05"]
+source_inputs = [
+  "crates/pensieve-viewport/src/picking.rs",
+  "crates/pensieve-viewport/src/lib.rs",
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-viewport/src/tests.rs",
+  "crates/pensieve-brush/src/viewer/picking.rs",
+  "crates/pensieve-brush/src/viewer/picking/stroke.rs",
+  "crates/pensieve-brush/src/viewer/scene.rs",
+  "crates/pensieve-ui/src/commands.rs",
+  "crates/pensieve-ui/src/hud.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "crates/pensieve-ui/src/selection/click.rs",
+  "apps/studio/src/macos.rs",
+  "apps/studio/src/input/mod.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/tests/orthographic_picking_projection.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-viewport tests::orthographic_projection_has_parallel_rays_and_constant_jacobian",
+  "pensieve-viewport tests::orthographic_matrix_maps_camera_axes_and_preserves_focus_scale",
+  "pensieve-studio orthographic_picking_projection::orthographic_pick_query_preserves_projection_mode",
+  "pensieve-studio orthographic_picking_projection::orthographic_half_height_falls_back_for_invalid_fov",
+]
+projection_contract = "PickQuery and screen tools carry ProjectionMode with an optional OrthographicProjection. Legacy constructors and methods remain Perspective by default."
+
 
 [validation.replay]
 sample = "synthetic-105"
