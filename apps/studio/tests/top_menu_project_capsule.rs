@@ -61,7 +61,7 @@ fn menu_and_capsule_native_metal() {
         d.press(Key::Escape, false);
         d.top_item("Return to Welcome");
         d.draw(vec![]);
-        d.click(d.label("Discard changes"));
+        d.click(d.label("Discard and leave"));
         d.draw(vec![]);
         assert!(d.dots.is_empty());
         d.scene_fixture(root);

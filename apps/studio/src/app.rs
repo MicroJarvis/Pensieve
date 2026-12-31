@@ -8,6 +8,7 @@ use pensieve_application::{
 use pensieve_brush::{BrushPly, BrushViewer, Preview};
 use pensieve_core::AssetId;
 use pensieve_gpu::{Gpu, Handles};
+use pensieve_ui::exit::{ExitAction, ExitIntent, GuardDecision, SaveAvailability};
 use pensieve_viewport::{DoubleBuffer, ModelRequest, Navigation, ReadFrame};
 use std::collections::VecDeque;
 use std::sync::{
@@ -400,6 +401,14 @@ impl Studio {
             || self.populated()
     }
 
+    fn project_path(&self) -> Option<&Path> {
+        self.document
+            .mounted
+            .as_ref()
+            .map(|m| m.path.as_path())
+            .or(self.document.source.as_deref())
+    }
+
     fn project_status(&self) -> ProjectStatus {
         if self.document.saving.is_some() {
             ProjectStatus::Saving
@@ -414,22 +423,101 @@ impl Studio {
         }
     }
 
-    fn project_path(&self) -> Option<&Path> {
-        self.document
-            .mounted
-            .as_ref()
-            .map(|m| m.path.as_path())
-            .or(self.document.source.as_deref())
+    fn exit_dirty(&self) -> bool {
+        self.has_document()
+            && matches!(
+                self.project_status(),
+                ProjectStatus::Dirty | ProjectStatus::Failed
+            )
     }
 
-    fn begin_save(&mut self, destination: Option<PathBuf>) {
+    fn exit_active_task(&self) -> bool {
+        self.document.saving.is_some()
+            || self
+                .load
+                .as_ref()
+                .is_some_and(|load| load.progress().result.is_none())
+            || self.shell.has_active_task()
+            || self.training.is_some()
+            || self.photos.is_some()
+    }
+
+    fn exit_save_availability(&self) -> SaveAvailability {
+        if self.document.saving.is_some() {
+            return SaveAvailability::disabled("exit.save_busy");
+        }
+        if self.exit_active_task() {
+            return SaveAvailability::disabled("exit.task_active");
+        }
+        if self.scene_read_only() {
+            return SaveAvailability::disabled("exit.save_readonly");
+        }
+        if self.document.mounted.is_none() {
+            return SaveAvailability::disabled("exit.save_missing_path");
+        }
+        SaveAvailability::enabled()
+    }
+
+    pub(super) fn request_exit(&mut self, intent: ExitIntent, ctx: &egui::Context) -> bool {
+        if !matches!(intent, ExitIntent::OpenProject) {
+            self.shell.clear_open_after_discard();
+        }
+        let dirty = self.exit_dirty();
+        let active = self.exit_active_task();
+        match self.exit_guard.request(intent, dirty, active) {
+            GuardDecision::Allow => true,
+            GuardDecision::Blocked(_) => {
+                if matches!(intent, ExitIntent::CloseWindow) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                self.controls.cancel();
+                self.viewport.suspend();
+                if let Some(dispatch) = &mut self.input {
+                    dispatch.suspend();
+                }
+                true
+            }
+        }
+    }
+
+    fn perform_pending_exit(
+        &mut self,
+        pending: pensieve_ui::exit::PendingExit,
+        ctx: &egui::Context,
+    ) {
+        match pending.intent {
+            ExitIntent::CloseWindow => {
+                self.close_approved = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ExitIntent::NewProject => self.leave(shell::Item::New),
+            ExitIntent::Welcome => self.leave(shell::Item::Welcome),
+            ExitIntent::OpenProject => self.leave(shell::Item::Open),
+        }
+    }
+
+    fn cancel_exit_tasks(&mut self) {
+        if let Some(load) = &self.load {
+            load.cancel();
+        }
+        self.training = None;
+        self.photos = None;
+        self.shell.busy = false;
+    }
+
+    fn begin_save(&mut self, destination: Option<PathBuf>, for_exit: bool) -> bool {
         let external = self.document.mounted.as_ref().is_some_and(|m| m.external);
         if self.document.saving.is_some()
             || !self.has_document()
             || self.shell.busy
             || (destination.is_none() && self.scene_read_only())
         {
-            return;
+            if for_exit {
+                self.document.failure = Some("project.save_failed");
+                self.save_in_flight = false;
+                self.exit_guard.set_error("exit.save_failed");
+            }
+            return false;
         }
         let scene = self.viewer_scene();
         let assets = scene
@@ -440,7 +528,11 @@ impl Studio {
             .collect::<Result<Vec<_>, _>>();
         let Ok(assets) = assets else {
             self.document.failure = Some("project.save_failed");
-            return;
+            if for_exit {
+                self.save_in_flight = false;
+                self.exit_guard.set_error("exit.save_failed");
+            }
+            return false;
         };
         let frozen = FrozenScene { scene, assets };
         let current = self.document.mounted.as_mut();
@@ -449,7 +541,12 @@ impl Studio {
             .or_else(|| current.as_ref().map(|m| &m.path))
             .cloned()
         else {
-            return;
+            if for_exit {
+                self.document.failure = Some("project.save_failed");
+                self.save_in_flight = false;
+                self.exit_guard.set_error("exit.save_failed");
+            }
+            return false;
         };
         // Clone the pinned input, never reopen a mutable pathname for Save As.
         let source = current
@@ -463,6 +560,7 @@ impl Studio {
         };
         self.document.failure = None;
         self.document.announced = false;
+        self.save_in_flight = for_exit;
         self.document.saving = Some(std::thread::spawn(move || {
             let project = if destination.is_some() {
                 if external && source.is_none() {
@@ -489,6 +587,7 @@ impl Studio {
                 frozen.scene,
             ))
         }));
+        true
     }
 
     fn poll_save(&mut self, ctx: &egui::Context) {
@@ -498,17 +597,25 @@ impl Studio {
         // The first pass after invocation must expose progress even for an
         // instant write. Subsequent passes only join a completed worker.
         if !self.document.announced || !job.is_finished() {
+            self.document.announced = true;
             ctx.request_repaint_after(Duration::from_millis(16));
             return;
         }
         match self.document.saving.take().unwrap().join() {
             Ok(Ok((mounted, scene))) => {
+                let save_for_exit = self.save_in_flight;
+                self.save_in_flight = false;
                 self.document.mounted = Some(mounted);
                 self.document.saved = Some(scene);
                 self.document.untitled = false;
                 self.input.as_mut().unwrap().context.read_only = false;
+                if save_for_exit && let Some(pending) = self.exit_guard.take() {
+                    self.perform_pending_exit(pending, ctx);
+                }
             }
             error => {
+                let save_for_exit = self.save_in_flight;
+                self.save_in_flight = false;
                 if let Some(m) = &mut self.document.mounted
                     && m.lease.is_none()
                 {
@@ -517,6 +624,9 @@ impl Studio {
                         .filter(|p| p.metadata() == &m.metadata)
                         .map(Arc::new);
                     m.reader = m.lease.is_none();
+                }
+                if save_for_exit && self.exit_guard.pending().is_some() {
+                    self.exit_guard.set_error("exit.save_failed");
                 }
                 self.document.failure = Some(
                     if matches!(
@@ -564,6 +674,9 @@ pub(crate) struct Studio {
     editor: Option<pensieve_studio::editor::Workspace>,
     training: Option<training::Workspace>,
     pub(crate) input: Option<pensieve_studio::input::Dispatcher>,
+    pub(crate) exit_guard: pensieve_ui::exit::ExitGuard,
+    close_approved: bool,
+    save_in_flight: bool,
     controls: pensieve_ui::CameraControls,
     pub(crate) hud: pensieve_ui::hud::Hud,
     viewport_rect: Option<egui::Rect>,
@@ -641,6 +754,9 @@ impl Studio {
             editor: None,
             training: None,
             input: None,
+            exit_guard: Default::default(),
+            close_approved: false,
+            save_in_flight: false,
             controls: Default::default(),
             hud: Default::default(),
             viewport_rect: None,
@@ -976,7 +1092,7 @@ impl Studio {
                     path.clone()
                 };
                 if self.input.is_some() && !self.shell.diagnostic {
-                    self.open_document(project_path);
+                    self.open_document(project_path, ui.ctx());
                 } else {
                     self.project = Some(pensieve_ui::project::Desktop::startup(&project_path));
                 }
@@ -1240,6 +1356,23 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.exit_guard.pending().is_some() {
+            self.controls.cancel();
+            if let Some(dispatch) = &mut self.input {
+                dispatch.suspend();
+            }
+            if input.viewport().close_requested() && !self.close_approved {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            return;
+        }
+        if input.viewport().close_requested() {
+            if self.close_approved {
+                self.close_approved = false;
+            } else {
+                self.request_exit(ExitIntent::CloseWindow, ctx);
+            }
+        }
         // The floating import card is rendered in the foreground, but it must
         // not become a viewport navigation owner. Keep its previous-frame
         // pointer events away from the dispatcher and restore them for egui.
@@ -1394,6 +1527,35 @@ impl eframe::App for Studio {
         );
         self.poll_save(ui.ctx());
         self.poll_welcome_dialog(ui.ctx());
+        if let Some(action) = self.exit_guard.show(
+            ui.ctx(),
+            self.preferences.language,
+            self.exit_save_availability(),
+        ) {
+            match action {
+                ExitAction::Cancel => {
+                    self.save_in_flight = false;
+                    self.shell.clear_open_after_discard();
+                    self.exit_guard.clear();
+                }
+                ExitAction::Discard => {
+                    if self.document.saving.is_some() {
+                        self.exit_guard.set_error("exit.save_busy");
+                    } else {
+                        self.save_in_flight = false;
+                        let pending = self.exit_guard.take().expect("pending exit");
+                        self.cancel_exit_tasks();
+                        self.perform_pending_exit(pending, ui.ctx());
+                    }
+                }
+                ExitAction::Save => {
+                    if self.exit_save_availability().enabled {
+                        self.begin_save(None, true);
+                    }
+                }
+            }
+            ui.ctx().request_repaint();
+        }
         if let Some(preview) = &self.drop_preview {
             let painter = ui.ctx().layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,

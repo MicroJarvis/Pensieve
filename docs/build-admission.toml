@@ -177,6 +177,28 @@ tests = [
   "pensieve-ui jobs::tests::six_states_stages_delay_and_publication_race",
 ]
 
+# UI-P1-B9 (#216): unified exit-workbench guard and native Metal frame coverage.
+[ui_p1_b9]
+base_commit = "1123b1ef488bd908ff190f50ad997be51115da09"
+branch = "ui-p1-b9-exit-workbench-guard"
+spec = ["DLG-18", "TOP-02", "TOP-09"]
+source_inputs = [
+  "crates/pensieve-ui/src/exit.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/tests/exit_workbench_guard.rs",
+  "apps/studio/tests/top_menu_project_capsule.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio exit_workbench_guard::native_metal_close_guard_covers_clean_and_dirty_frames",
+  "pensieve-ui exit::tests::clean_requests_pass_through_and_blocked_requests_remain_pending",
+  "pensieve-ui exit::tests::active_task_blocks_even_when_clean",
+  "pensieve-ui exit::tests::catalog_has_complete_exit_copy",
+]
+
 # UI-P1-C3 (#219): scene structure deltas, explicit sibling order, visibility
 # inheritance, and legacy scene encoding compatibility.
 [ui_p1_c3]
