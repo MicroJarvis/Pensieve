@@ -8,7 +8,7 @@ use pensieve_viewport::Navigation;
 #[cfg(target_os = "macos")]
 #[path = "../src/app.rs"]
 #[allow(dead_code)]
-mod native_app;
+mod app;
 
 fn key(key: Key) -> Event {
     Event::Key {
@@ -93,7 +93,7 @@ fn hud_keyboard_focus_and_catalog_are_bilingual() {
 #[cfg(target_os = "macos")]
 #[test]
 fn focus_gizmo_presets_native_metal_frames() {
-    use native_app::scene_multiselect_metal_frames;
+    use app::scene_multiselect_metal_frames;
     use std::time::Duration;
 
     scene_multiselect_metal_frames(|desktop, model, _other, _blank| {

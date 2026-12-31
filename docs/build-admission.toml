@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "06f1c7d46fdd248cdda2826594a66fce6c2785f9a95ca222d6f1c1cea179d0c8"
+inputs_sha256 = "fa902b8583f0d57d8ceb2b8b19edce93d04ed39454a79d62300004b53666c0ce"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -197,9 +197,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "6516a99fc003ab45f0309bd14ae45ba8b39c3f003ec6c032eb0f533f26b02a50"
-test = "6516a99fc003ab45f0309bd14ae45ba8b39c3f003ec6c032eb0f533f26b02a50"
-clippy = "6516a99fc003ab45f0309bd14ae45ba8b39c3f003ec6c032eb0f533f26b02a50"
+all = "d3fca68016956d0787082ad5aa55e48bc521b38efd0141a60474f6458cd7ae41"
+test = "d3fca68016956d0787082ad5aa55e48bc521b38efd0141a60474f6458cd7ae41"
+clippy = "d3fca68016956d0787082ad5aa55e48bc521b38efd0141a60474f6458cd7ae41"
 
 
 [code]
@@ -326,9 +326,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "32f042669f677ca685be70b1f41703f02b26079bbe79a9cf154aca8f4a2e96e5"
-test = "32f042669f677ca685be70b1f41703f02b26079bbe79a9cf154aca8f4a2e96e5"
-clippy = "32f042669f677ca685be70b1f41703f02b26079bbe79a9cf154aca8f4a2e96e5"
+all = "46c63daac209842dee7608bb07422342fa0094f74df0bc4ee23a0dd54e19c4fe"
+test = "46c63daac209842dee7608bb07422342fa0094f74df0bc4ee23a0dd54e19c4fe"
+clippy = "46c63daac209842dee7608bb07422342fa0094f74df0bc4ee23a0dd54e19c4fe"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.
@@ -392,6 +392,37 @@ tests = [
   "pensieve-studio scoped_input::fly_all_axes_shift_wheel_and_release",
   "pensieve-studio scoped_input::takeover_stops_moving_camera_without_revival",
 ]
+
+# UI-P1-D2 (#225): focus/reset transitions, navigation-axis presets, Inspect HUD,
+# and real Native<Studio> Metal frame-level input ownership.
+[ui_p1_d2]
+base_commit = "da1dd17c722f91e3d242b0c6b6bddc0d931a3f76"
+branch = "ui-p1-d2-focus-gizmo-presets"
+spec = ["VP-03", "VP-04", "VP-11", "VP-23"]
+source_inputs = [
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-viewport/src/tests.rs",
+  "crates/pensieve-ui/src/hud.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/targets.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/tests/focus_gizmo_presets.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-viewport tests::focus_bounds_degenerate_and_clamped_distance_are_deterministic",
+  "pensieve-studio focus_gizmo_presets::focus_bounds_degenerate_and_clamped_distance_are_deterministic",
+  "pensieve-studio focus_gizmo_presets::hud_focus_double_click_and_axis_click_are_consumed",
+  "pensieve-studio focus_gizmo_presets::hud_keyboard_focus_and_catalog_are_bilingual",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
+]
+metal = [
+  "pensieve-studio metal::replacement_cases_headless_metal",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+]
+baseline_verification = "cargo test -p pensieve-studio --test scene_multiselect_menu app::shell::fixed_layout_mode_shell_metal -- --nocapture at da1dd17c722f91e3d242b0c6b6bddc0d931a3f76 exited 0 and emitted SHELL METAL Existing; D2 focus test module was aligned to app:: for the same exact child selector"
 
 # UI-P1-D3 (#226): orthographic projection parity for viewport and Brush,
 # including the real headless Metal replacement case and CPU/GPU ledger closure.
