@@ -17,8 +17,11 @@ use pensieve_scene::{
 pub use pensieve_scene::{NodeKind, SceneNodeId};
 use pensieve_viewport::ModelRequest;
 
-const ROOT: SceneNodeId = SceneNodeId(1);
-const IMPORTS: SceneNodeId = SceneNodeId(2);
+/// The two graph nodes owned by the Studio document shell.
+pub const SCENE_ROOT: SceneNodeId = SceneNodeId(1);
+pub const IMPORTS_ROOT: SceneNodeId = SceneNodeId(2);
+const ROOT: SceneNodeId = SCENE_ROOT;
+const IMPORTS: SceneNodeId = IMPORTS_ROOT;
 
 pub struct Viewer {
     identity: Arc<()>,
@@ -31,6 +34,21 @@ pub struct Viewer {
     selected: Option<SceneNodeId>,
     preview: Option<SceneNodeId>,
     hidden_groups: BTreeSet<SceneNodeId>,
+}
+
+/// Complete CPU state required by the Studio scene transaction layer.
+///
+/// The graph is cloned before a transaction is attempted. This lets the UI
+/// validate all graph edges and selection references before publishing one
+/// replacement to the GPU. `next_node` is monotonic across undo and redo so a
+/// deleted node ID is never reused by a later edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneState {
+    pub project: Project,
+    pub selected: Option<SceneNodeId>,
+    pub preview: Option<SceneNodeId>,
+    pub hidden_groups: BTreeSet<SceneNodeId>,
+    pub next_node: u64,
 }
 
 pub struct Row<'a> {
@@ -67,6 +85,45 @@ impl Viewer {
     }
     pub fn gpu(&self) -> &Gpu {
         &self.gpu
+    }
+
+    /// Capture the scene and all Studio-owned scene presentation state.
+    pub fn scene_state(&self) -> Option<SceneState> {
+        Some(SceneState {
+            project: self.project()?.clone(),
+            selected: self.selected,
+            preview: self.preview,
+            hidden_groups: self.hidden_groups.clone(),
+            next_node: self.next_node,
+        })
+    }
+
+    /// Publish a previously validated scene state in one GPU graph swap.
+    ///
+    /// Asset references are checked before the swap. Selection and visibility
+    /// state are changed only after `replace_scene` succeeds, so a rejected
+    /// upload or binding cannot leave a half-applied UI transaction.
+    pub fn apply_scene_state(&mut self, state: &SceneState) -> Result<(), AssetError> {
+        for asset in state.project.referenced_assets() {
+            if self.gpu.asset_store().get(asset).is_none() {
+                return Err(AssetError::Missing(asset));
+            }
+        }
+        self.edit()?.replace_scene(state.project.clone())?;
+        let ids = state.project.nodes();
+        self.selected = state.selected.filter(|id| ids.contains_key(id));
+        self.preview = state.preview.filter(|id| {
+            ids.get(id)
+                .is_some_and(|node| matches!(node.kind, NodeKind::Instance(_)))
+        });
+        self.hidden_groups = state
+            .hidden_groups
+            .iter()
+            .copied()
+            .filter(|id| ids.get(id).is_some_and(|node| node.kind == NodeKind::Group))
+            .collect();
+        self.next_node = self.next_node.max(state.next_node);
+        Ok(())
     }
 
     /// A training worker may render and publish but cannot mutate the scene.
