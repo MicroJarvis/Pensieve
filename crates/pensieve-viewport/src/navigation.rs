@@ -36,6 +36,14 @@ impl Navigation {
         DQuat::from_rotation_y(self.yaw) * DQuat::from_rotation_x(self.pitch)
     }
 
+    /// Set a standard view direction in world-space yaw and pitch radians.
+    pub fn set_angles(&mut self, yaw: f64, pitch: f64) {
+        if yaw.is_finite() && pitch.is_finite() {
+            self.yaw = yaw % std::f64::consts::TAU;
+            self.pitch = pitch.clamp(-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2);
+        }
+    }
+
     /// Radians about world Y, then local X. No look-at cross product at a pole.
     pub fn orbit(&mut self, yaw: f64, pitch: f64) {
         use std::f64::consts::{FRAC_PI_2, TAU};
@@ -76,6 +84,105 @@ impl Navigation {
     pub fn focus(&mut self) {
         self.pivot = DVec3::ZERO;
         self.distance = Self::default().distance;
+    }
+
+    /// Focus a world-space extent while preserving the current viewing
+    /// direction. Degenerate and non-finite extents use a 0.5 m safety radius
+    /// and all physical distances share the navigation clamp.
+    pub fn focus_bounds(&mut self, bounds: Option<(DVec3, DVec3)>) {
+        let (min, max) = bounds.unwrap_or((DVec3::ZERO, DVec3::ZERO));
+        let center = (min + max) * 0.5;
+        let extent = (max - min).abs().max_element();
+        let radius = if center.is_finite() && extent.is_finite() && extent > 0.0 {
+            (extent * 0.5).max(0.5)
+        } else {
+            0.5
+        };
+        if center.is_finite() {
+            self.pivot = center;
+        } else {
+            self.pivot = DVec3::ZERO;
+        }
+        self.distance =
+            (radius * Self::default().distance).clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE);
+    }
+
+    /// Return a target camera for a world-space extent without mutating self.
+    pub fn focused(self, bounds: Option<(DVec3, DVec3)>) -> Self {
+        let mut target = self;
+        target.focus_bounds(bounds);
+        target
+    }
+
+    /// Compute a finite world-space AABB from point positions. This keeps the
+    /// scene-boundary calculation available to UI owners without adding a UI
+    /// dependency to the viewport crate.
+    pub fn bounds_from_points(
+        points: impl IntoIterator<Item = [f64; 3]>,
+    ) -> Option<([f64; 3], [f64; 3])> {
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = DVec3::splat(f64::NEG_INFINITY);
+        let mut any = false;
+        for point in points {
+            let point = DVec3::from_array(point);
+            if point.is_finite() {
+                min = min.min(point);
+                max = max.max(point);
+                any = true;
+            }
+        }
+        any.then_some((min.to_array(), max.to_array()))
+    }
+
+    pub fn focused_arrays(self, bounds: Option<([f64; 3], [f64; 3])>) -> Self {
+        bounds.map_or_else(
+            || self.focused(None),
+            |(min, max)| self.focused(Some((DVec3::from_array(min), DVec3::from_array(max)))),
+        )
+    }
+
+    pub fn focus_bounds_arrays(&mut self, bounds: Option<([f64; 3], [f64; 3])>) {
+        *self = self.focused_arrays(bounds);
+    }
+
+    /// Smoothly interpolate camera state. Yaw follows the shortest arc and
+    /// all interpolated values remain finite.
+    pub fn lerp(self, target: Self, amount: f64) -> Self {
+        let t = amount.clamp(0.0, 1.0);
+        let t = t * t * (3.0 - 2.0 * t);
+        let mut yaw = target.yaw - self.yaw;
+        use std::f64::consts::PI;
+        if yaw > PI {
+            yaw -= std::f64::consts::TAU;
+        } else if yaw < -PI {
+            yaw += std::f64::consts::TAU;
+        }
+        Self {
+            yaw: (self.yaw + yaw * t) % std::f64::consts::TAU,
+            pitch: self.pitch + (target.pitch - self.pitch) * t,
+            pivot: self.pivot.lerp(target.pivot, t),
+            distance: self.distance + (target.distance - self.distance) * t,
+        }
+    }
+
+    /// Apply the orbit/pivot/distance delta between two navigation samples.
+    /// This lets a smooth transition hand control back to a gesture without a
+    /// visible jump.
+    pub fn apply_delta(self, baseline: Self, updated: Self) -> Self {
+        let mut result = self;
+        let mut yaw = updated.yaw - baseline.yaw;
+        use std::f64::consts::PI;
+        if yaw > PI {
+            yaw -= std::f64::consts::TAU;
+        } else if yaw < -PI {
+            yaw += std::f64::consts::TAU;
+        }
+        result.yaw = (result.yaw + yaw) % std::f64::consts::TAU;
+        result.pitch = (result.pitch + updated.pitch - baseline.pitch).clamp(-PI * 0.5, PI * 0.5);
+        result.pivot += updated.pivot - baseline.pivot;
+        result.distance = (result.distance + updated.distance - baseline.distance)
+            .clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE);
+        result
     }
 
     pub fn reset(&mut self) {
@@ -146,6 +253,20 @@ impl Navigation {
                 .as_vec2()
                 .to_array()
         })
+    }
+
+    /// Camera-space directions for the six navigation-axis endpoints. The
+    /// order is +X, -X, +Y, -Y, +Z, -Z and is stable for hit testing.
+    pub fn axis_endpoints(self) -> [[f32; 3]; 6] {
+        [
+            DVec3::X,
+            -DVec3::X,
+            DVec3::Y,
+            -DVec3::Y,
+            DVec3::Z,
+            -DVec3::Z,
+        ]
+        .map(|axis| (self.orientation().conjugate() * axis).as_vec3().to_array())
     }
 }
 
@@ -223,5 +344,15 @@ mod tests {
         let expected = OrthographicProjection::half_height_for(view.focus_distance(bounds), fov_y);
         assert_eq!(view.ortho_half_height(size, bounds), expected);
         assert!(view.ortho_half_height(size, bounds).is_finite());
+    }
+
+    #[test]
+    fn focus_bounds_uses_center_and_half_meter_degenerate_radius() {
+        let mut view = Navigation::default();
+        view.focus_bounds(Some((DVec3::splat(3.0), DVec3::splat(3.0))));
+        assert_eq!(view.pivot, DVec3::splat(3.0));
+        assert_eq!(view.distance, 2.0);
+        view.focus_bounds(Some((DVec3::ZERO, DVec3::splat(1.0e9))));
+        assert_eq!(view.distance, Navigation::MAX_DISTANCE);
     }
 }

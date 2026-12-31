@@ -1,0 +1,359 @@
+//! Viewport HUD controls. The HUD owns its hit rectangles so Studio can remove
+//! those events from camera navigation before egui sees the same raw batch.
+
+use crate::i18n::{self, Language};
+use egui::{Color32, Event, Key, Painter, PointerButton, Pos2, Rect, Stroke, Vec2};
+use pensieve_viewport::Navigation;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AxisPreset {
+    #[default]
+    PositiveX,
+    NegativeX,
+    PositiveY,
+    NegativeY,
+    PositiveZ,
+    NegativeZ,
+    Front,
+    Top,
+    Right,
+    Isometric,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Focus,
+    Reset,
+    Preset(AxisPreset),
+    Orbit { yaw: f64, pitch: f64 },
+}
+
+#[derive(Default)]
+pub struct Hud {
+    axis_rect: Option<Rect>,
+    focus_rect: Option<Rect>,
+    inspect_rect: Option<Rect>,
+    axis_points: [(Pos2, AxisPreset, f32); 6],
+    pointer: Option<Pos2>,
+    dragging: bool,
+    drag_last: Option<Pos2>,
+    pending: Vec<Action>,
+    last_focus_click: Option<f64>,
+}
+
+impl Hud {
+    pub fn clear(&mut self) {
+        self.axis_rect = None;
+        self.focus_rect = None;
+        self.inspect_rect = None;
+        self.dragging = false;
+        self.drag_last = None;
+        self.pending.clear();
+    }
+
+    pub fn rects(&self) -> [Option<Rect>; 3] {
+        [self.axis_rect, self.focus_rect, self.inspect_rect]
+    }
+
+    pub fn captures(&self, pos: Pos2) -> bool {
+        self.dragging
+            || self
+                .rects()
+                .into_iter()
+                .flatten()
+                .any(|rect| rect.contains(pos))
+    }
+
+    pub fn capture(&mut self, events: &[Event], now: f64) {
+        for event in events {
+            match *event {
+                Event::PointerMoved(pos) => {
+                    self.pointer = Some(pos);
+                    if self.dragging
+                        && let Some(previous) = self.drag_last.replace(pos)
+                    {
+                        let d = pos - previous;
+                        let unit = self
+                            .axis_rect
+                            .map(|r| r.width().min(r.height()))
+                            .unwrap_or(64.)
+                            .max(1.);
+                        self.pending.push(Action::Orbit {
+                            yaw: f64::from(d.x) / f64::from(unit) * std::f64::consts::PI,
+                            pitch: -f64::from(d.y) / f64::from(unit) * std::f64::consts::PI,
+                        });
+                    }
+                }
+                Event::PointerGone => {
+                    self.pointer = None;
+                    self.dragging = false;
+                    self.drag_last = None;
+                }
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    ..
+                } => {
+                    self.pointer = Some(pos);
+                    if pressed {
+                        if self.focus_rect.is_some_and(|r| r.contains(pos)) {
+                            if self
+                                .last_focus_click
+                                .is_some_and(|previous| now.is_finite() && now - previous < 0.35)
+                            {
+                                self.pending.push(Action::Reset);
+                                self.last_focus_click = None;
+                            } else {
+                                self.pending.push(Action::Focus);
+                                self.last_focus_click = Some(now);
+                            }
+                        } else if self.inspect_rect.is_some_and(|r| r.contains(pos)) {
+                            self.pending.push(Action::Preset(self.inspect_preset(pos)));
+                        } else if self.axis_rect.is_some_and(|r| r.contains(pos)) {
+                            if let Some((_, preset, _)) = self
+                                .axis_points
+                                .iter()
+                                .find(|(point, _, _)| point.distance(pos) <= 13.0)
+                            {
+                                self.pending.push(Action::Preset(*preset));
+                            } else {
+                                self.dragging = true;
+                                self.drag_last = Some(pos);
+                            }
+                        }
+                    } else {
+                        self.dragging = false;
+                        self.drag_last = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn capture_keys(&mut self, events: &[Event]) {
+        for event in events {
+            if let Event::Key {
+                key: Key::F,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = event
+                && !modifiers.command
+                && !modifiers.alt
+            {
+                self.pending.push(Action::Focus);
+            }
+            if let Event::Key {
+                key: Key::Home,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = event
+                && !modifiers.command
+                && !modifiers.alt
+            {
+                self.pending.push(Action::Reset);
+            }
+        }
+    }
+
+    pub fn take_actions(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.pending)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(
+        &mut self,
+        painter: &Painter,
+        viewport: Rect,
+        navigation: Navigation,
+        scene_present: bool,
+        inspect: bool,
+        clean: bool,
+        language: Language,
+    ) {
+        if !scene_present || !viewport.is_positive() {
+            self.clear();
+            return;
+        }
+
+        let axis = Rect::from_min_size(
+            Pos2::new(viewport.right() - 12. - 64., viewport.top() + 12.),
+            Vec2::splat(64.),
+        );
+        self.axis_rect = Some(axis);
+        self.axis_points = navigation
+            .axis_endpoints()
+            .into_iter()
+            .zip([
+                AxisPreset::PositiveX,
+                AxisPreset::NegativeX,
+                AxisPreset::PositiveY,
+                AxisPreset::NegativeY,
+                AxisPreset::PositiveZ,
+                AxisPreset::NegativeZ,
+            ])
+            .map(|([x, y, z], preset)| {
+                let point = axis.center() + Vec2::new(x, -y) * 24.;
+                (point, preset, z)
+            })
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap_or_default();
+        let hover = self.pointer.is_some_and(|p| axis.contains(p));
+        painter.circle_filled(
+            axis.center(),
+            31.,
+            Color32::from_rgba_unmultiplied(22, 28, 40, 220),
+        );
+        painter.circle_stroke(
+            axis.center(),
+            31.,
+            Stroke::new(1.0, Color32::from_rgb(105, 118, 140)),
+        );
+        let mut points = self.axis_points;
+        points.sort_by(|(_, _, a), (_, _, b)| a.total_cmp(b));
+        for (point, preset, depth) in points {
+            let [r, g, b] = match preset {
+                AxisPreset::PositiveX | AxisPreset::NegativeX => [210, 65, 65],
+                AxisPreset::PositiveY | AxisPreset::NegativeY => [75, 190, 105],
+                AxisPreset::PositiveZ | AxisPreset::NegativeZ => [80, 135, 230],
+                _ => [160, 170, 185],
+            };
+            let near = depth >= 0.;
+            let radius = if self.pointer.is_some_and(|p| p.distance(point) < 13.) {
+                8.5
+            } else {
+                6.5
+            };
+            let alpha = if near { 245 } else { 105 };
+            if self.pointer.is_some_and(|p| p.distance(point) < 13.) {
+                painter.circle_stroke(point, radius + 4., Stroke::new(2., Color32::WHITE));
+            }
+            painter.circle_filled(
+                point,
+                radius,
+                Color32::from_rgba_unmultiplied(r, g, b, alpha),
+            );
+            let label_key = match preset {
+                AxisPreset::PositiveX | AxisPreset::NegativeX => "hud.axis_x",
+                AxisPreset::PositiveY | AxisPreset::NegativeY => "hud.axis_y",
+                AxisPreset::PositiveZ | AxisPreset::NegativeZ => "hud.axis_z",
+                _ => "hud.axis_x",
+            };
+            painter.text(
+                point + Vec2::new(0., 12.),
+                egui::Align2::CENTER_TOP,
+                i18n::text(label_key, language).unwrap_or(label_key),
+                egui::TextStyle::Small.resolve(&egui::Style::default()),
+                Color32::from_rgba_unmultiplied(220, 230, 245, alpha),
+            );
+        }
+        if hover {
+            painter.circle_stroke(
+                axis.center(),
+                33.,
+                Stroke::new(1., Color32::from_rgba_unmultiplied(220, 230, 255, 130)),
+            );
+        }
+
+        if inspect && !clean {
+            let labels = [
+                ("hud.front", AxisPreset::Front),
+                ("hud.top", AxisPreset::Top),
+                ("hud.right", AxisPreset::Right),
+                ("hud.isometric", AxisPreset::Isometric),
+            ];
+            let width = labels.len() as f32 * 64. + 16.;
+            let left = (viewport.center().x - width * 0.5)
+                .min(axis.left() - width - 8.)
+                .max(viewport.left() + 8.);
+            let bar =
+                Rect::from_min_size(Pos2::new(left, viewport.top() + 12.), Vec2::new(width, 28.));
+            self.inspect_rect = Some(bar);
+            painter.rect_filled(bar, 8., Color32::from_rgba_unmultiplied(22, 28, 40, 230));
+            let item_width = (bar.width() - 16.) / labels.len() as f32;
+            for (index, (key, _)) in labels.into_iter().enumerate() {
+                let item = Rect::from_min_size(
+                    Pos2::new(bar.left() + 8. + item_width * index as f32, bar.top()),
+                    Vec2::new(item_width, bar.height()),
+                );
+                let color = if self.pointer.is_some_and(|p| item.contains(p)) {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(175, 185, 202)
+                };
+                painter.text(
+                    item.center(),
+                    egui::Align2::CENTER_CENTER,
+                    i18n::text(key, language).unwrap_or(key),
+                    egui::TextStyle::Small.resolve(&egui::Style::default()),
+                    color,
+                );
+            }
+        } else {
+            self.inspect_rect = None;
+        }
+
+        let focus = Rect::from_min_size(
+            Pos2::new(viewport.right() - 12. - 104., viewport.bottom() - 12. - 30.),
+            Vec2::new(136., 30.),
+        );
+        self.focus_rect = Some(focus);
+        painter.rect_filled(focus, 7., Color32::from_rgba_unmultiplied(22, 28, 40, 235));
+        painter.rect_stroke(
+            focus,
+            7.,
+            Stroke::new(1., Color32::from_rgb(80, 94, 115)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            focus.center(),
+            egui::Align2::CENTER_CENTER,
+            format!(
+                "{} · {}",
+                i18n::text("hud.focus", language).unwrap_or("Focus  F"),
+                i18n::text("hud.reset", language).unwrap_or("Reset  Home")
+            ),
+            egui::TextStyle::Small.resolve(&egui::Style::default()),
+            Color32::WHITE,
+        );
+    }
+
+    fn inspect_preset(&self, pos: Pos2) -> AxisPreset {
+        let rect = self.inspect_rect.unwrap_or(Rect::NOTHING);
+        let index =
+            (((pos.x - rect.left() - 8.) / ((rect.width() - 16.) / 4.)).floor() as usize).min(3);
+        [
+            AxisPreset::Front,
+            AxisPreset::Top,
+            AxisPreset::Right,
+            AxisPreset::Isometric,
+        ][index]
+    }
+}
+
+impl AxisPreset {
+    pub fn target(self, current: Navigation) -> Navigation {
+        let mut target = current;
+        match self {
+            Self::PositiveX => target.set_angles(0., 0.),
+            Self::NegativeX => target.set_angles(std::f64::consts::PI, 0.),
+            Self::PositiveY => target.set_angles(0., -std::f64::consts::FRAC_PI_2),
+            Self::NegativeY => target.set_angles(0., std::f64::consts::FRAC_PI_2),
+            Self::PositiveZ => target.set_angles(std::f64::consts::FRAC_PI_2, 0.),
+            Self::NegativeZ => target.set_angles(-std::f64::consts::FRAC_PI_2, 0.),
+            Self::Front => target.set_angles(0., 0.),
+            Self::Top => target.set_angles(0., -std::f64::consts::FRAC_PI_2),
+            Self::Right => target.set_angles(std::f64::consts::FRAC_PI_2, 0.),
+            Self::Isometric => {
+                target.set_angles(std::f64::consts::FRAC_PI_4, -std::f64::consts::FRAC_PI_6)
+            }
+        }
+        target
+    }
+}

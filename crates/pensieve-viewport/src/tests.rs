@@ -18,6 +18,21 @@ fn view(lens: Distortion) -> Frustum {
 }
 
 #[test]
+fn navigation_axis_endpoints_are_six_finite_signed_directions() {
+    let view = Navigation::default();
+    let endpoints = view.axis_endpoints();
+    assert_eq!(endpoints.len(), 6);
+    for endpoint in endpoints {
+        assert!(endpoint.into_iter().all(f32::is_finite));
+    }
+    for pair in endpoints.as_chunks::<2>().0 {
+        assert!((pair[0][0] + pair[1][0]).abs() < 1e-6);
+        assert!((pair[0][1] + pair[1][1]).abs() < 1e-6);
+        assert!((pair[0][2] + pair[1][2]).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn axial_clipping_precedes_perspective_divide() {
     let view = view(Distortion::None);
     for (z, error) in [
