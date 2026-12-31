@@ -423,7 +423,7 @@ impl Studio {
         }
     }
 
-    fn exit_dirty(&self) -> bool {
+    pub(crate) fn exit_dirty(&self) -> bool {
         self.has_document()
             && matches!(
                 self.project_status(),
@@ -1500,6 +1500,14 @@ impl eframe::App for Studio {
                 {
                     load.cancel();
                 }
+                // Disabled egui Responses need hover positions, never the button edges.
+                if dispatch.context.mode == pensieve_ui::commands::Mode::Animate {
+                    input.events.extend(
+                        hud_events
+                            .into_iter()
+                            .filter(|event| matches!(event, egui::Event::PointerMoved(_))),
+                    );
+                }
                 self.dispatch_shell();
                 restore_floating_events(input, scene_events);
                 restore_floating_events(input, popup_events);
@@ -1974,8 +1982,14 @@ impl Studio {
                 self.hud.clear();
                 return;
             }
-            let local_tool =
-                editing.is_some_and(|asset| !self.selections[&asset].uses_scene_click());
+            let local_tool = editing.is_some_and(|asset| {
+                let tool = &self.selections[&asset];
+                !(tool.uses_scene_click()
+                    || (tool.uses_scene_area()
+                        && self.input.as_ref().is_some_and(|dispatch| {
+                            dispatch.projection() == pensieve_viewport::ProjectionMode::Orthographic
+                        })))
+            });
             let Some(request) = (if local_tool {
                 self.viewer.request(size)
             } else {

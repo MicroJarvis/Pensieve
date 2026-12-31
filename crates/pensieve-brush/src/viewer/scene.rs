@@ -5,9 +5,32 @@ use pensieve_gpu::{
     HostPoints, Managed,
     picking::{Identity, Picks, composite},
 };
+use pensieve_scene::PointRef;
 use pensieve_scene::camera::Camera;
+use pensieve_viewport::picking::{PickInstance, PickingMode, VISIBLE_CONTRIBUTION_THRESHOLD};
 use pensieve_viewport::{ProjectionMode, SceneInstance, picking::PickQuery};
 use std::sync::Arc;
+
+struct Prepared<'a> {
+    camera: Camera,
+    ortho: Option<OrthographicProjection>,
+    batches: Vec<Batch<'a>>,
+    order: Vec<(Identity, usize, usize)>,
+    host: pensieve_gpu::Reservation,
+}
+
+impl Batch<'_> {
+    fn pack(&self, i: usize, camera: Camera, ortho: OrthographicProjection) -> Vec<f32> {
+        super::project_orthographic(
+            &self.world,
+            &[self.rows[i]],
+            camera,
+            ortho,
+            self.instance.state.tint,
+            self.instance.state.opacity,
+        )
+    }
+}
 
 struct Batch<'a> {
     instance: &'a SceneInstance,
@@ -71,12 +94,12 @@ impl BrushViewer {
         )
     }
 
-    fn scene_projection(
+    fn prepare_scene<'a>(
         &self,
         gpu: &Gpu,
-        request: &ModelRequest,
+        request: &'a ModelRequest,
         expected: Option<Camera>,
-    ) -> Result<Projection, Failure> {
+    ) -> Result<Prepared<'a>, Failure> {
         let store = gpu.asset_store();
         let instances = request.instances().ok_or("expected scene request")?;
         let mut total = 0usize;
@@ -186,14 +209,6 @@ impl BrushViewer {
                 order.push((id, source, i));
             }
         }
-        if order.is_empty() {
-            return Ok(Projection {
-                camera,
-                buffer: None,
-                ids: vec![],
-                _host: host,
-            });
-        }
         // Clip in f64, then use the f32 reported by the hit table. Source
         // and row are addresses only, never tie breakers.
         // Resolve original tie keys lazily. Merged rows retain their live
@@ -213,37 +228,51 @@ impl BrushViewer {
                 .then_with(|| key(a).depth_order(&key(b)))
                 .then_with(|| a.0.depth_order(&b.0))
         });
-        if request.projection() == ProjectionMode::Orthographic {
-            let ortho = request.navigation().orthographic_projection(
+        let ortho = (request.projection() == ProjectionMode::Orthographic).then(|| {
+            request.navigation().orthographic_projection(
                 camera,
                 Some((min.to_array(), max.to_array())),
                 request.uses_authored_camera(),
-            );
+            )
+        });
+        Ok(Prepared {
+            camera,
+            ortho,
+            batches,
+            order,
+            host,
+        })
+    }
+
+    fn scene_projection(
+        &self,
+        gpu: &Gpu,
+        request: &ModelRequest,
+        expected: Option<Camera>,
+    ) -> Result<Projection, Failure> {
+        let Prepared {
+            camera,
+            ortho,
+            mut batches,
+            order,
+            host,
+        } = self.prepare_scene(gpu, request, expected)?;
+        if order.is_empty() {
+            return Ok(Projection {
+                camera,
+                buffer: None,
+                ids: vec![],
+                _host: host,
+            });
+        }
+        if let Some(ortho) = ortho {
             let mut packed = Vec::with_capacity(order.len() * 9);
             let mut ids = Vec::with_capacity(order.len());
             for (id, source, i) in &order {
-                let row = batches[*source].rows[*i];
-                packed.extend(super::project_orthographic(
-                    &batches[*source].world,
-                    &[row],
-                    camera,
-                    ortho,
-                    batches[*source].instance.state.tint,
-                    batches[*source].instance.state.opacity,
-                ));
+                packed.extend(batches[*source].pack(*i, camera, ortho));
                 ids.push(*id);
             }
-            let buffer = gpu.create_buffer(&BufferDescriptor {
-                label: Some("ordered orthographic scene projection"),
-                size: packed.len() as u64 * 4,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })?;
-            gpu.handles().queue().write_buffer(
-                buffer.resource(),
-                0,
-                brush_cube::bytemuck::cast_slice(&packed),
-            );
+            let buffer = upload_projection(gpu, &packed)?;
             return Ok(Projection {
                 camera,
                 buffer: Some(buffer),
@@ -295,6 +324,131 @@ impl BrushViewer {
             ids,
             _host: host,
         })
+    }
+
+    /// Rectangle and brush membership is defined by centers. Preserve display
+    /// order within each occupied pixel, including peers that occlude the target.
+    pub fn pick_scene_centers(
+        &self,
+        gpu: &Gpu,
+        request: &ModelRequest,
+        camera: Camera,
+        active: PickInstance<'_>,
+        mode: PickingMode,
+        contains: impl Fn([f64; 2]) -> bool,
+    ) -> Result<Vec<PointRef>, Failure> {
+        let prepared = self.prepare_scene(gpu, request, Some(camera))?;
+        let ortho = prepared.ortho.ok_or("parallel projection required")?;
+        if !prepared.batches.iter().any(|b| {
+            b.instance.node == active.node
+                && std::ptr::eq(b.host.points(), active.points)
+                && active.version == active.points.version()
+        }) {
+            return Err("scene selection target changed".into());
+        }
+        // Additional center bins, stable sort scratch, point references and mask.
+        let _scratch = gpu.asset_store().cpu_ledger().reserve(
+            (prepared.order.len() as u64)
+                .checked_mul(192)
+                .ok_or("area selection size overflow")?,
+        )?;
+        let mut hits = Vec::new();
+        let mut rows = Vec::new();
+        for &(id, source, index) in &prepared.order {
+            let batch = &prepared.batches[source];
+            let row = batch.rows[index] as usize;
+            let world = glam::Vec3::from_slice(&batch.world.transforms()[row * 10..]).as_dvec3();
+            let Ok(center) = ortho.project_point(world) else {
+                continue;
+            };
+            let selected = contains(center.to_array());
+            let point = PointRef {
+                version: active.version,
+                id: id.stable_id,
+            };
+            if mode == PickingMode::Through {
+                if selected && id.instance == active.node {
+                    hits.push(point);
+                }
+            } else {
+                rows.push((
+                    center.floor().as_uvec2().to_array(),
+                    source,
+                    index,
+                    point,
+                    selected,
+                ));
+            }
+        }
+        rows.sort_by_key(|row| row.0);
+        let [w, h] = request.size();
+        let limit = (u64::from(w) * u64::from(h) / 16).min(4096) as usize;
+        if limit == 0 && !rows.is_empty() {
+            return Err("area readback exceeds frame budget".into());
+        }
+        let mut stacks = rows
+            .chunk_by(|a, b| a.0 == b.0)
+            .filter(|stack| {
+                stack
+                    .iter()
+                    .any(|r| r.4 && prepared.batches[r.1].instance.node == active.node)
+            })
+            .peekable();
+        while stacks.peek().is_some() {
+            let mut packed = Vec::new();
+            let mut cells = Vec::new();
+            let mut points = Vec::new();
+            let mut mask = Vec::new();
+            for stack in stacks.by_ref().take(limit) {
+                let [x, y] = stack[0].0;
+                let first = u32::try_from(points.len())?;
+                for &(_, source, index, point, selected) in stack {
+                    let batch = &prepared.batches[source];
+                    let i = points.len();
+                    if i.is_multiple_of(128) {
+                        mask.push([0u32; 4]);
+                    }
+                    if selected {
+                        mask[i / 128][i / 32 % 4] |= 1 << (i % 32);
+                    }
+                    packed.extend(batch.pack(index, camera, ortho));
+                    points.push((batch.instance.node, point));
+                }
+                cells.push([x, y, first, u32::try_from(points.len())?]);
+            }
+            let buffer = upload_projection(gpu, &packed)?;
+            let winners = pensieve_gpu::picking::brush_winners(
+                gpu,
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Buffer(BufferBinding {
+                        buffer: buffer.resource(),
+                        offset: 0,
+                        size: BufferSize::new(buffer.resource().size()),
+                    }),
+                },
+                &cells,
+                mode == PickingMode::Dominant,
+                VISIBLE_CONTRIBUTION_THRESHOLD,
+                &mask,
+            )?;
+            if winners.len() != cells.len() {
+                return Err("incomplete scene readback".into());
+            }
+            for (winner, [_, _, start, end]) in winners.into_iter().zip(cells) {
+                if winner == end {
+                    continue;
+                }
+                if !(start..end).contains(&winner) {
+                    return Err("invalid scene winner".into());
+                }
+                let (node, point) = points[winner as usize];
+                if node == active.node {
+                    hits.push(point);
+                }
+            }
+        }
+        Ok(hits)
     }
 
     fn scatter(
@@ -391,4 +545,29 @@ impl BrushViewer {
         command.on_submitted_work_done(move || drop((scratch, lease, ranks)));
         Ok(command)
     }
+}
+
+pub(super) fn upload_projection(gpu: &Gpu, packed: &[f32]) -> Result<Managed<Buffer>, Failure> {
+    let size = std::mem::size_of_val(packed) as u64;
+    if size
+        > gpu
+            .handles()
+            .device()
+            .limits()
+            .max_storage_buffer_binding_size
+    {
+        return Err("orthographic projection exceeds device limits".into());
+    }
+    let buffer = gpu.create_buffer(&BufferDescriptor {
+        label: Some("ordered orthographic projection"),
+        size,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })?;
+    gpu.handles().queue().write_buffer(
+        buffer.resource(),
+        0,
+        brush_cube::bytemuck::cast_slice(packed),
+    );
+    Ok(buffer)
 }

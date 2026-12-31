@@ -10,6 +10,32 @@ use pensieve_viewport::picking::{
 use std::collections::{BTreeMap, BTreeSet};
 
 impl BrushViewer {
+    /// Match the single-model fit in Model::finish, including hidden rows.
+    /// Evaluated overrides get their own transient model at display time.
+    pub fn local_pick_projection(
+        &self,
+        request: &ModelRequest,
+        camera: Camera,
+        instance: PickInstance<'_>,
+    ) -> OrthographicProjection {
+        let parameters = request
+            .evaluated()
+            .map_or_else(|| instance.points.parameters(), |scene| scene.parameters());
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = -min;
+        for t in parameters.transforms().as_chunks::<10>().0 {
+            let center = glam::Vec3::from_slice(t).as_dvec3();
+            let radius = 2. * f64::from(t[7].max(t[8]).max(t[9])).exp();
+            min = min.min(center - radius);
+            max = max.max(center + radius);
+        }
+        request.navigation().orthographic_projection(
+            camera,
+            Some((min.to_array(), max.to_array())),
+            request.uses_authored_camera(),
+        )
+    }
+
     /// Independent scratch for a locked edit snapshot. Never use the
     /// resident display model: training may have changed its row order.
     pub fn pick(
@@ -171,6 +197,7 @@ impl BrushViewer {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn pick_rectangle_evaluated_with_projection(
         &self,
         gpu: &Gpu,
@@ -420,17 +447,7 @@ impl BrushViewer {
             let rows: Vec<u32> = (0..n as u32).collect();
             let packed =
                 super::project_orthographic(&model, &rows, camera, orthographic, [255; 3], 255);
-            let buffer = gpu.create_buffer(&BufferDescriptor {
-                label: Some("orthographic picking projection"),
-                size: packed.len() as u64 * 4,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })?;
-            gpu.handles().queue().write_buffer(
-                buffer.resource(),
-                0,
-                brush_cube::bytemuck::cast_slice(&packed),
-            );
+            let buffer = super::scene::upload_projection(gpu, &packed)?;
             return consume(BindGroupEntry {
                 binding: 0,
                 resource: BindingResource::Buffer(BufferBinding {

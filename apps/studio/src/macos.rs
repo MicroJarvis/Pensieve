@@ -11,6 +11,16 @@ use winit::{
     window::WindowId,
 };
 
+// kVK_ANSI_Keypad5. A location hint alone cannot establish the source of a digit.
+const KEYPAD_5: u16 = 0x57;
+fn physical_keypad_five(key: PhysicalKey) -> bool {
+    matches!(
+        key,
+        PhysicalKey::Code(KeyCode::Numpad5)
+            | PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::MacOS(KEYPAD_5))
+    )
+}
+
 // egui-winit collapses keypad digits and drops the native repeat bit.
 // Keep metadata only, including releases to distinguish the two digit rows.
 fn command_key(logical: &Key, physical: PhysicalKey) -> Option<egui::Key> {
@@ -88,7 +98,11 @@ impl Presses {
                         k,
                         key.state == ElementState::Pressed,
                         key.repeat,
-                        key.location == winit::keyboard::KeyLocation::Numpad,
+                        if k == egui::Key::Num5 {
+                            physical_keypad_five(key.physical_key)
+                        } else {
+                            key.location == winit::keyboard::KeyLocation::Numpad
+                        },
                     ));
                 }
             }
@@ -101,13 +115,31 @@ impl Presses {
             return;
         }
         let pad = self.restore(input);
-        ctx.data_mut(|data| data.insert_temp(pensieve_studio::input::numpad_id(), pad));
+        pensieve_studio::input::remember_keypad(ctx, input, &pad);
     }
 
     fn restore(&self, input: &mut egui::RawInput) -> Vec<usize> {
         let mut pending = self.0.take();
         let mut pad = vec![];
         let mut focus = pending.focus.into_iter();
+        let known_fives = pending
+            .keys
+            .iter()
+            .filter(|k| k.0 == egui::Key::Num5)
+            .count()
+            == input
+                .events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key {
+                            key: egui::Key::Num5,
+                            ..
+                        }
+                    )
+                })
+                .count();
         for (index, event) in input.events.iter_mut().enumerate() {
             match event {
                 // On macOS egui-winit re-queries has_focus(). Preserve a
@@ -132,7 +164,7 @@ impl Presses {
                     {
                         let (_, _, native, numpad) = pending.keys.remove(i);
                         *repeat |= native;
-                        if numpad {
+                        if numpad && (*key != egui::Key::Num5 || known_fives) {
                             pad.push(index);
                         }
                     }
@@ -219,6 +251,23 @@ pub(super) fn run(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn physical_five_requires_keypad_code() {
+        use super::*;
+        use winit::keyboard::NativeKeyCode;
+        assert!(physical_keypad_five(PhysicalKey::Code(KeyCode::Numpad5)));
+        assert!(physical_keypad_five(PhysicalKey::Unidentified(
+            NativeKeyCode::MacOS(0x57)
+        )));
+        assert!(!physical_keypad_five(PhysicalKey::Code(KeyCode::Digit5)));
+        assert!(!physical_keypad_five(PhysicalKey::Unidentified(
+            NativeKeyCode::MacOS(0x17)
+        )));
+        assert!(!physical_keypad_five(PhysicalKey::Unidentified(
+            NativeKeyCode::Unidentified
+        )));
+    }
 
     #[test]
     fn matches_layout_and_fallback() {
@@ -348,7 +397,17 @@ mod tests {
             (egui::Key::Num5, true, false, true),
             (egui::Key::Num5, true, false, false),
         ]);
-        draw(&mut d, vec![key(egui::Key::Num5), key(egui::Key::Num5)]);
+        let mut raw = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(rect.center()),
+                key(egui::Key::Num5),
+                key(egui::Key::Num5),
+            ],
+            ..Default::default()
+        };
+        presses.restore_in(&ctx, &mut raw);
+        raw.events.remove(0);
+        d.raw_input_hook(&ctx, &mut raw);
         for (delivery, command) in d
             .deliveries
             .iter()

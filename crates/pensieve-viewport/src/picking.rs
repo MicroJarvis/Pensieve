@@ -366,7 +366,7 @@ impl PickInstance<'_> {
             let world = DVec3::new(t[0].into(), t[1].into(), t[2].into());
             let Ok(projected) = orthographic.map_or_else(
                 || Frustum(camera).project(world),
-                |projection| projection.project_unbounded(world),
+                |projection| projection.project(world),
             ) else {
                 continue;
             };

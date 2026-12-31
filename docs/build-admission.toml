@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "2ae2294474bd48cc75e93944397819379eeaa369e60e3dd99fc3a534b38b7b65"
+inputs_sha256 = "4bfa355ca3ab707da7ce61bdb2d7474371d18a196f9768b5310518c146409f25"
 
 
 # UI-P1-A6 (#205), item 589. Existing native device and local fixtures only.
@@ -240,9 +240,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "762016fbf9f420c0f4e458cab3f5a6271aa187363c3f2527f2d9660f3a6d2d1b"
-test = "762016fbf9f420c0f4e458cab3f5a6271aa187363c3f2527f2d9660f3a6d2d1b"
-clippy = "762016fbf9f420c0f4e458cab3f5a6271aa187363c3f2527f2d9660f3a6d2d1b"
+all = "bc013d7ab97de99f8342d26cefce49802810a2deff2ab14a7dff3e6616a90aa2"
+test = "bc013d7ab97de99f8342d26cefce49802810a2deff2ab14a7dff3e6616a90aa2"
+clippy = "bc013d7ab97de99f8342d26cefce49802810a2deff2ab14a7dff3e6616a90aa2"
 
 
 [code]
@@ -369,9 +369,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "f9acc29603d76358a2c87df06bb16bf242cc170759ed35f8360d81e756af4e1b"
-test = "f9acc29603d76358a2c87df06bb16bf242cc170759ed35f8360d81e756af4e1b"
-clippy = "f9acc29603d76358a2c87df06bb16bf242cc170759ed35f8360d81e756af4e1b"
+all = "fea9a5071792a2543aa1a69ff43202a996f10c7adaae8f2916767eae88f491a1"
+test = "fea9a5071792a2543aa1a69ff43202a996f10c7adaae8f2916767eae88f491a1"
+clippy = "fea9a5071792a2543aa1a69ff43202a996f10c7adaae8f2916767eae88f491a1"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.
@@ -549,7 +549,6 @@ tests = [
   "pensieve-viewport tests::projection_mode_defaults_to_perspective_and_has_distinct_orthographic_variant",
   "pensieve-viewport tests::orthographic_projection_has_parallel_rays_and_constant_jacobian",
   "pensieve-viewport tests::orthographic_matrix_maps_camera_axes_and_preserves_focus_scale",
-  "pensieve-viewport navigation::tests::orthographic_projection_keeps_authored_focal_y_on_wide_viewports",
   "pensieve-viewport tests::orthographic_invalid_fov_and_focus_are_finite",
   "pensieve-viewport tests::orthographic_signed_y_matrix_project_and_perspective_agree",
   "pensieve-viewport tests::orthographic_rejects_nonpositive_depth_and_keeps_unbounded_centers",
@@ -572,7 +571,6 @@ source_inputs = [
   "crates/pensieve-brush/src/viewer/picking.rs",
   "crates/pensieve-brush/src/viewer/picking/stroke.rs",
   "crates/pensieve-brush/src/viewer/scene.rs",
-  "crates/pensieve-ui/src/commands.rs",
   "crates/pensieve-ui/src/hud.rs",
   "crates/pensieve-ui/src/i18n.rs",
   "crates/pensieve-ui/src/selection/click.rs",
@@ -583,20 +581,27 @@ source_inputs = [
   "docs/build-admission.toml",
 ]
 tests = [
+  "pensieve-viewport navigation::tests::orthographic_projection_keeps_authored_focal_y_on_wide_viewports",
   "pensieve-viewport tests::orthographic_projection_has_parallel_rays_and_constant_jacobian",
   "pensieve-viewport tests::orthographic_matrix_maps_camera_axes_and_preserves_focus_scale",
   "pensieve-studio orthographic_picking_projection::orthographic_pick_query_preserves_projection_mode",
   "pensieve-studio orthographic_picking_projection::orthographic_half_height_falls_back_for_invalid_fov",
+  "pensieve-studio orthographic_picking_projection::metal::rotated_wide_display_click_rectangle_brush_replay",
+  "pensieve-studio orthographic_picking_projection::native_metal_projection_capsules_and_disabled_hover",
+  "pensieve-studio orthographic_picking_projection::localized_ortho_badge_is_separate_and_hidden_on_empty",
+  "pensieve-studio orthographic_picking_projection::keypad_five_is_physical_and_respects_input_owners",
+  "pensieve-studio app::macos::tests::physical_five_requires_keypad_code",
+  "pensieve-studio app::macos::tests::scoped_native_focus_pair_repeat_and_keypad",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
 ]
 metal = [
+  "pensieve-studio orthographic_picking_projection::metal::rotated_wide_display_click_rectangle_brush_replay",
+  "pensieve-studio orthographic_picking_projection::native_metal_projection_capsules_and_disabled_hover",
   "pensieve-brush orthographic_metal::orthographic_replacement_cases_headless_metal",
   "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
-  "pensieve-studio metal::replacement_cases_headless_metal",
+  "pensieve-studio metal (headless replacement cases)",
 ]
-debug_admission_summary = "Targeted Debug gates 01-10 passed. cargo test --workspace reached 61 passed and 1 existing pensieve-application external::tests::loopmap_isolation_control cleanup timeout, so the full Debug workspace gate remains blocked outside the D4 write set."
-release_admission_summary = "cargo test --workspace --release exited 0. Independent Debug and Release doc-tests exited 0. Studio and Brush Metal replacement cases exited 0 with four-ledger zero diagnostics."
-projection_contract = "PickQuery and screen tools carry ProjectionMode with an optional OrthographicProjection. Legacy constructors and methods remain Perspective by default."
-
+projection_contract = "Local picks use the displayed camera and authored focal_y. Scene clicks and area selection share world transforms, ordering and projection with the displayed frame."
 
 [validation.replay]
 sample = "synthetic-105"

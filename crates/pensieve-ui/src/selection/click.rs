@@ -207,6 +207,13 @@ impl ClickViewport {
         self.panel.tool == SelectionTool::Click
     }
 
+    pub fn uses_scene_area(&self) -> bool {
+        matches!(
+            self.panel.tool,
+            SelectionTool::Rectangle | SelectionTool::Brush
+        )
+    }
+
     pub fn selection(&self) -> &SelectionSet {
         &self.selection
     }
@@ -384,13 +391,23 @@ impl ClickViewport {
             record.instance,
         )?;
         self.selection.selected(&active)?;
-        // The screen tools that only project original rows cannot replay
-        // against an evaluated or instance-transformed world preview.
-        if !matches!(
-            record.action,
-            ClickAction::Sphere { .. } | ClickAction::Box { .. } | ClickAction::Clear
-        ) && !(matches!(record.action, ClickAction::Pick { .. })
-            && shown.request.instances().is_some())
+        let scene_area = shown.request.instances().is_some()
+            && shown.request.projection() == ProjectionMode::Orthographic
+            && matches!(
+                record.action,
+                ClickAction::Rectangle { .. }
+                    | ClickAction::RectPick { .. }
+                    | ClickAction::Brush { .. }
+            );
+        let scene_click = matches!(record.action, ClickAction::Pick { .. })
+            && shown.request.instances().is_some();
+        let local = !scene_area
+            && !scene_click
+            && !matches!(
+                record.action,
+                ClickAction::Sphere { .. } | ClickAction::Box { .. } | ClickAction::Clear
+            );
+        if local
             && (shown.request.preview_state() != InstanceState::default()
                 || (shown.request.evaluated().is_some()
                     && !matches!(record.action, ClickAction::Brush { .. })))
@@ -409,31 +426,9 @@ impl ClickViewport {
             }
             _ => active,
         };
-        let orthographic = if shown.request.projection() == ProjectionMode::Orthographic {
-            let parameters = active.input().points.parameters();
-            let mut bounds = Vec::new();
-            for t in parameters.transforms().as_chunks::<10>().0 {
-                let center = [f64::from(t[0]), f64::from(t[1]), f64::from(t[2])];
-                let radius = 2. * f64::from(t[7].max(t[8]).max(t[9])).exp();
-                if center.iter().all(|value| value.is_finite()) && radius.is_finite() {
-                    for x in [-radius, radius] {
-                        for y in [-radius, radius] {
-                            for z in [-radius, radius] {
-                                bounds.push([center[0] + x, center[1] + y, center[2] + z]);
-                            }
-                        }
-                    }
-                }
-            }
-            let bounds = pensieve_viewport::Navigation::bounds_from_points(bounds);
-            Some(shown.request.navigation().orthographic_projection(
-                record.camera,
-                bounds,
-                shown.request.uses_authored_camera(),
-            ))
-        } else {
-            None
-        };
+        // Composite queries resolve the projection from the complete scene in Brush.
+        let orthographic = (local && shown.request.projection() == ProjectionMode::Orthographic)
+            .then(|| brush.local_pick_projection(&shown.request, record.camera, active.input()));
         let mut normalized = record.clone();
         match record.action {
             ClickAction::Sphere {
@@ -530,14 +525,31 @@ impl ClickViewport {
                 {
                     return Err(EditError::InvalidSelection.into());
                 }
-                let points = brush.pick_rectangle_with_projection(
-                    gpu,
-                    record.camera,
-                    rect,
-                    active.input(),
-                    mode,
-                    orthographic,
-                )?;
+                let points = if scene_area {
+                    let end = rect.end();
+                    brush.pick_scene_centers(
+                        gpu,
+                        &shown.request,
+                        record.camera,
+                        active.input(),
+                        mode,
+                        |pixel| {
+                            (0..2).all(|i| {
+                                (f64::from(rect.origin[i])..f64::from(end[i])).contains(&pixel[i])
+                            })
+                        },
+                    )?
+                } else {
+                    brush.pick_rectangle_with_projection(
+                        gpu,
+                        record.camera,
+                        rect,
+                        active.input(),
+                        mode,
+                        orthographic,
+                    )?
+                };
+                active.validate_publication(gpu)?;
                 self.selection.apply(gpu, &active, operation, &points)?;
             }
             ClickAction::Brush {
@@ -556,15 +568,26 @@ impl ClickViewport {
                     Some(scene) => active.with_evaluated(scene.clone())?,
                     None => active,
                 };
-                let points = brush.pick_brush_with_projection(
-                    gpu,
-                    record.camera,
-                    stroke,
-                    active.input(),
-                    active.evaluated(),
-                    mode,
-                    orthographic,
-                )?;
+                let points = if scene_area {
+                    brush.pick_scene_centers(
+                        gpu,
+                        &shown.request,
+                        record.camera,
+                        active.input(),
+                        mode,
+                        |pixel| stroke.contains(pixel),
+                    )?
+                } else {
+                    brush.pick_brush_with_projection(
+                        gpu,
+                        record.camera,
+                        stroke,
+                        active.input(),
+                        active.evaluated(),
+                        mode,
+                        orthographic,
+                    )?
+                };
                 active.validate_publication(gpu)?;
                 self.selection.apply(gpu, &active, operation, &points)?;
             }

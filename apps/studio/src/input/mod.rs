@@ -484,9 +484,24 @@ impl Dispatcher {
         let frame = ctx.cumulative_frame_nr();
         self.widget_text = ctx.text_edit_focused();
         self.widget_layer = has_layer(ctx);
-        let pad = ctx
-            .data_mut(|d| d.remove_temp::<Vec<usize>>(numpad_id()))
+        let mut pad = ctx
+            .data_mut(|data| data.remove_temp::<Vec<usize>>(numpad_id()))
             .unwrap_or_default();
+        if let Some(native) =
+            ctx.data_mut(|data| data.remove_temp::<Vec<(Key, bool, bool)>>(numpad_id()))
+        {
+            let keys = key_edges(raw);
+            if keys
+                .clone()
+                .map(|(_, key, pressed)| (key, pressed))
+                .eq(native.iter().map(|&(key, pressed, _)| (key, pressed)))
+            {
+                pad.extend(
+                    keys.zip(native)
+                        .filter_map(|((index, _, _), (_, _, on_pad))| on_pad.then_some(index)),
+                );
+            }
+        }
         let start = self.last_serial + 1;
         self.collect(frame, raw, |index| {
             (start + index as u64, pad.contains(&index))
@@ -1008,6 +1023,25 @@ impl Dispatcher {
 
 fn has_layer(ctx: &egui::Context) -> bool {
     ctx.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ctx)
+}
+
+fn key_edges(input: &RawInput) -> impl Iterator<Item = (usize, Key, bool)> + Clone + '_ {
+    input
+        .events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, event)| match event {
+            Event::Key { key, pressed, .. } => Some((i, *key, *pressed)),
+            _ => None,
+        })
+}
+
+/// Preserve key order independently of pointer events consumed by Studio's HUD.
+pub fn remember_keypad(ctx: &egui::Context, input: &RawInput, pad: &[usize]) {
+    let edges: Vec<_> = key_edges(input)
+        .map(|(i, key, pressed)| (key, pressed, pad.contains(&i)))
+        .collect();
+    ctx.data_mut(|data| data.insert_temp(numpad_id(), edges));
 }
 
 pub fn numpad_id() -> egui::Id {

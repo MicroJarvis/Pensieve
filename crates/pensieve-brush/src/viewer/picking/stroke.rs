@@ -17,6 +17,7 @@ impl BrushViewer {
         self.pick_brush_with_projection(gpu, camera, stroke, instance, scene, mode, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn pick_brush_with_projection(
         &self,
         gpu: &Gpu,
