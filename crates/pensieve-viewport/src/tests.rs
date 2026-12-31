@@ -1,6 +1,6 @@
 use super::*;
 use ProjectionError::*;
-use glam::{DQuat, UVec2};
+use glam::{DMat3, DQuat, UVec2};
 use pensieve_scene::camera::{ClipPlanes, Intrinsics, Pose};
 
 fn view(lens: Distortion) -> Frustum {
@@ -183,4 +183,209 @@ fn corners_and_interior_round_trip_at_multiple_depths() {
         }
     }
     println!("459 distorted grid round trips max_px={maximum:e}");
+}
+
+#[test]
+fn orthographic_projection_has_parallel_rays_and_constant_jacobian() {
+    let view = view(Distortion::None);
+    let ortho = OrthographicProjection::new(view.0, 2.0);
+    let a = ortho.project_point(DVec3::new(-1.0, 0.5, 1.5)).unwrap();
+    let b = ortho.project_point(DVec3::new(-1.0, 0.5, 3.5)).unwrap();
+    assert_eq!(a, b);
+    let r0 = ortho.ray(DVec2::new(128.0, 128.0)).unwrap();
+    let r1 = ortho.ray(DVec2::new(900.0, 400.0)).unwrap();
+    assert_eq!(r0.direction, r1.direction);
+    assert_eq!(ortho.jacobian()[0][2], 0.0);
+    assert_eq!(ortho.jacobian()[1][2], 0.0);
+}
+
+#[test]
+fn projection_mode_defaults_to_perspective_and_has_distinct_orthographic_variant() {
+    assert_eq!(ProjectionMode::default(), ProjectionMode::Perspective);
+    assert_ne!(ProjectionMode::Perspective, ProjectionMode::Orthographic);
+}
+
+#[test]
+fn orthographic_matrix_maps_camera_axes_and_preserves_focus_scale() {
+    let camera = view(Distortion::None).0;
+    let distance = 2.75;
+    let fov_y = 0.9;
+    let ortho = OrthographicProjection::from_camera_with_fov(camera, distance, fov_y);
+    let expected = distance * (fov_y * 0.5).tan();
+    assert!((ortho.half_height() - expected).abs() < 1e-14);
+    let matrix = ortho.matrix();
+    let center = matrix.transform_point3(DVec3::Z * distance);
+    assert!(center.x.abs() < 1e-12 && center.y.abs() < 1e-12);
+    let one_pixel = ortho.unproject(DVec2::new(512.5, 256.5), distance).unwrap();
+    let next_pixel = ortho.unproject(DVec2::new(513.5, 256.5), distance).unwrap();
+    let jacobian = ortho.jacobian();
+    assert!((next_pixel.x - one_pixel.x - 1.0 / jacobian[0][0]).abs() < 1e-12);
+    assert!((jacobian[0][2], jacobian[1][2]) == (0.0, 0.0));
+}
+
+#[test]
+fn orthographic_invalid_fov_and_focus_are_finite() {
+    let ortho = OrthographicProjection::from_camera(view(Distortion::None).0, f64::NAN);
+    assert!(ortho.half_height().is_finite() && ortho.half_height() > 0.0);
+    assert!(ortho.matrix().is_finite());
+    for fov in [
+        0.0,
+        -1.0,
+        f64::NAN,
+        f64::INFINITY,
+        1.0e-300,
+        1.0e300,
+        std::f64::consts::PI,
+    ] {
+        let fallback =
+            OrthographicProjection::from_camera_with_fov(view(Distortion::None).0, 2.0, fov);
+        assert_eq!(
+            fallback.half_height(),
+            2.0 * (std::f64::consts::FRAC_PI_8).tan()
+        );
+        assert!(fallback.matrix().is_finite());
+    }
+    for (input, expected) in [
+        (f64::NAN, 1.0),
+        (f64::INFINITY, 1.0),
+        (-1.0, 0.05),
+        (0.0, 0.05),
+        (0.01, 0.05),
+        (500.0, 500.0),
+        (501.0, 500.0),
+        (1.0e300, 500.0),
+    ] {
+        assert_eq!(OrthographicProjection::sanitize_distance(input), expected);
+        assert!(OrthographicProjection::half_height_for(input, f64::NAN).is_finite());
+    }
+}
+
+#[test]
+fn orthographic_signed_y_matrix_project_and_perspective_agree() {
+    let camera = view(Distortion::None).0;
+    let ortho = OrthographicProjection::new(camera, 2.0);
+    let perspective = Frustum(camera);
+    let center = camera.intrinsics.size().as_dvec2() * 0.5;
+    let samples = [
+        DVec3::new(-0.25, -0.5, 2.0),
+        DVec3::new(0.25, 0.5, 2.0),
+        DVec3::new(0.1, -0.2, 3.5),
+    ];
+    for world in samples {
+        let projected = ortho.project(world).unwrap();
+        let matrix_ndc = ortho.matrix().transform_point3(world);
+        for (actual, expected) in projected
+            .ndc
+            .to_array()
+            .into_iter()
+            .zip(matrix_ndc.to_array())
+        {
+            assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+        }
+        assert!(projected.ndc.y == -world.y / ortho.half_height());
+        assert_eq!(projected.pixel.x, center.x + world.x * 128.0);
+        assert_eq!(projected.pixel.y, center.y + world.y * 128.0);
+        let perspective_pixel = perspective.project(world).unwrap().pixel;
+        assert_eq!(
+            (projected.pixel.y - center.y).signum(),
+            (perspective_pixel.y - center.y).signum()
+        );
+    }
+    let positive = ortho.project(DVec3::new(0.0, 0.25, 2.0)).unwrap();
+    let negative = ortho.project(DVec3::new(0.0, -0.25, 2.0)).unwrap();
+    assert!(positive.pixel.y > center.y);
+    assert!(negative.pixel.y < center.y);
+}
+
+#[test]
+fn orthographic_rejects_nonpositive_depth_and_keeps_unbounded_centers() {
+    let ortho = OrthographicProjection::new(view(Distortion::None).0, 2.0);
+    assert_eq!(
+        ortho.project_unbounded(DVec3::new(0.0, 0.0, 0.0)),
+        Err(BehindCamera)
+    );
+    assert_eq!(
+        ortho.project_unbounded(DVec3::new(0.0, 0.0, -1.0)),
+        Err(BehindCamera)
+    );
+    let outside = ortho.project_unbounded(DVec3::new(4.5, 0.0, 2.0)).unwrap();
+    assert!(outside.pixel.x > f64::from(ortho.size()[0]));
+    assert_eq!(ortho.project(DVec3::new(4.5, 0.0, 2.0)), Err(OutsideImage));
+    let ray0 = ortho.ray(DVec2::new(64.0, 64.0)).unwrap();
+    let ray1 = ortho.ray(DVec2::new(900.0, 400.0)).unwrap();
+    assert_eq!(ray0.direction, ray1.direction);
+    let jacobian = ortho.jacobian();
+    assert!(jacobian[0][0] > 0.0 && jacobian[1][1] > 0.0);
+    assert_eq!(jacobian[0][1], 0.0);
+    assert_eq!(jacobian[0][2], 0.0);
+    assert_eq!(jacobian[1][0], 0.0);
+    assert_eq!(jacobian[1][2], 0.0);
+}
+
+#[test]
+fn authored_fov_y_thirty_preserves_focus_plane_pixel_scale() {
+    let size = UVec2::new(800, 600);
+    let fov_y = 30.0_f64.to_radians();
+    let focal_y = f64::from(size.y) / (2.0 * (fov_y * 0.5).tan());
+    let camera = Camera {
+        intrinsics: Intrinsics::new(
+            size,
+            DVec2::new(500.0, focal_y),
+            size.as_dvec2() * 0.5,
+            Distortion::None,
+        )
+        .unwrap(),
+        pose: Pose::new(DQuat::IDENTITY, DVec3::ZERO).unwrap(),
+        clip: ClipPlanes::new(0.5, 20.0).unwrap(),
+    };
+    let distance = 4.0;
+    let ortho = OrthographicProjection::from_camera(camera, distance);
+    let expected_half_height = distance * (fov_y * 0.5).tan();
+    assert!((ortho.half_height() - expected_half_height).abs() < 1e-12);
+    let a = ortho.project(DVec3::new(0.0, 0.0, distance)).unwrap();
+    let b = ortho.project(DVec3::new(0.0, 1.0, distance)).unwrap();
+    assert!((b.pixel.y - a.pixel.y - focal_y / distance).abs() < 1e-12);
+    assert!((a.pixel - size.as_dvec2() * 0.5).length() < 1e-12);
+}
+
+fn projected_covariance(
+    ortho: OrthographicProjection,
+    view_rotation: DMat3,
+    gaussian_rotation: DQuat,
+    scales: DVec3,
+) -> glam::DMat2 {
+    let basis = DMat3::from_quat(gaussian_rotation) * DMat3::from_diagonal(scales);
+    let covariance = view_rotation * basis * basis.transpose() * view_rotation.transpose();
+    let jacobian = ortho.jacobian();
+    let row0 = DVec3::from_array(jacobian[0]);
+    let row1 = DVec3::from_array(jacobian[1]);
+    glam::DMat2::from_cols(
+        DVec2::new(row0.dot(covariance * row0), row0.dot(covariance * row1)),
+        DVec2::new(row1.dot(covariance * row0), row1.dot(covariance * row1)),
+    )
+}
+
+#[test]
+fn orthographic_gaussian_covariance_keeps_principal_angle_and_yaw_shape() {
+    let camera = view(Distortion::None).0;
+    let ortho = OrthographicProjection::new(camera, 2.0);
+    let rotation = DQuat::from_rotation_z(35.0_f64.to_radians());
+    let covariance =
+        projected_covariance(ortho, DMat3::IDENTITY, rotation, DVec3::new(0.5, 0.1, 0.1));
+    let angle = 0.5 * (2.0 * covariance.x_axis.y).atan2(covariance.x_axis.x - covariance.y_axis.y);
+    assert!((angle - 35.0_f64.to_radians()).abs() < 1e-12);
+
+    let yaw = DQuat::from_rotation_y(-45.0_f64.to_radians());
+    let yaw_covariance = projected_covariance(
+        ortho,
+        DMat3::from_quat(yaw),
+        DQuat::IDENTITY,
+        DVec3::new(0.5, 0.1, 0.1),
+    );
+    let pixels_per_world = ortho.jacobian()[0][0];
+    let expected_x = pixels_per_world.powi(2) * (0.5_f64.powi(2) + 0.1_f64.powi(2)) * 0.5;
+    let expected_y = pixels_per_world.powi(2) * 0.1_f64.powi(2);
+    assert!((yaw_covariance.x_axis.x - expected_x).abs() < 1e-12);
+    assert!((yaw_covariance.y_axis.y - expected_y).abs() < 1e-12);
+    assert!(yaw_covariance.x_axis.x > yaw_covariance.y_axis.y);
 }

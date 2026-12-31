@@ -1,4 +1,4 @@
-use crate::Navigation;
+use crate::{Navigation, ProjectionMode};
 use glam::DVec3;
 use pensieve_scene::{
     AssetId, EvaluatedScene, InstanceState, NodeKind, Project, SceneNodeId,
@@ -35,6 +35,7 @@ pub struct ModelRequest {
     scene: Option<Arc<[SceneInstance]>>,
     size: [u32; 2],
     navigation: Navigation,
+    projection: ProjectionMode,
     camera: Option<Camera>,
     evaluated: Option<Arc<EvaluatedScene>>,
     crop_overlay: bool,
@@ -70,6 +71,7 @@ impl PartialEq for ModelRequest {
             && self.box_guide == other.box_guide
             && self.crop_overlay == other.crop_overlay
             && self.navigation == other.navigation
+            && self.projection == other.projection
             && self.camera == other.camera
             // Independent stacks may have identical generation counters.
             && match (&self.evaluated, &other.evaluated) {
@@ -96,6 +98,7 @@ impl ModelRequest {
             size,
             scene: None,
             navigation: Navigation::default(),
+            projection: ProjectionMode::Perspective,
             camera: None,
             evaluated: None,
             crop_overlay: false,
@@ -147,6 +150,7 @@ impl ModelRequest {
             scene: Some(instances.into()),
             camera: None,
             navigation: Navigation::default(),
+            projection: ProjectionMode::Perspective,
             evaluated: None,
             crop_overlay: false,
             world_preview: true,
@@ -182,6 +186,21 @@ impl ModelRequest {
         self
     }
 
+    /// Override the immutable per-instance appearance carried by this request.
+    /// Scene requests update their active instance, while authored model
+    /// requests use the same state for the single-model projection path.
+    pub fn with_instance_state(mut self, state: InstanceState) -> Self {
+        self.state = state;
+        if let (Some(scene), Some(node)) = (&mut self.scene, self.node)
+            && let Some(instance) = Arc::make_mut(scene)
+                .iter_mut()
+                .find(|item| item.node == node)
+        {
+            instance.state = state;
+        }
+        self
+    }
+
     /// Construct an immutable render request for an authored camera. Offline
     /// evaluation uses this path so the held-out view is rendered at its own
     /// calibrated pose and extent instead of being fitted to the viewport.
@@ -191,6 +210,7 @@ impl ModelRequest {
             size: camera.intrinsics.size().to_array(),
             scene: None,
             navigation: Navigation::default(),
+            projection: ProjectionMode::Perspective,
             camera: Some(camera),
             evaluated: None,
             crop_overlay: false,
@@ -208,6 +228,7 @@ impl ModelRequest {
             size: self.size,
             scene: None,
             navigation: Navigation::default(),
+            projection: ProjectionMode::Perspective,
             camera: None,
             evaluated: None,
             crop_overlay: false,
@@ -342,6 +363,15 @@ impl ModelRequest {
 
     pub fn navigation(&self) -> Navigation {
         self.navigation
+    }
+
+    pub fn with_projection(mut self, projection: ProjectionMode) -> Self {
+        self.projection = projection;
+        self
+    }
+
+    pub fn projection(&self) -> ProjectionMode {
+        self.projection
     }
 
     pub fn uses_authored_camera(&self) -> bool {

@@ -15,12 +15,14 @@ use brush_render::{
     shaders::helpers::ProjectUniforms,
 };
 use cubecl::wgpu::{AutoCompiler, WgpuServer, wgpu::*};
-use glam::{DVec3, Mat4, UVec2};
+use glam::{DMat3, DQuat, DVec3, Mat4, UVec2};
 use pensieve_engine::PackedGaussians;
 use pensieve_gpu::{Allocation, AssetError, AssetStore, Gpu, Handles, PlyStorage};
 use pensieve_scene::Mask;
 use pensieve_viewport::picking::{axial_depth, draw_order};
-use pensieve_viewport::{DoubleBuffer, ModelRequest, NativeImage};
+use pensieve_viewport::{
+    DoubleBuffer, ModelRequest, NativeImage, OrthographicProjection, ProjectionMode,
+};
 use std::sync::{
     OnceLock,
     atomic::{AtomicU64, Ordering},
@@ -424,8 +426,59 @@ impl Model {
         let order = self.order.get().ok_or("unfinished asset")?;
         let size = UVec2::from(request.size());
         let scene = request.camera(order.min, order.max)?;
-        let camera = RenderCamera::try_from(scene)?.raw;
         let lines = request.guide_lines(scene);
+        if request.projection() == ProjectionMode::Orthographic {
+            let asset = request.asset().ok_or("hidden asset")?;
+            let host = gpu.asset_store().get(asset).ok_or("missing asset")?;
+            let transforms = parameters.transforms().as_chunks::<10>().0;
+            let depth = axial_depth(scene);
+            let mut rows: Vec<u32> = (0..self.n as u32)
+                .filter(|&row| {
+                    request.evaluated().map_or_else(
+                        || host.points().masks().get(Mask::Visibility, row as usize) == Ok(true),
+                        |evaluated| evaluated.is_visible(row as usize),
+                    ) && scene
+                        .clip
+                        .ndc_depth(depth(&transforms[row as usize]))
+                        .is_some()
+                })
+                .collect();
+            rows.sort_unstable_by(|&a, &b| {
+                draw_order(
+                    (depth(&transforms[a as usize]), a),
+                    (depth(&transforms[b as usize]), b),
+                )
+            });
+            if rows.is_empty() {
+                return Ok((draw(gpu, image, None, &lines)?, scene));
+            }
+            let center = (order.min + order.max) * 0.5;
+            let distance = if request.uses_authored_camera() {
+                scene.pose.center().distance(center)
+            } else {
+                request
+                    .navigation()
+                    .focus_distance(Some((order.min, order.max)))
+            };
+            let ortho = OrthographicProjection::from_camera(scene, distance);
+            let (_, state) = request.instance();
+            let projected =
+                project_orthographic(parameters, &rows, scene, ortho, state.tint, state.opacity);
+            let owned = gpu.create_buffer(&BufferDescriptor {
+                label: Some("orthographic projections"),
+                size: projected.len() as u64 * 4,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })?;
+            gpu.handles().queue().write_buffer(
+                owned.resource(),
+                0,
+                brush_cube::bytemuck::cast_slice(&projected),
+            );
+            let command = draw_owned(gpu, image, owned, rows.len() as u32, &lines, true)?;
+            return Ok((command, scene));
+        }
+        let camera = RenderCamera::try_from(scene)?.raw;
         let asset = request.asset().ok_or("hidden asset")?;
         let store = gpu.asset_store();
         let host = store.get(asset).ok_or("missing asset")?;
@@ -563,7 +616,97 @@ fn draw(
     splats: Option<(BindGroupEntry<'_>, u32)>,
     lines: &[[f32; 2]],
 ) -> Result<CommandBuffer, Failure> {
-    draw_frame(gpu, image, splats, None, lines)
+    draw_frame(gpu, image, splats, None, lines, false)
+}
+
+fn project_orthographic(
+    parameters: &PackedGaussians,
+    rows: &[u32],
+    camera: pensieve_scene::camera::Camera,
+    ortho: OrthographicProjection,
+    tint: [u8; 3],
+    instance_opacity: u8,
+) -> Vec<f32> {
+    let jacobian = ortho.jacobian();
+    let view_rotation = camera.pose.world_to_camera().matrix3;
+    let tint = DVec3::from_array(tint.map(|channel| f64::from(channel) / 255.0));
+    let instance_opacity = f64::from(instance_opacity) / 255.0;
+    let mut result = Vec::with_capacity(rows.len() * 9);
+    for &row in rows {
+        let Some(point) = parameters.point(row as usize) else {
+            result.extend([0.0; 9]);
+            continue;
+        };
+        let world = DVec3::from_array(point.position.map(f64::from));
+        let Ok(projected) = ortho.project_unbounded(world) else {
+            result.extend([0.0; 9]);
+            continue;
+        };
+        let pixel = projected.pixel;
+        let q = point.rotation_wxyz;
+        let rotation = DQuat::from_xyzw(
+            f64::from(q[1]),
+            f64::from(q[2]),
+            f64::from(q[3]),
+            f64::from(q[0]),
+        )
+        .normalize();
+        let scale = DVec3::from_array(point.log_scale.map(f64::from).map(f64::exp));
+        let local = DMat3::from_diagonal(scale);
+        let basis = DMat3::from_quat(rotation) * local;
+        let covariance = view_rotation * basis * basis.transpose() * view_rotation.transpose();
+        let row0 = DVec3::from_array(jacobian[0]);
+        let row1 = DVec3::from_array(jacobian[1]);
+        let c00 = row0.dot(covariance * row0) + 0.3;
+        let c01 = row0.dot(covariance * row1);
+        let c11 = row1.dot(covariance * row1) + 0.3;
+        let det = c00 * c11 - c01 * c01;
+        if !det.is_finite() || det <= 0.0 || !pixel.is_finite() {
+            result.extend([0.0; 9]);
+            continue;
+        }
+        let conic = [c11 / det, -c01 / det, c00 / det];
+        let opacity = (1.0 / (1.0 + (-f64::from(point.opacity_logit)).exp())) * instance_opacity;
+        if !opacity.is_finite() || opacity < 1.0 / 255.0 {
+            result.extend([0.0; 9]);
+            continue;
+        }
+        let sh = point.sh.first().copied().unwrap_or([0.0; 3]);
+        let color = DVec3::new(
+            f64::from(sh[0]) * 0.282_094_8 + 0.5,
+            f64::from(sh[1]) * 0.282_094_8 + 0.5,
+            f64::from(sh[2]) * 0.282_094_8 + 0.5,
+        ) * tint;
+        result.extend([
+            pixel.x as f32,
+            pixel.y as f32,
+            conic[0] as f32,
+            conic[1] as f32,
+            conic[2] as f32,
+            opacity as f32,
+            color.x as f32,
+            color.y as f32,
+            color.z as f32,
+        ]);
+    }
+    result
+}
+
+fn draw_owned(
+    gpu: &Gpu,
+    image: &NativeImage,
+    buffer: pensieve_gpu::Managed<Buffer>,
+    count: u32,
+    lines: &[[f32; 2]],
+    orthographic: bool,
+) -> Result<CommandBuffer, Failure> {
+    let entry = BindGroupEntry {
+        binding: 0,
+        resource: buffer.resource().as_entire_binding(),
+    };
+    let command = draw_frame(gpu, image, Some((entry, count)), None, lines, orthographic)?;
+    command.on_submitted_work_done(move || drop(buffer));
+    Ok(command)
 }
 
 fn draw_frame(
@@ -572,6 +715,7 @@ fn draw_frame(
     splats: Option<(BindGroupEntry<'_>, u32)>,
     scene: Option<pensieve_gpu::Managed<Buffer>>,
     lines: &[[f32; 2]],
+    orthographic: bool,
 ) -> Result<CommandBuffer, Failure> {
     let device = image.device();
     let view = image.view();
@@ -611,7 +755,11 @@ fn draw_frame(
     if let Some((entry, n)) = splats {
         let shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("PLY footprints"),
-            source: ShaderSource::Wgsl(include_str!("viewer.wgsl").into()),
+            source: ShaderSource::Wgsl(if orthographic {
+                include_str!("viewer/orthographic.wgsl").into()
+            } else {
+                include_str!("viewer.wgsl").into()
+            }),
         });
         let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("PLY footprints"),

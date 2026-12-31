@@ -9,8 +9,239 @@ pub use frames::{DoubleBuffer, ReadFrame};
 mod image;
 pub use image::NativeImage;
 
-use glam::{DMat2, DVec2, DVec3};
-use pensieve_scene::camera::{Camera, Distortion};
+use glam::{DMat2, DMat4, DVec2, DVec3, DVec4};
+use pensieve_scene::camera::{Camera, ClipPlanes, Distortion, Pose};
+
+/// The two display projections supported by the viewport.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProjectionMode {
+    #[default]
+    Perspective,
+    Orthographic,
+}
+
+/// A calibrated, parallel-ray projection. The pose and clip planes are shared
+/// with [`Camera`], so picking and display can use one immutable description.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrthographicProjection {
+    pose: Pose,
+    size: [u32; 2],
+    half_height: f64,
+    clip: ClipPlanes,
+}
+
+impl OrthographicProjection {
+    pub const DEFAULT_FOV_Y: f64 = std::f64::consts::FRAC_PI_4;
+    pub const MIN_DISTANCE: f64 = 0.05;
+    pub const MAX_DISTANCE: f64 = 500.0;
+
+    pub fn sanitize_distance(distance: f64) -> f64 {
+        if distance.is_finite() {
+            distance.clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE)
+        } else {
+            1.0
+        }
+    }
+
+    pub fn sanitize_fov_y(fov_y: f64) -> f64 {
+        if fov_y.is_finite()
+            && fov_y > 1.0e-4
+            && fov_y < std::f64::consts::PI - 1.0e-4
+            && (fov_y * 0.5).tan().is_finite()
+        {
+            fov_y
+        } else {
+            Self::DEFAULT_FOV_Y
+        }
+    }
+
+    pub fn half_height_for(distance: f64, fov_y: f64) -> f64 {
+        let distance = Self::sanitize_distance(distance);
+        let half_height = distance * (Self::sanitize_fov_y(fov_y) * 0.5).tan();
+        if half_height.is_finite() {
+            half_height.clamp(f64::MIN_POSITIVE, f64::MAX / 4.0)
+        } else {
+            distance
+        }
+    }
+
+    /// Build a parallel projection from a perspective camera and a focus
+    /// distance. Invalid FOVs and distances use finite, conservative defaults.
+    pub fn from_camera(camera: Camera, distance: f64) -> Self {
+        let size = camera.intrinsics.size().to_array();
+        let height = f64::from(size[1].max(1));
+        let focal_y = camera.intrinsics.focal().y;
+        let fov_y = if focal_y.is_finite() && focal_y > 0.0 {
+            2.0 * (height / (2.0 * focal_y)).atan()
+        } else {
+            Self::DEFAULT_FOV_Y
+        };
+        let half_height = Self::half_height_for(distance, fov_y);
+        Self {
+            pose: camera.pose,
+            size,
+            half_height,
+            clip: camera.clip,
+        }
+    }
+
+    pub fn new(camera: Camera, half_height: f64) -> Self {
+        let mut result = Self::from_camera(camera, 1.0);
+        if half_height.is_finite() && half_height > 0.0 {
+            result.half_height = half_height.min(f64::MAX / 4.0);
+        }
+        result
+    }
+
+    pub fn from_camera_with_fov(camera: Camera, distance: f64, fov_y: f64) -> Self {
+        Self::new(camera, Self::half_height_for(distance, fov_y))
+    }
+
+    pub fn size(self) -> [u32; 2] {
+        self.size
+    }
+
+    pub fn half_height(self) -> f64 {
+        self.half_height
+    }
+
+    pub fn matrix(self) -> DMat4 {
+        let width = f64::from(self.size[0].max(1));
+        let height = f64::from(self.size[1].max(1));
+        let half_width = self.half_height * width / height;
+        let near = self.clip.near();
+        let far = self.clip.far();
+        let depth = 1.0 / (far - near);
+        let scale = DVec3::new(1.0 / half_width, 1.0 / self.half_height, depth);
+        let view = DMat4::from(self.pose.world_to_camera());
+        DMat4::from_cols(
+            DVec4::X * scale.x,
+            -DVec4::Y * scale.y,
+            DVec4::new(0.0, 0.0, depth, 0.0),
+            DVec4::new(0.0, 0.0, -near * depth, 1.0),
+        ) * view
+    }
+
+    /// Project a world point into physical pixels. X is right and Y is down.
+    pub fn project_point(self, world: DVec3) -> Result<DVec2, ProjectionError> {
+        Ok(self.project(world)?.pixel)
+    }
+
+    pub fn project(self, world: DVec3) -> Result<Projection, ProjectionError> {
+        let projection = self.project_unbounded(world)?;
+        let width = f64::from(self.size[0]);
+        let height = f64::from(self.size[1]);
+        if projection.pixel.x < 0.0
+            || projection.pixel.x >= width
+            || projection.pixel.y < 0.0
+            || projection.pixel.y >= height
+        {
+            return Err(ProjectionError::OutsideImage);
+        }
+        Ok(projection)
+    }
+
+    /// Project a finite point with valid depth without restricting its center
+    /// to the image rectangle. Rasterization and picking clip the footprint.
+    pub fn project_unbounded(self, world: DVec3) -> Result<Projection, ProjectionError> {
+        let camera = self.pose.view_point(world, self.clip);
+        if !camera.is_finite() {
+            return Err(ProjectionError::NonFinite);
+        }
+        if camera.z <= 0.0 {
+            return Err(ProjectionError::BehindCamera);
+        }
+        if camera.z < self.clip.near() {
+            return Err(ProjectionError::BeforeNear);
+        }
+        if camera.z > self.clip.far() {
+            return Err(ProjectionError::BeyondFar);
+        }
+        let width = f64::from(self.size[0]);
+        let height = f64::from(self.size[1]);
+        let half_width = self.half_height * width / height.max(1.0);
+        let pixel = DVec2::new(
+            (camera.x / half_width + 1.0) * width * 0.5,
+            (camera.y / self.half_height + 1.0) * height * 0.5,
+        );
+        if !pixel.is_finite() {
+            return Err(ProjectionError::NonFinite);
+        }
+        let depth = (camera.z - self.clip.near()) / (self.clip.far() - self.clip.near());
+        Ok(Projection {
+            camera,
+            normalized: DVec2::new(camera.x / half_width, camera.y / self.half_height),
+            pixel,
+            ndc: DVec3::new(
+                pixel.x / width * 2.0 - 1.0,
+                -camera.y / self.half_height,
+                depth,
+            ),
+        })
+    }
+
+    pub fn contains(self, world: DVec3) -> bool {
+        self.project(world).is_ok()
+    }
+
+    pub fn unproject(self, pixel: DVec2, z: f64) -> Result<DVec3, ProjectionError> {
+        if !z.is_finite() {
+            return Err(ProjectionError::NonFinite);
+        }
+        if z < self.clip.near() {
+            return Err(ProjectionError::BeforeNear);
+        }
+        if z > self.clip.far() {
+            return Err(ProjectionError::BeyondFar);
+        }
+        let ray = self.ray(pixel)?;
+        let camera = self.pose.view_point(ray.origin, self.clip);
+        let target = self
+            .pose
+            .camera_to_world()
+            .transform_point3(DVec3::new(camera.x, camera.y, z));
+        target
+            .is_finite()
+            .then_some(target)
+            .ok_or(ProjectionError::NonFinite)
+    }
+
+    pub fn ray(self, pixel: DVec2) -> Result<Ray, ProjectionError> {
+        let width = f64::from(self.size[0]);
+        let height = f64::from(self.size[1]);
+        if !pixel.is_finite()
+            || pixel.x < 0.0
+            || pixel.x >= width
+            || pixel.y < 0.0
+            || pixel.y >= height
+        {
+            return Err(ProjectionError::OutsideImage);
+        }
+        let half_width = self.half_height * width / height.max(1.0);
+        let camera = DVec3::new(
+            (2.0 * pixel.x / width - 1.0) * half_width,
+            (2.0 * pixel.y / height - 1.0) * self.half_height,
+            self.clip.near(),
+        );
+        let origin = self.pose.camera_to_world().transform_point3(camera);
+        let direction = (self.pose.orientation() * DVec3::Z)
+            .try_normalize()
+            .ok_or(ProjectionError::NonFinite)?;
+        Ok(Ray { origin, direction })
+    }
+
+    /// Constant screen-space Jacobian for a camera-space point. The rows are
+    /// pixel X and pixel Y with respect to camera X, Y, and Z respectively.
+    pub fn jacobian(self) -> [[f64; 3]; 2] {
+        let width = f64::from(self.size[0]);
+        let height = f64::from(self.size[1]);
+        let half_width = self.half_height * width / height.max(1.0);
+        [
+            [width / (2.0 * half_width), 0.0, 0.0],
+            [0.0, height / (2.0 * self.half_height), 0.0],
+        ]
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectionError {

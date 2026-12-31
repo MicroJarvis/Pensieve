@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "777ffb00ce4a8e39ecd037da794dd87031a9bc436d0c58e47a3756df87bf140e"
+inputs_sha256 = "69e1e7185f9e45f431d140cacb1c65a513ec6f5a47254095235beddd49517a92"
 
 
 # UI-P1-A6 (#205), item 589. Existing native device and local fixtures only.
@@ -205,6 +205,33 @@ tests = [
 ]
 
 # P0-E3-S3. Internal dev link of the same workspace units and ephemeral ZIP audit only.
+[ui_p1_d3]
+base_commit = "4293594b52695f7395fcac6cf4daa41353aad605"
+branch = "ui-p1-d3-orthographic-projection"
+spec = ["UI-P1-D3"]
+source_inputs = [
+  "crates/pensieve-viewport/src/lib.rs",
+  "crates/pensieve-viewport/src/model.rs",
+  "crates/pensieve-viewport/src/navigation.rs",
+  "crates/pensieve-viewport/src/tests.rs",
+  "crates/pensieve-brush/src/viewer.rs",
+  "crates/pensieve-brush/src/viewer/scene.rs",
+  "crates/pensieve-brush/src/viewer/orthographic.wgsl",
+  "crates/pensieve-brush/tests/orthographic_metal.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-viewport tests::projection_mode_defaults_to_perspective_and_has_distinct_orthographic_variant",
+  "pensieve-viewport tests::orthographic_projection_has_parallel_rays_and_constant_jacobian",
+  "pensieve-viewport tests::orthographic_matrix_maps_camera_axes_and_preserves_focus_scale",
+  "pensieve-viewport tests::orthographic_invalid_fov_and_focus_are_finite",
+  "pensieve-viewport tests::orthographic_signed_y_matrix_project_and_perspective_agree",
+  "pensieve-viewport tests::orthographic_rejects_nonpositive_depth_and_keeps_unbounded_centers",
+  "pensieve-viewport tests::authored_fov_y_thirty_preserves_focus_plane_pixel_scale",
+  "pensieve-viewport tests::orthographic_gaussian_covariance_keeps_principal_angle_and_yaw_shape",
+  "pensieve-brush orthographic_metal::orthographic_replacement_cases_headless_metal",
+]
+
 [isolation]
 internal = "weight-free-validation"
 training = "blocked-mandatory-lpips"
@@ -218,9 +245,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "f6288c0761fcaee64919cdd9bfa546b5ddb4d7d7d64df06109ce403be84e2a3e"
-test = "f6288c0761fcaee64919cdd9bfa546b5ddb4d7d7d64df06109ce403be84e2a3e"
-clippy = "f6288c0761fcaee64919cdd9bfa546b5ddb4d7d7d64df06109ce403be84e2a3e"
+all = "d636742ab031cab5a500cbe84f3f50ca7fc6d5e4e94b42cb3ba67448e740ebd4"
+test = "d636742ab031cab5a500cbe84f3f50ca7fc6d5e4e94b42cb3ba67448e740ebd4"
+clippy = "d636742ab031cab5a500cbe84f3f50ca7fc6d5e4e94b42cb3ba67448e740ebd4"
 
 
 [code]
@@ -347,9 +374,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "c082a9821d75686a7eadea3cd7b02a866fff4ec941f3ad711b797cdb8b2ad8cb"
-test = "c082a9821d75686a7eadea3cd7b02a866fff4ec941f3ad711b797cdb8b2ad8cb"
-clippy = "c082a9821d75686a7eadea3cd7b02a866fff4ec941f3ad711b797cdb8b2ad8cb"
+all = "a28cc8d9c8980a5e04068ec179f8f5371b9f7a3d6787add359be619b0334f7f8"
+test = "a28cc8d9c8980a5e04068ec179f8f5371b9f7a3d6787add359be619b0334f7f8"
+clippy = "a28cc8d9c8980a5e04068ec179f8f5371b9f7a3d6787add359be619b0334f7f8"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.

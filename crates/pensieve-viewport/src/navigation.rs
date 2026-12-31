@@ -1,5 +1,6 @@
 //! Scene-relative orbit rig. The pivot and eye separation are measured in
 //! model radii, so input never needs to wait for an asset or query the GPU.
+use crate::OrthographicProjection;
 use glam::{DQuat, DVec2, DVec3, UVec2};
 use pensieve_scene::camera::{Camera, CameraError, ClipPlanes, Distortion, Intrinsics, Pose};
 
@@ -29,6 +30,7 @@ impl Navigation {
     /// The physical orbit distance guard shared by every zoom input path.
     pub const MIN_DISTANCE: f64 = 0.05;
     pub const MAX_DISTANCE: f64 = 500.;
+    pub const DEFAULT_FOV_Y: f64 = std::f64::consts::FRAC_PI_4;
 
     fn orientation(self) -> DQuat {
         DQuat::from_rotation_y(self.yaw) * DQuat::from_rotation_x(self.pitch)
@@ -110,6 +112,32 @@ impl Navigation {
         })
     }
 
+    /// The physical eye-to-focus distance for the current navigation and
+    /// bounds. This is the distance used when converting to orthographic.
+    pub fn focus_distance(self, bounds: Option<(DVec3, DVec3)>) -> f64 {
+        let (min, max) = bounds.unwrap_or_default();
+        let radius = (max - min).max_element() * 0.5;
+        let radius = if radius.is_finite() && radius > 0.0 {
+            radius
+        } else {
+            1.0
+        };
+        (self.distance * radius).clamp(Self::MIN_DISTANCE, Self::MAX_DISTANCE)
+    }
+
+    /// Convert the current perspective fit to an orthographic half-height.
+    pub fn ortho_half_height(self, size: [u32; 2], bounds: Option<(DVec3, DVec3)>) -> f64 {
+        let height = f64::from(size[1].max(1));
+        let focal = f64::from(size[0].min(size[1]).max(1));
+        let fov_y = 2.0 * (height / (2.0 * focal)).atan();
+        let fov_y = if fov_y.is_finite() && fov_y > 0.0 && fov_y < std::f64::consts::PI {
+            fov_y
+        } else {
+            Self::DEFAULT_FOV_Y
+        };
+        OrthographicProjection::half_height_for(self.focus_distance(bounds), fov_y)
+    }
+
     /// World axes projected into screen coordinates for the UI overlay.
     pub fn axes(self) -> [[f32; 2]; 3] {
         [DVec3::X, DVec3::Y, DVec3::Z].map(|axis| {
@@ -176,5 +204,24 @@ mod tests {
             view.reset();
             assert_eq!(view.camera(size, bounds).unwrap(), home);
         }
+    }
+
+    #[test]
+    fn orthographic_focus_distance_is_clamped_and_uses_shared_scale_conversion() {
+        let view = Navigation::default();
+        assert_eq!(
+            view.focus_distance(Some((DVec3::ZERO, DVec3::splat(1.0e9)))),
+            500.0
+        );
+        assert_eq!(
+            view.focus_distance(Some((DVec3::splat(-1.0e9), DVec3::ZERO))),
+            500.0
+        );
+        let bounds = Some((DVec3::splat(-2.0), DVec3::splat(2.0)));
+        let size = [800, 400];
+        let fov_y = 2.0 * (400.0_f64 / 800.0).atan();
+        let expected = OrthographicProjection::half_height_for(view.focus_distance(bounds), fov_y);
+        assert_eq!(view.ortho_half_height(size, bounds), expected);
+        assert!(view.ortho_half_height(size, bounds).is_finite());
     }
 }
