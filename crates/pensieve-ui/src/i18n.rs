@@ -514,7 +514,7 @@ entries![
     (
         "hud.ortho_disabled",
         "运镜播放中禁用正交投影",
-        "Orthographic projection is disabled during Animate"
+        "Orthographic projection is disabled during playback"
     ),
     ("hud.ortho", "正交", "Ortho"),
     ("hud.persp", "透视", "Persp"),

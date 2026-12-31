@@ -376,8 +376,26 @@ fn keypad_five_is_physical_and_respects_input_owners() {
 #[cfg(target_os = "macos")]
 #[test]
 fn native_metal_projection_capsules_and_disabled_hover() {
+    use ProjectionMode::{Orthographic, Perspective};
     use eframe::egui::{Event, Key, vec2};
-    use pensieve_ui::i18n::{self, Language};
+    use pensieve_studio::input::Action;
+    use pensieve_ui::{
+        commands::{Command, Mode},
+        i18n::{self, Language},
+    };
+    fn check(d: &mut app::Desktop, expected: ProjectionMode) {
+        assert_eq!(d.native.app.input.as_ref().unwrap().projection(), expected);
+        // Give the double-buffered renderer time to publish the new frame.
+        for _ in 0..4 {
+            d.draw(vec![]);
+        }
+        let studio = &d.native.app;
+        assert_eq!(studio.input.as_ref().unwrap().projection(), expected);
+        assert_eq!(
+            studio.sampled_request.as_ref().unwrap().projection(),
+            expected
+        );
+    }
     app::scene_multiselect_metal_frames(|d, model, _, blank| {
         d.click(d.label(model));
         d.open_menu(blank);
@@ -409,25 +427,42 @@ fn native_metal_projection_capsules_and_disabled_hover() {
             (lens - offset, ProjectionMode::Perspective),
         ] {
             d.click(pos);
-            for _ in 0..4 {
-                d.draw(vec![]);
-            }
+            check(d, projection);
             let input = d.native.app.input.as_ref().unwrap();
-            assert_eq!(input.projection(), projection);
             assert_eq!(input.camera(), camera);
             assert_eq!(input.context.can_undo, before);
             assert_eq!(d.native.app.exit_dirty(), dirty);
             assert_eq!(input.capture, None);
-            assert_eq!(
-                d.native.app.sampled_request.as_ref().unwrap().projection(),
-                projection
-            );
             assert_eq!(d.native.app.viewer.project().cloned(), project);
         }
+        // Main-row 5 enters Animate without starting playback. The lens stays
+        // editable until the actual timeline transport starts.
+        d.native.record_five(0x17);
         d.press(Key::Num5, false);
-        for _ in 0..4 {
-            d.draw(vec![]);
-        }
+        assert_eq!(
+            d.native.app.input.as_ref().unwrap().context.mode,
+            Mode::Animate
+        );
+        check(d, Perspective);
+        assert!(d.has("Play"));
+        d.native.record_five(0x57);
+        d.press(Key::Num5, false);
+        check(d, Orthographic);
+        d.click(d.label("Play"));
+        check(d, Perspective);
+        assert!(d.has("Pause"));
+        d.native.record_five(0x57);
+        d.press(Key::Num5, false);
+        let input = d.native.app.input.as_mut().unwrap();
+        assert!(input.deliveries.iter().any(|delivery| matches!(
+            delivery.action,
+            Some(Action::Disabled(Command::Projection, _))
+        )));
+        assert!(matches!(
+            input.invoke("camera.projection"),
+            Some(Action::Disabled(Command::Projection, _))
+        ));
+        check(d, Perspective);
         for language in [Language::Zh, Language::En] {
             d.language(language);
             let ortho = d.native.app.hud.rects()[4].unwrap().center() + offset;
@@ -448,10 +483,55 @@ fn native_metal_projection_capsules_and_disabled_hover() {
                 ProjectionMode::Perspective
             );
         }
+        d.press(Key::Space, false);
+        check(d, Orthographic);
+        assert!(d.has("Play"));
+        let lens = d.native.app.hud.rects()[4].unwrap().center();
+        d.click(lens - offset);
+        check(d, Perspective);
+        d.click(lens + offset);
+        check(d, Orthographic);
+        let command = d
+            .native
+            .app
+            .input
+            .as_mut()
+            .unwrap()
+            .invoke("camera.projection");
+        assert!(
+            matches!(command, Some(Action::Command(intent)) if intent.command == Command::Projection)
+        );
+        check(d, Perspective);
+        d.native.record_five(0x57);
+        d.press(Key::Num5, false);
+        check(d, Orthographic);
+        d.press(Key::Space, false);
+        check(d, Perspective);
+        assert!(d.has("Pause"));
+        // Leaving Animate is the shell's stop path.
         d.press(Key::Num1, false);
-        for _ in 0..4 {
-            d.draw(vec![]);
-        }
+        assert_eq!(
+            d.native.app.input.as_ref().unwrap().context.mode,
+            Mode::Inspect
+        );
+        check(d, Orthographic);
+        d.native.record_five(0x57);
+        d.press(Key::Num5, false);
+        check(d, Perspective);
+        let lens = d.native.app.hud.rects()[4].unwrap().center();
+        d.click(lens + offset);
+        check(d, Orthographic);
+        d.click(lens - offset);
+        check(d, Perspective);
+        assert_eq!(
+            d.native.app.input.as_ref().unwrap().context.can_undo,
+            before
+        );
+        assert_eq!(d.native.app.exit_dirty(), dirty);
+        assert_eq!(d.native.app.viewer.project().cloned(), project);
+        println!(
+            "PASS D4 playback idle/keypad -> play/button -> pause/Space -> resume/Space -> stop/Inspect"
+        );
         println!("PASS Native Metal Orbit/Fly Persp/Ortho bilingual disabled hover");
     });
 }

@@ -149,6 +149,7 @@ pub struct Dispatcher {
     camera_transition: Option<CameraTransition>,
     camera_commands: Vec<(Command, Navigation, Navigation)>,
     projection: ProjectionMode,
+    projection_locked: bool,
 }
 
 impl Default for Dispatcher {
@@ -186,6 +187,7 @@ impl Default for Dispatcher {
             camera_transition: None,
             camera_commands: Vec::new(),
             projection: ProjectionMode::Perspective,
+            projection_locked: false,
         }
     }
 }
@@ -222,8 +224,14 @@ impl Dispatcher {
         self.motion.view
     }
 
+    /// The shell owns playback. Lock only the effective lens, so pausing
+    /// restores the user's choice without touching the camera or undo stack.
+    pub fn set_projection_locked(&mut self, locked: bool) {
+        self.projection_locked = locked;
+    }
+
     pub fn projection(&self) -> ProjectionMode {
-        if self.context.mode == Mode::Animate {
+        if self.projection_locked {
             ProjectionMode::Perspective
         } else {
             self.projection
@@ -231,7 +239,7 @@ impl Dispatcher {
     }
 
     pub fn set_projection(&mut self, projection: ProjectionMode) {
-        if self.context.mode != Mode::Animate {
+        if !self.projection_locked {
             self.projection = projection;
         }
     }
@@ -931,13 +939,14 @@ impl Dispatcher {
                 self.motion.view.reset();
                 self.camera_commands.push((Home, from, self.motion.view));
             }
+            Projection if self.projection_locked => {
+                return emit(owner, Action::Disabled(Projection, Disabled::OutsideScope));
+            }
             Projection => {
-                if self.context.mode != Mode::Animate {
-                    self.projection = match self.projection {
-                        ProjectionMode::Perspective => ProjectionMode::Orthographic,
-                        ProjectionMode::Orthographic => ProjectionMode::Perspective,
-                    };
-                }
+                self.projection = match self.projection {
+                    ProjectionMode::Perspective => ProjectionMode::Orthographic,
+                    ProjectionMode::Orthographic => ProjectionMode::Perspective,
+                };
             }
             Grid => self.grid = !self.grid,
             Zen => self.zen = !self.zen,

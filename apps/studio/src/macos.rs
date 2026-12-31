@@ -6,7 +6,7 @@ use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, ElementState, StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
-    keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
+    keyboard::{Key, KeyCode, KeyLocation, NamedKey, PhysicalKey},
     platform::run_on_demand::EventLoopExtRunOnDemand,
     window::WindowId,
 };
@@ -42,6 +42,7 @@ fn command_key(logical: &Key, physical: PhysicalKey) -> Option<egui::Key> {
         .or_else(|| {
             Some(match physical {
                 PhysicalKey::Code(code) => match code {
+                    KeyCode::Numpad5 | KeyCode::Digit5 => K::Num5,
                     KeyCode::KeyW => K::W,
                     KeyCode::KeyA => K::A,
                     KeyCode::KeyS => K::S,
@@ -92,21 +93,35 @@ impl Presses {
                 event: key,
                 is_synthetic: false,
                 ..
-            } => {
-                if let Some(k) = command_key(&key.logical_key, key.physical_key) {
-                    self.0.borrow_mut().keys.push((
-                        k,
-                        key.state == ElementState::Pressed,
-                        key.repeat,
-                        if k == egui::Key::Num5 {
-                            physical_keypad_five(key.physical_key)
-                        } else {
-                            key.location == winit::keyboard::KeyLocation::Numpad
-                        },
-                    ));
-                }
-            }
+            } => self.record_key(
+                &key.logical_key,
+                key.physical_key,
+                key.location,
+                key.state,
+                key.repeat,
+            ),
             _ => {}
+        }
+    }
+
+    fn record_key(
+        &self,
+        logical: &Key,
+        physical: PhysicalKey,
+        location: KeyLocation,
+        state: ElementState,
+        repeat: bool,
+    ) {
+        if let Some(key) = command_key(logical, physical) {
+            let keypad = if key == egui::Key::Num5 {
+                physical_keypad_five(physical)
+            } else {
+                location == KeyLocation::Numpad
+            };
+            self.0
+                .borrow_mut()
+                .keys
+                .push((key, state == ElementState::Pressed, repeat, keypad));
         }
     }
 
@@ -252,21 +267,126 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
 
+    use super::*;
+    use winit::platform::scancode::PhysicalKeyExtScancode;
+
+    impl super::super::Native<super::super::Studio> {
+        // winit KeyEvent has private platform data. Supply the same public
+        // fields as Desktop::window_event before egui collapses both fives.
+        #[allow(dead_code)]
+        pub(crate) fn record_five(&self, code: u32) {
+            for state in [ElementState::Pressed, ElementState::Released] {
+                self.presses.record_key(
+                    &Key::Character("5".into()),
+                    PhysicalKey::from_scancode(code),
+                    KeyLocation::Standard,
+                    state,
+                    false,
+                );
+            }
+        }
+    }
+
     #[test]
     fn physical_five_requires_keypad_code() {
-        use super::*;
+        use pensieve_studio::input::{Action, Dispatcher, Layer, LayerKind, Owner, Text};
+        use pensieve_ui::commands::Command;
+        use pensieve_viewport::ProjectionMode;
         use winit::keyboard::NativeKeyCode;
-        assert!(physical_keypad_five(PhysicalKey::Code(KeyCode::Numpad5)));
-        assert!(physical_keypad_five(PhysicalKey::Unidentified(
-            NativeKeyCode::MacOS(0x57)
-        )));
-        assert!(!physical_keypad_five(PhysicalKey::Code(KeyCode::Digit5)));
-        assert!(!physical_keypad_five(PhysicalKey::Unidentified(
-            NativeKeyCode::MacOS(0x17)
-        )));
-        assert!(!physical_keypad_five(PhysicalKey::Unidentified(
-            NativeKeyCode::Unidentified
-        )));
+        let pad = PhysicalKey::from_scancode(0x57);
+        let main = PhysicalKey::from_scancode(0x17);
+        assert_eq!(pad, PhysicalKey::Code(KeyCode::Numpad5));
+        assert_eq!(main, PhysicalKey::Code(KeyCode::Digit5));
+        let native = |n| PhysicalKey::Unidentified(NativeKeyCode::MacOS(n));
+        let unknown = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
+        let popup = egui::Id::new("popup");
+        for (case, physical, owner, command) in [
+            ("0x57", pad, Owner::Command, Some(Command::Projection)),
+            ("fallback", pad, Owner::Command, Some(Command::Projection)),
+            (
+                "native-0x57",
+                native(0x57),
+                Owner::Command,
+                Some(Command::Projection),
+            ),
+            ("0x17", main, Owner::Command, Some(Command::Animate)),
+            (
+                "native-0x17",
+                native(0x17),
+                Owner::Command,
+                Some(Command::Animate),
+            ),
+            ("unknown", unknown, Owner::Command, Some(Command::Animate)),
+            ("missing", unknown, Owner::Command, Some(Command::Animate)),
+            ("text", pad, Owner::Text(Text::Numeric), None),
+            ("ime", pad, Owner::Ime, None),
+            ("modal", pad, Owner::Layer(popup), None),
+            ("popup", pad, Owner::Widget, None),
+            ("repeat", pad, Owner::Suppressed, None),
+        ] {
+            let presses = Presses::default();
+            let ctx = egui::Context::default();
+            let mut d = Dispatcher::default();
+            d.context.model = true;
+            let mut raw = egui::RawInput::default();
+            match case {
+                "text" => d.text = Some(Text::Numeric),
+                "ime" => raw.events.push(egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: "五".into(),
+                    active_range_chars: None,
+                })),
+                "modal" => d.open(Layer {
+                    id: popup,
+                    kind: LayerKind::Modal,
+                    rect: egui::Rect::EVERYTHING,
+                    child: None,
+                }),
+                "popup" => egui::Popup::open_id(&ctx, popup),
+                _ => {}
+            }
+            if case != "missing" {
+                let logical = if case == "fallback" { "" } else { "5" };
+                // Even a conflicting location hint must not promote the main row.
+                let location = if physical == pad {
+                    KeyLocation::Standard
+                } else {
+                    KeyLocation::Numpad
+                };
+                presses.record_key(
+                    &Key::Character(logical.into()),
+                    physical,
+                    location,
+                    ElementState::Pressed,
+                    case == "repeat",
+                );
+            }
+            raw.events.push(egui::Event::PointerMoved(egui::Pos2::ZERO));
+            raw.events.push(egui::Event::Key {
+                key: egui::Key::Num5,
+                physical_key: matches!(physical, PhysicalKey::Code(_)).then_some(egui::Key::Num5),
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            });
+            presses.restore_in(&ctx, &mut raw);
+            raw.events
+                .retain(|e| !matches!(e, egui::Event::PointerMoved(_)));
+            d.raw_input_hook(&ctx, &mut raw);
+            let delivery = d.deliveries.last().unwrap();
+            assert_eq!(delivery.owner, owner, "{case}");
+            let routed = match &delivery.action {
+                Some(Action::Command(intent)) => Some(intent.command),
+                None => None,
+                other => panic!("{case}: {other:?}"),
+            };
+            assert_eq!(routed, command, "{case}");
+            assert_eq!(
+                d.projection() == ProjectionMode::Orthographic,
+                command == Some(Command::Projection),
+                "{case}"
+            );
+            println!("D4 native {case} physical={physical:?} owner={owner:?} command={routed:?}");
+        }
     }
 
     #[test]

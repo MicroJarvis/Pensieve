@@ -262,7 +262,7 @@ impl Hud {
         language: Language,
         fly: bool,
         projection: ProjectionMode,
-        animate: bool,
+        playing: bool,
     ) {
         if !scene_present || !viewport.is_positive() {
             self.clear();
@@ -454,7 +454,7 @@ impl Hud {
         );
         self.mode_rect = None;
         self.projection_rect = None;
-        self.ortho_disabled = animate;
+        self.ortho_disabled = playing;
         let fits = |rect: Rect| {
             viewport.shrink(6.).contains_rect(rect)
                 && [Some(axis), Some(focus), self.inspect_rect, avoid]
@@ -479,8 +479,8 @@ impl Hud {
                 (
                     lens,
                     ["hud.persp", "hud.ortho"],
-                    !animate && projection == ProjectionMode::Orthographic,
-                    animate,
+                    !playing && projection == ProjectionMode::Orthographic,
+                    playing,
                 ),
             ] {
                 painter.rect_filled(rect, 12., background);
@@ -521,7 +521,7 @@ impl Hud {
                 }
             }
         }
-        if !animate && projection == ProjectionMode::Orthographic {
+        if !playing && projection == ProjectionMode::Orthographic {
             let badge = Rect::from_min_size(
                 viewport.left_bottom() + Vec2::new(12., -36.),
                 Vec2::new(56., 24.),

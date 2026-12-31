@@ -45,9 +45,12 @@ pub(crate) use existing::setup;
 pub(crate) use self::intent::{DropTarget, classify_drop, unsupported_drop_message};
 
 #[cfg(all(test, target_os = "macos"))]
+pub(crate) use shell::tests::Desktop;
+
+#[cfg(all(test, target_os = "macos"))]
 #[allow(dead_code)]
 pub(crate) fn scene_multiselect_metal_frames(
-    check: impl FnOnce(&mut shell::tests::Desktop, &str, &str, egui::Pos2),
+    check: impl FnOnce(&mut Desktop, &str, &str, egui::Pos2),
 ) {
     shell::tests::exercise_scene_multiselect(check);
 }
@@ -1476,6 +1479,7 @@ impl eframe::App for Studio {
                 ) {
                     dispatch.text = None;
                 }
+                dispatch.set_projection_locked(self.shell.playing());
                 dispatch.raw_input_hook(ctx, input);
                 let camera_commands = dispatch.take_camera_commands();
                 for (command, from, target) in camera_commands {
@@ -1501,7 +1505,7 @@ impl eframe::App for Studio {
                     load.cancel();
                 }
                 // Disabled egui Responses need hover positions, never the button edges.
-                if dispatch.context.mode == pensieve_ui::commands::Mode::Animate {
+                if self.shell.playing() {
                     input.events.extend(
                         hud_events
                             .into_iter()
@@ -1892,6 +1896,12 @@ impl Studio {
     }
 
     fn draw_view(&mut self, ui: &mut egui::Ui, current: &egui_wgpu::RenderState, diagnostic: bool) {
+        // The timeline button and queued commands run after the raw hook.
+        // Sample again before applying any HUD actions or submitting a frame.
+        let playing = self.shell.playing();
+        if let Some(dispatch) = &mut self.input {
+            dispatch.set_projection_locked(playing);
+        }
         let (rect, image, lease) = if let Some(mut visible) = self.viewer.visible() {
             if diagnostic {
                 let compact = ui.available_width() < 720.;
@@ -2133,15 +2143,9 @@ impl Studio {
                 // Studio workspace below remains the production HUD path.
                 self.hud.clear();
             } else {
-                let (fly, projection, animate) = self.input.as_ref().map_or(
-                    (false, pensieve_viewport::ProjectionMode::Perspective, false),
-                    |dispatch| {
-                        (
-                            dispatch.flying(),
-                            dispatch.projection(),
-                            matches!(dispatch.context.mode, pensieve_ui::commands::Mode::Animate),
-                        )
-                    },
+                let (fly, projection) = self.input.as_ref().map_or(
+                    (false, pensieve_viewport::ProjectionMode::Perspective),
+                    |dispatch| (dispatch.flying(), dispatch.projection()),
                 );
                 self.hud.show_with_projection(
                     &painter,
@@ -2155,7 +2159,7 @@ impl Studio {
                     self.preferences.language,
                     fly,
                     projection,
-                    animate,
+                    playing,
                 );
             }
             (rect, image, Some(frame))

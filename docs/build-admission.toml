@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "4bfa355ca3ab707da7ce61bdb2d7474371d18a196f9768b5310518c146409f25"
+inputs_sha256 = "73d41536336cc97bc677963694ee5089d2983df7718a234396268f0f4d9888a9"
 
 
 # UI-P1-A6 (#205), item 589. Existing native device and local fixtures only.
@@ -561,7 +561,7 @@ tests = [
 # picking, plus projection and navigation HUD arbitration.
 [ui_p1_d4]
 base_commit = "8bf752a59cde13f6cf5d330ffb504a166aecf52e"
-branch = "ui-p1-d4-orthographic-picking"
+branch = "ui-p1-d4-orthographic-picking-projection"
 spec = ["UI-P1-D4", "VP-05"]
 source_inputs = [
   "crates/pensieve-viewport/src/picking.rs",
@@ -576,6 +576,7 @@ source_inputs = [
   "crates/pensieve-ui/src/selection/click.rs",
   "apps/studio/src/macos.rs",
   "apps/studio/src/input/mod.rs",
+  "apps/studio/src/shell.rs",
   "apps/studio/src/app.rs",
   "apps/studio/tests/orthographic_picking_projection.rs",
   "docs/build-admission.toml",
@@ -601,7 +602,7 @@ metal = [
   "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
   "pensieve-studio metal (headless replacement cases)",
 ]
-projection_contract = "Local picks use the displayed camera and authored focal_y. Scene clicks and area selection share world transforms, ordering and projection with the displayed frame."
+projection_contract = "Local picks use the displayed camera and authored focal_y. Scene clicks and area selection share world transforms, ordering and projection with the displayed frame. Only active Shell playback locks the effective lens to perspective. Pause and stop restore the chosen lens. Physical macOS 0x57 selects projection and main or unknown Num5 retains mode routing."
 
 [validation.replay]
 sample = "synthetic-105"

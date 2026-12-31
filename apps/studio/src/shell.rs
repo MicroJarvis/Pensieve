@@ -92,6 +92,10 @@ const DEVELOPER: &[Entry] = &[
     (Item::Diagnostics, "menu.diagnostics"),
 ];
 impl Shell {
+    pub(super) fn playing(&self) -> bool {
+        self.playing
+    }
+
     pub(super) fn clear_open_after_discard(&mut self) {
         self.open_after_discard = None;
     }
