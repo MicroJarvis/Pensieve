@@ -128,9 +128,28 @@ impl OrthographicProjection {
     }
 
     pub fn project(self, world: DVec3) -> Result<Projection, ProjectionError> {
+        let projection = self.project_unbounded(world)?;
+        let width = f64::from(self.size[0]);
+        let height = f64::from(self.size[1]);
+        if projection.pixel.x < 0.0
+            || projection.pixel.x >= width
+            || projection.pixel.y < 0.0
+            || projection.pixel.y >= height
+        {
+            return Err(ProjectionError::OutsideImage);
+        }
+        Ok(projection)
+    }
+
+    /// Project a finite point with valid depth without restricting its center
+    /// to the image rectangle. Rasterization and picking clip the footprint.
+    pub fn project_unbounded(self, world: DVec3) -> Result<Projection, ProjectionError> {
         let camera = self.pose.view_point(world, self.clip);
         if !camera.is_finite() {
             return Err(ProjectionError::NonFinite);
+        }
+        if camera.z <= 0.0 {
+            return Err(ProjectionError::BehindCamera);
         }
         if camera.z < self.clip.near() {
             return Err(ProjectionError::BeforeNear);
@@ -143,13 +162,10 @@ impl OrthographicProjection {
         let half_width = self.half_height * width / height.max(1.0);
         let pixel = DVec2::new(
             (camera.x / half_width + 1.0) * width * 0.5,
-            (1.0 - camera.y / self.half_height) * height * 0.5,
+            (camera.y / self.half_height + 1.0) * height * 0.5,
         );
         if !pixel.is_finite() {
             return Err(ProjectionError::NonFinite);
-        }
-        if pixel.x < 0.0 || pixel.x >= width || pixel.y < 0.0 || pixel.y >= height {
-            return Err(ProjectionError::OutsideImage);
         }
         let depth = (camera.z - self.clip.near()) / (self.clip.far() - self.clip.near());
         Ok(Projection {
@@ -158,7 +174,7 @@ impl OrthographicProjection {
             pixel,
             ndc: DVec3::new(
                 pixel.x / width * 2.0 - 1.0,
-                1.0 - pixel.y / height * 2.0,
+                -camera.y / self.half_height,
                 depth,
             ),
         })
@@ -204,7 +220,7 @@ impl OrthographicProjection {
         let half_width = self.half_height * width / height.max(1.0);
         let camera = DVec3::new(
             (2.0 * pixel.x / width - 1.0) * half_width,
-            (1.0 - 2.0 * pixel.y / height) * self.half_height,
+            (2.0 * pixel.y / height - 1.0) * self.half_height,
             self.clip.near(),
         );
         let origin = self.pose.camera_to_world().transform_point3(camera);
@@ -222,7 +238,7 @@ impl OrthographicProjection {
         let half_width = self.half_height * width / height.max(1.0);
         [
             [width / (2.0 * half_width), 0.0, 0.0],
-            [0.0, -height / (2.0 * self.half_height), 0.0],
+            [0.0, height / (2.0 * self.half_height), 0.0],
         ]
     }
 }

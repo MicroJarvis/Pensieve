@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "b66d91e6389bcea48a5a1d95297c8be1ccac0c6e79fa6fd4c2c544ea18d55f1e"
+inputs_sha256 = "e8e2bb2633fafcd770af54d2f6b21ecedef639a4354ca38914140ca531642870"
 
 
 # UI-P1-B2 (#209) source inputs and real regression summary.
@@ -373,7 +373,7 @@ tests = [
 # UI-P1-D3 (#226): orthographic projection parity for viewport and Brush,
 # including the real headless Metal replacement case and CPU/GPU ledger closure.
 [ui_p1_d3]
-base_commit = "4bff5fcd3544b0d4b2ad48fd061c2e94771c20f2"
+base_commit = "6ce2e27cffc39524d80c8aabfd5133d84121a6f8"
 branch = "ui-p1-d3-orthographic-projection"
 spec = ["UI-P1-D3"]
 source_inputs = [
@@ -392,6 +392,10 @@ tests = [
   "pensieve-viewport tests::orthographic_projection_has_parallel_rays_and_constant_jacobian",
   "pensieve-viewport tests::orthographic_matrix_maps_camera_axes_and_preserves_focus_scale",
   "pensieve-viewport tests::orthographic_invalid_fov_and_focus_are_finite",
+  "pensieve-viewport tests::orthographic_signed_y_matrix_project_and_perspective_agree",
+  "pensieve-viewport tests::orthographic_rejects_nonpositive_depth_and_keeps_unbounded_centers",
+  "pensieve-viewport tests::authored_fov_y_thirty_preserves_focus_plane_pixel_scale",
+  "pensieve-viewport tests::orthographic_gaussian_covariance_keeps_principal_angle_and_yaw_shape",
   "pensieve-brush orthographic_metal::orthographic_replacement_cases_headless_metal",
 ]
 

@@ -222,10 +222,7 @@ impl BrushViewer {
             } else {
                 request.navigation().focus_distance(Some((min, max)))
             };
-            let focal = f64::from(request.size()[0].min(request.size()[1]).max(1));
-            let height = f64::from(request.size()[1].max(1));
-            let fov_y = 2.0 * (height / (2.0 * focal)).atan();
-            let ortho = OrthographicProjection::from_camera_with_fov(camera, distance, fov_y);
+            let ortho = OrthographicProjection::from_camera(camera, distance);
             let mut packed = Vec::with_capacity(order.len() * 9);
             let mut ids = Vec::with_capacity(order.len());
             for (id, source, i) in &order {
@@ -235,6 +232,8 @@ impl BrushViewer {
                     &[row],
                     camera,
                     ortho,
+                    batches[*source].instance.state.tint,
+                    batches[*source].instance.state.opacity,
                 ));
                 ids.push(*id);
             }

@@ -6,7 +6,7 @@ use pensieve_brush::BrushViewer;
 use pensieve_engine::PackedGaussians;
 use pensieve_gpu::{Gpu, Source};
 use pensieve_scene::{
-    AssetId, EditMasks,
+    AssetId, EditMasks, InstanceState,
     camera::{Camera, ClipPlanes, Intrinsics, Pose},
 };
 use pensieve_viewport::{DoubleBuffer, ModelRequest, ProjectionMode};
@@ -17,6 +17,7 @@ mod readback;
 const SIZE: [u32; 2] = [320, 200];
 const NEAR_ASSET: AssetId = AssetId(226);
 const FAR_ASSET: AssetId = AssetId(227);
+const EDGE_ASSET: AssetId = AssetId(228);
 
 fn camera() -> Camera {
     Camera {
@@ -37,8 +38,22 @@ fn camera_with_translation(z: f64) -> Camera {
 }
 
 fn publish(viewer: &mut Viewer, brush: &BrushViewer, asset: AssetId, z: f32) {
-    let radius = 0.35_f32.ln();
-    let transforms = [0.0_f32, 0.0, z, 1.0, 0.0, 0.0, 0.0, radius, radius, radius];
+    publish_at(viewer, brush, asset, 0.0, 0.0, z, 0.35);
+}
+
+fn publish_at(
+    viewer: &mut Viewer,
+    brush: &BrushViewer,
+    asset: AssetId,
+    x: f32,
+    y: f32,
+    z: f32,
+    radius: f32,
+) {
+    let log_radius = radius.ln();
+    let transforms = [
+        x, y, z, 1.0, 0.0, 0.0, 0.0, log_radius, log_radius, log_radius,
+    ];
     let source =
         PackedGaussians::from_parts(1, 1, transforms.to_vec(), vec![0.0; 3], vec![3.0_f32.ln()])
             .unwrap();
@@ -96,6 +111,25 @@ fn width(bounds: (usize, usize, usize, usize)) -> usize {
     bounds.1 - bounds.0 + 1
 }
 
+fn centroid(image: &[u8]) -> (f64, f64) {
+    let width = SIZE[0] as usize;
+    let mut weight = 0.0;
+    let mut x = 0.0;
+    let mut y = 0.0;
+    for row in 0..SIZE[1] as usize {
+        for column in 0..width {
+            let index = 3 * (row * width + column);
+            let value =
+                f64::from(image[index]) + f64::from(image[index + 1]) + f64::from(image[index + 2]);
+            weight += value;
+            x += value * column as f64;
+            y += value * row as f64;
+        }
+    }
+    assert!(weight > 0.0, "empty image");
+    (x / weight, y / weight)
+}
+
 #[test]
 fn orthographic_replacement_cases_headless_metal() {
     let adapter = pollster::block_on(Source::request(wgpu::Backends::METAL)).unwrap();
@@ -108,6 +142,7 @@ fn orthographic_replacement_cases_headless_metal() {
     let mut viewer = Viewer::new(gpu);
     publish(&mut viewer, &brush, NEAR_ASSET, 2.0);
     publish(&mut viewer, &brush, FAR_ASSET, 8.0);
+    publish_at(&mut viewer, &brush, EDGE_ASSET, 10.0, 0.0, 2.0, 1.5);
     {
         let gpu = viewer.gpu();
         let camera = camera();
@@ -125,7 +160,13 @@ fn orthographic_replacement_cases_headless_metal() {
 
         let near_ortho_camera = camera_with_translation(3.0);
         let far_ortho_camera = camera_with_translation(-3.0);
+        let tint_state = InstanceState {
+            tint: [255, 0, 0],
+            opacity: 128,
+            ..Default::default()
+        };
         let single = ModelRequest::from_camera(NEAR_ASSET, near_ortho_camera)
+            .with_instance_state(tint_state)
             .with_projection(ProjectionMode::Orthographic);
         let scene = ModelRequest::from_instances(
             viewer.project().unwrap(),
@@ -135,6 +176,7 @@ fn orthographic_replacement_cases_headless_metal() {
         )
         .unwrap()
         .with_camera(near_ortho_camera)
+        .with_instance_state(tint_state)
         .with_projection(ProjectionMode::Orthographic);
         let single_pixels = render(&brush, gpu, single);
         let scene_pixels = render(&brush, gpu, scene);
@@ -158,12 +200,33 @@ fn orthographic_replacement_cases_headless_metal() {
             "SINGLE_MULTI pixels={} max_abs={max_abs} mismatches={mismatches}",
             single_pixels.len()
         );
+        let red = single_pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|pixel| u64::from(pixel[0]))
+            .sum::<u64>();
+        let green = single_pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|pixel| u64::from(pixel[1]))
+            .sum::<u64>();
+        let blue = single_pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|pixel| u64::from(pixel[2]))
+            .sum::<u64>();
+        assert!(red > 0 && green == 0 && blue == 0, "tint was not preserved");
+        println!("INSTANCE tint=[255,0,0] opacity=128 rgb_sum={red},{green},{blue}");
 
         let near_pixels = single_pixels;
         let far_pixels = render(
             &brush,
             gpu,
             ModelRequest::from_camera(FAR_ASSET, far_ortho_camera)
+                .with_instance_state(tint_state)
                 .with_projection(ProjectionMode::Orthographic),
         );
         let near_bounds = bounds_y(&near_pixels, 0, 200);
@@ -191,10 +254,25 @@ fn orthographic_replacement_cases_headless_metal() {
             width(perspective_far)
         );
         assert!((3.0..=5.0).contains(&ratio), "perspective ratio {ratio}");
+
+        let (cx, cy) = centroid(&near_pixels);
+        assert!((cx - 160.0).abs() <= 1.0 && (cy - 100.0).abs() <= 1.0);
+        println!("ORTHOGRAPHIC centroid=({cx:.3},{cy:.3}) cpu_gpu_delta<=1px");
+
+        let edge = render(
+            &brush,
+            gpu,
+            ModelRequest::from_camera(EDGE_ASSET, near_ortho_camera)
+                .with_projection(ProjectionMode::Orthographic),
+        );
+        let edge_bounds = bounds_y(&edge, 0, 200);
+        assert_eq!(edge_bounds.1, SIZE[0] as usize - 1);
+        println!("EDGE outside-center footprint bounds={edge_bounds:?} edge_pixel_lit=true");
     }
 
     viewer.remove(pensieve_scene::SceneNodeId(3)).unwrap();
     viewer.remove(pensieve_scene::SceneNodeId(4)).unwrap();
+    viewer.remove(pensieve_scene::SceneNodeId(5)).unwrap();
     drop(brush);
     viewer.gpu().handles().wait(None).unwrap();
     viewer.collect().unwrap();

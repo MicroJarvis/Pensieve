@@ -186,6 +186,21 @@ impl ModelRequest {
         self
     }
 
+    /// Override the immutable per-instance appearance carried by this request.
+    /// Scene requests update their active instance, while authored model
+    /// requests use the same state for the single-model projection path.
+    pub fn with_instance_state(mut self, state: InstanceState) -> Self {
+        self.state = state;
+        if let (Some(scene), Some(node)) = (&mut self.scene, self.node)
+            && let Some(instance) = Arc::make_mut(scene)
+                .iter_mut()
+                .find(|item| item.node == node)
+        {
+            instance.state = state;
+        }
+        self
+    }
+
     /// Construct an immutable render request for an authored camera. Offline
     /// evaluation uses this path so the held-out view is rendered at its own
     /// calibrated pose and extent instead of being fitted to the viewport.

@@ -460,12 +460,10 @@ impl Model {
                     .navigation()
                     .focus_distance(Some((order.min, order.max)))
             };
-            let fov_y = 2.0
-                * (f64::from(request.size()[1].max(1))
-                    / (2.0 * f64::from(request.size()[0].min(request.size()[1]).max(1))))
-                .atan();
-            let ortho = OrthographicProjection::from_camera_with_fov(scene, distance, fov_y);
-            let projected = project_orthographic(parameters, &rows, scene, ortho);
+            let ortho = OrthographicProjection::from_camera(scene, distance);
+            let (_, state) = request.instance();
+            let projected =
+                project_orthographic(parameters, &rows, scene, ortho, state.tint, state.opacity);
             let owned = gpu.create_buffer(&BufferDescriptor {
                 label: Some("orthographic projections"),
                 size: projected.len() as u64 * 4,
@@ -626,9 +624,13 @@ fn project_orthographic(
     rows: &[u32],
     camera: pensieve_scene::camera::Camera,
     ortho: OrthographicProjection,
+    tint: [u8; 3],
+    instance_opacity: u8,
 ) -> Vec<f32> {
     let jacobian = ortho.jacobian();
-    let view_rotation = DMat3::from_quat(camera.pose.orientation());
+    let view_rotation = camera.pose.world_to_camera().matrix3;
+    let tint = DVec3::from_array(tint.map(|channel| f64::from(channel) / 255.0));
+    let instance_opacity = f64::from(instance_opacity) / 255.0;
     let mut result = Vec::with_capacity(rows.len() * 9);
     for &row in rows {
         let Some(point) = parameters.point(row as usize) else {
@@ -636,10 +638,11 @@ fn project_orthographic(
             continue;
         };
         let world = DVec3::from_array(point.position.map(f64::from));
-        let Ok(pixel) = ortho.project_point(world) else {
+        let Ok(projected) = ortho.project_unbounded(world) else {
             result.extend([0.0; 9]);
             continue;
         };
+        let pixel = projected.pixel;
         let q = point.rotation_wxyz;
         let rotation = DQuat::from_xyzw(
             f64::from(q[1]),
@@ -663,12 +666,17 @@ fn project_orthographic(
             continue;
         }
         let conic = [c11 / det, -c01 / det, c00 / det];
-        let opacity = 1.0 / (1.0 + (-f64::from(point.opacity_logit)).exp());
+        let opacity = (1.0 / (1.0 + (-f64::from(point.opacity_logit)).exp())) * instance_opacity;
         if !opacity.is_finite() || opacity < 1.0 / 255.0 {
             result.extend([0.0; 9]);
             continue;
         }
         let sh = point.sh.first().copied().unwrap_or([0.0; 3]);
+        let color = DVec3::new(
+            f64::from(sh[0]) * 0.282_094_8 + 0.5,
+            f64::from(sh[1]) * 0.282_094_8 + 0.5,
+            f64::from(sh[2]) * 0.282_094_8 + 0.5,
+        ) * tint;
         result.extend([
             pixel.x as f32,
             pixel.y as f32,
@@ -676,9 +684,9 @@ fn project_orthographic(
             conic[1] as f32,
             conic[2] as f32,
             opacity as f32,
-            (f64::from(sh[0]) * 0.282_094_8 + 0.5) as f32,
-            (f64::from(sh[1]) * 0.282_094_8 + 0.5) as f32,
-            (f64::from(sh[2]) * 0.282_094_8 + 0.5) as f32,
+            color.x as f32,
+            color.y as f32,
+            color.z as f32,
         ]);
     }
     result
