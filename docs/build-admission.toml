@@ -188,7 +188,6 @@ source_inputs = [
   "crates/pensieve-ui/src/i18n.rs",
   "apps/studio/src/app.rs",
   "apps/studio/src/shell.rs",
-  "apps/studio/src/shell/tests.rs",
   "apps/studio/tests/exit_workbench_guard.rs",
   "apps/studio/tests/top_menu_project_capsule.rs",
   "docs/build-admission.toml",
