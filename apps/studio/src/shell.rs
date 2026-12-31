@@ -1,9 +1,10 @@
 //! The scoped desktop and the diagnostic inspector share one Studio and
 //! draw_view. A mode change never reopens an asset or rebuilds a Viewer.
-use super::telemetry::TelemetryReadout;
 use super::{Studio, egui, egui_wgpu, photos};
+use super::{export, telemetry::TelemetryReadout};
 use egui::{Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui, vec2};
 use pensieve_studio::input::Action;
+use pensieve_ui::export::{self as wizard, Scope};
 use pensieve_ui::{
     chrome::{self, Chrome, Side, tool},
     commands::{Command, Disabled, Mode},
@@ -40,6 +41,7 @@ pub(super) enum Item {
     Import,
     Media,
     Export,
+    LegacyExport,
     Language(Language),
     Scale(u8),
     Reset,
@@ -89,6 +91,7 @@ const DEVELOPER: &[Entry] = &[
     (Item::Training, "menu.training"),
     (Item::Edit, "dock.edit_run"),
     (Item::Script, "menu.script"),
+    (Item::LegacyExport, "menu.legacy_export"),
     (Item::Diagnostics, "menu.diagnostics"),
 ];
 impl Shell {
@@ -129,6 +132,7 @@ enum Dialog {
     None,
     Import,
     Export,
+    LegacyExport,
     Commands,
     Preferences,
     Open,
@@ -198,10 +202,6 @@ impl Shell {
             .collect();
     }
 
-    pub(super) fn open_export(&mut self) {
-        self.dialog = Dialog::Export;
-    }
-
     pub(super) fn open_import(&mut self) {
         self.dialog = Dialog::Import;
     }
@@ -244,6 +244,22 @@ impl Shell {
 }
 
 impl Studio {
+    pub(super) fn open_export(&mut self, scope: Scope) {
+        if self.export_sources().scene.points == 0 || self.shell.dialog != Dialog::None {
+            return;
+        }
+        self.shell.chrome.layout.overlay = None;
+        self.shell.dialog = Dialog::Export;
+        let mut session = export::Session::default();
+        session.draft.scope = scope;
+        self.export = Some(session);
+        self.controls.cancel();
+        if let Some(dispatch) = &mut self.input {
+            dispatch.suspend();
+        }
+        self.hud.clear();
+    }
+
     pub(super) fn populated(&self) -> bool {
         self.viewer.project().is_some_and(|p| p.nodes().len() > 2)
     }
@@ -389,7 +405,7 @@ impl Studio {
                     Zen => self.shell.chrome.focus(),
                     Timeline => self.shell.chrome.toggle_drawer(Drawer::Timeline),
                     Histogram => self.shell.chrome.toggle_drawer(Drawer::Histogram),
-                    Export => self.shell.dialog = Dialog::Export,
+                    Export => self.open_export(Scope::Scene),
                     Palette => self.shell.dialog = Dialog::Commands,
                     Play if self.shell.mode == Mode::Animate => {
                         self.shell.playing = !self.shell.playing
@@ -441,7 +457,8 @@ impl Studio {
             Import if self.document.mounted.as_ref().is_some_and(|m| m.external) => {
                 Some("project.loaded")
             }
-            Export if self.viewer.preview().is_none() && self.result.is_none() => {
+            Export if self.export_sources().scene.points == 0 => Some("export.load_first"),
+            LegacyExport if self.viewer.preview().is_none() && self.result.is_none() => {
                 Some("state.empty_scene")
             }
             Info | Scale(_) | Language(_) | Preferences | Reset => None,
@@ -551,7 +568,8 @@ impl Studio {
             }),
             Info => egui::Popup::open_id(ctx, egui::Id::new("studio.project.info")),
             Import => self.shell.open_import(),
-            Export => self.shell.open_export(),
+            Export => self.open_export(Scope::Scene),
+            LegacyExport => self.shell.dialog = Dialog::LegacyExport,
             Media | Photos => self.photos = Some(Default::default()),
             Project => self.project = Some(Default::default()),
             Actions => self.actions = Some(Default::default()),
@@ -590,6 +608,13 @@ impl Studio {
             Item::Save => "⌘S",
             Item::SaveAs => "⇧⌘S",
             Item::Open => ".pensieve",
+            Item::Export => {
+                if cfg!(target_os = "macos") {
+                    "⌘E"
+                } else {
+                    "Ctrl+E"
+                }
+            }
             _ => "",
         };
         let selected = Some(item) == self.shell.highlight && reason.is_none();
@@ -834,21 +859,25 @@ impl Studio {
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            self.shell.vram.show(ui, telemetry, compact);
-            ui.add_space(4.);
+            let enabled = self.export_sources().scene.points > 0;
+            ui.scope(|ui| {
+                let widgets = &mut ui.visuals_mut().widgets;
+                widgets.inactive.weak_bg_fill = if enabled { theme::ACCENT } else { theme::MUTED };
+                widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(37, 99, 235);
+                let button = Button::new(
+                    egui::RichText::new(self.tr("export.title")).color(egui::Color32::WHITE),
+                );
+                if ui
+                    .add_enabled(enabled, button)
+                    .on_disabled_hover_text(self.tr("export.load_first"))
+                    .clicked()
+                {
+                    self.open_export(Scope::Scene);
+                }
+            });
             ui.add_enabled_ui(loaded, |ui| self.side_toggle(ui, Side::Right, compact));
-            if ui
-                .add_enabled(
-                    loaded || self.result.is_some(),
-                    Button::new(
-                        egui::RichText::new(self.tr("export.title")).color(egui::Color32::WHITE),
-                    )
-                    .fill(theme::ACCENT),
-                )
-                .clicked()
-            {
-                self.shell.dialog = Dialog::Export;
-            }
+            ui.add_space(4.);
+            self.shell.vram.show(ui, telemetry, compact);
             if self.path.is_some()
                 && !self.scene_read_only()
                 && !self.shell.busy
@@ -1320,9 +1349,48 @@ impl Studio {
         });
     }
 
+    pub(super) fn export_modal(&mut self, ctx: &egui::Context) {
+        let sources = self.export_sources();
+        let language = self.preferences.language;
+        let session = self.export.as_mut().expect("open export session");
+        let response = egui::Modal::new(egui::Id::new("studio.export")).show(ctx, |ui| {
+            if session.picking {
+                ui.disable();
+            }
+            if let Some(key) = session.warning {
+                ui.colored_label(theme::WARNING, i18n::text(key, language).unwrap());
+            }
+            wizard::wizard(ui, language, &mut session.draft, sources, export::inspect)
+        });
+        if response.inner == Some(wizard::Action::Browse) {
+            session.browse = true;
+        }
+        if response.should_close()
+            || matches!(
+                response.inner,
+                Some(wizard::Action::Confirm | wizard::Action::Cancel)
+            )
+        {
+            self.export = None;
+            self.shell.dialog = Dialog::None;
+            ctx.memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
+            // Rebuild the uncovered viewport in this frame so that egui's
+            // previous modal layer cannot swallow the next navigation press.
+            ctx.request_discard("export wizard closed");
+        }
+    }
+
     fn dialogs(&mut self, ui: &Ui) {
         let dialog = self.shell.dialog;
         if dialog == Dialog::None {
+            return;
+        }
+        if dialog == Dialog::Export {
+            self.export_modal(ui.ctx());
             return;
         }
         let response = egui::Modal::new(egui::Id::new("studio.dialog")).show(ui.ctx(), |ui| {
@@ -1381,8 +1449,8 @@ impl Studio {
                         ui.close();
                     }
                 }
-                Dialog::Export => {
-                    ui.heading(self.tr("export.title"));
+                Dialog::LegacyExport => {
+                    ui.heading(self.tr("menu.legacy_export"));
                     if self.result.is_some() {
                         if photos::summary(ui, self) {
                             self.result = None;
@@ -1446,7 +1514,7 @@ impl Studio {
                         }
                     }
                 }
-                Dialog::None => {}
+                Dialog::Export | Dialog::None => {}
             }
             if ui.button(self.tr("action.close")).clicked() {
                 ui.close();

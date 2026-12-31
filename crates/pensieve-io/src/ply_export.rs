@@ -21,6 +21,13 @@ pub const LOST_FIELDS: &str =
     "stable IDs, editing-side tables, optimizer state, densification topology history";
 pub const RESUME_FORBIDDEN: &str = "Pensieve exact training resume: forbidden";
 
+/// Brush writes eleven transform/opacity floats and one RGB triplet per SH
+/// coefficient per vertex. The variable-length header is excluded.
+pub fn estimated_bytes(points: usize, sh_count: usize) -> u64 {
+    let floats = (sh_count as u64).saturating_mul(3).saturating_add(11);
+    (points as u64).saturating_mul(floats).saturating_mul(4)
+}
+
 fn format_units_per_meter(value: f32) -> String {
     let fixed = format!("{value:.9}");
     if fixed == "0.000000000" || fixed == "-0.000000000" {

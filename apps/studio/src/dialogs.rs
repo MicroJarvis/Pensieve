@@ -133,16 +133,39 @@ pub struct Native<'a> {
 
 impl DialogPort for Native<'_> {
     fn start(&mut self, operation: Operation, completion: Completion) {
-        if let Err(reason) = self.launch(operation, completion.clone()) {
+        if let Err(reason) = self.launch(operation, completion.clone(), None) {
             completion.deliver(reason);
             self.context.request_repaint();
         }
     }
 }
 
+/// Save-only wrapper keeps existing open/folder callers unchanged.
+pub struct SaveAs<'a> {
+    pub native: Native<'a>,
+    pub file_name: &'a str,
+}
+
+impl DialogPort for SaveAs<'_> {
+    fn start(&mut self, operation: Operation, completion: Completion) {
+        if let Err(reason) = self
+            .native
+            .launch(operation, completion.clone(), Some(self.file_name))
+        {
+            completion.deliver(reason);
+            self.native.context.request_repaint();
+        }
+    }
+}
+
 impl Native<'_> {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    fn launch(&self, operation: Operation, completion: Completion) -> Result<(), Outcome> {
+    fn launch(
+        &self,
+        operation: Operation,
+        completion: Completion,
+        file_name: Option<&str>,
+    ) -> Result<(), Outcome> {
         let window = self
             .frame
             .winit_window()
@@ -159,6 +182,14 @@ impl Native<'_> {
         let mut dialog = rfd::AsyncFileDialog::new()
             .set_parent(window)
             .set_can_create_directories(false);
+        if operation == Operation::SaveFile
+            && let Some(name) = file_name
+        {
+            if name.contains('\0') {
+                return Err(Outcome::BackendUnavailable);
+            }
+            dialog = dialog.set_file_name(name);
+        }
         if operation != Operation::PickFolder
             && let Some((name, extensions)) = self.filter
         {
@@ -200,7 +231,7 @@ impl Native<'_> {
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    fn launch(&self, _: Operation, _: Completion) -> Result<(), Outcome> {
+    fn launch(&self, _: Operation, _: Completion, _: Option<&str>) -> Result<(), Outcome> {
         Err(Outcome::BackendUnavailable)
     }
 }

@@ -393,14 +393,119 @@ entries![
     ),
     (
         "export.contract_notice",
-        "PLY/SOG 为交付交换格式，不含稳定点 ID 与优化器动量；需断点续训请保存 `.pensieve` 工程。",
-        "PLY/SOG are delivery formats without stable point IDs or optimizer state. Save a `.pensieve` project to resume training."
+        "PLY/SOG 为交付交换格式，不含稳定点 ID 与优化器动量，不可用于精确断点续训。需续训请保存 .pensieve 工程。",
+        "PLY/SOG are delivery and interchange formats. They omit stable point IDs and optimizer momentum and cannot resume training exactly from a checkpoint. Save a .pensieve project to resume training."
     ),
     ("export.title", "导出", "Export"),
-    ("export.ply", "标准二进制 PLY", "Binary PLY"),
-    ("export.sog", "SOG 模型", "SOG Model"),
-    ("export.start", "开始导出", "Start Export"),
-    ("export.cancel", "取消导出", "Cancel Export"),
+    ("export.wizard", "导出 3DGS 模型", "Export 3DGS model"),
+    (
+        "export.load_first",
+        "请先加载或训练模型后再导出",
+        "Load or train a model before exporting."
+    ),
+    ("export.format", "模型格式", "Model format"),
+    ("export.ply", "标准二进制 PLY", "Standard binary PLY"),
+    ("export.sog", "SOG 模型", "SOG model"),
+    (
+        "export.v3_hint",
+        "推荐 · 超压缩单文件",
+        "Recommended · Ultra-compressed single file"
+    ),
+    (
+        "export.v2_hint",
+        "旧版引擎兼容 · 最高 SH3",
+        "Legacy engines · Up to SH3"
+    ),
+    (
+        "export.ply_hint",
+        "通用 DCC / 归档",
+        "DCC interchange / archiving"
+    ),
+    ("export.units", "单位比例（每米）", "Units per meter"),
+    ("export.axis", "世界竖直轴", "World up axis"),
+    ("export.scope", "导出范围", "Export scope"),
+    ("export.scene", "合并完整场景", "Entire scene"),
+    ("export.selected", "仅导出选中模型", "Selected models only"),
+    (
+        "export.no_selection",
+        "未选中可导出的模型。",
+        "No exportable models selected."
+    ),
+    ("export.path", "目标文件", "Output file"),
+    ("export.browse", "浏览…", "Browse…"),
+    (
+        "export.estimate",
+        "估算 · {points} 个点 · {size}",
+        "Est. {points} pts · {size}"
+    ),
+    (
+        "export.extension",
+        "默认扩展名 .{ext}",
+        "Default extension .{ext}"
+    ),
+    (
+        "export.zero",
+        "输出点数为零，无法导出。",
+        "Cannot export zero points."
+    ),
+    (
+        "export.bad_axis",
+        "世界竖直轴仅支持 +Y、-Y 或 +Z。",
+        "Choose +Y, -Y or +Z as the world up axis."
+    ),
+    (
+        "export.bad_units",
+        "单位比例必须为有限正数。",
+        "Units per meter must be finite and positive."
+    ),
+    (
+        "export.empty_path",
+        "请选择目标文件。",
+        "Choose an output file."
+    ),
+    (
+        "export.bad_extension",
+        "文件扩展名与所选格式不匹配。",
+        "The file extension does not match the format."
+    ),
+    (
+        "export.parent_missing",
+        "目标父目录不存在或不是目录。",
+        "The output folder is missing or is not a directory."
+    ),
+    (
+        "export.not_writable",
+        "目标目录或文件不可写。",
+        "The output folder or file is not writable."
+    ),
+    (
+        "export.v2_sh4",
+        "SOG v2 最高支持 SH3，不支持无损保留 SH4。请切换至 SOG v3 或 PLY。",
+        "SOG v2 supports up to SH3 and cannot retain SH4 without loss. Choose SOG v3 or PLY."
+    ),
+    (
+        "export.v2_limit",
+        "点数超出 SOG v2 上限。请切换至 SOG v3 或 PLY。",
+        "Too many points for SOG v2. Choose SOG v3 or PLY."
+    ),
+    (
+        "export.v3_limit",
+        "点数超出 SOG v3 上限。请选择 PLY。",
+        "Too many points for SOG v3. Choose PLY."
+    ),
+    (
+        "export.bad_sh",
+        "不支持此球谐系数数量。",
+        "Unsupported spherical harmonic coefficient count."
+    ),
+    (
+        "export.draft_only",
+        "体积估算不含文件头，实际压缩率取决于内容。确认草稿不会写入文件。",
+        "Size excludes headers and varies with compression. Confirming this draft will not write a file."
+    ),
+    ("export.start", "确认草稿", "Confirm draft"),
+    ("export.cancel", "取消", "Cancel"),
+    ("menu.legacy_export", "旧版直接导出", "Legacy direct export"),
     ("state.loading", "正在加载…", "Loading…"),
     ("state.ready", "就绪", "Ready"),
     ("state.paused", "已暂停", "Paused"),

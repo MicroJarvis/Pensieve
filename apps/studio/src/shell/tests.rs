@@ -57,12 +57,12 @@ pub(crate) struct Desktop {
     pub(crate) ctx: egui::Context,
     pub(crate) native: Native<Studio>,
     frame: eframe::Frame,
-    size: egui::Vec2,
+    pub(crate) size: egui::Vec2,
     dpi: f32,
     zoom: f32,
-    labels: Vec<(String, Pos2)>,
+    pub(crate) labels: Vec<(String, Pos2)>,
     runs: Vec<(String, TextRuns)>,
-    fills: Vec<(Rect, egui::Color32)>,
+    pub(crate) fills: Vec<(Rect, egui::Color32)>,
     pub(crate) copied: Option<String>,
     pub(crate) dots: Vec<(Pos2, egui::Color32)>,
     drop: Option<Arc<File>>,
@@ -435,7 +435,12 @@ impl Desktop {
                 .to_vec(),
         );
     }
-    fn tool(&mut self, label: &str) {
+    pub(crate) fn drop_model(&mut self, path: PathBuf) {
+        self.drop = Some(Arc::new(File(path)));
+        wait_for_load(self);
+        self.draw(vec![]);
+    }
+    pub(crate) fn tool(&mut self, label: &str) {
         let rect = self
             .ctx
             .read_response(Id::new(("studio.tool", label)))
@@ -604,6 +609,11 @@ impl Desktop {
         self.draw(vec![]);
         self.press(Key::Tab, false);
         assert!(!self.shell().chrome.focused());
+        self.label("Export 3DGS model");
+        self.click(self.label("Close"));
+        self.draw(vec![]);
+        self.top_item("Legacy direct export");
+        self.draw(vec![]);
         let ply = root.join("export.ply");
         let sog = root.join("export.sog");
         self.native.app.save_as = ply.display().to_string();

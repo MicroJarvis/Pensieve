@@ -46,6 +46,46 @@ pub enum SogVersion {
     V3,
 }
 impl SogVersion {
+    /// Only higher-order SH uses per-point palette labels (16 bits in v2).
+    pub const fn point_limit(self, sh_count: usize) -> usize {
+        match self {
+            Self::V2 if sh_count > 1 => 65_536,
+            _ => MAX_COUNT,
+        }
+    }
+
+    /// Return the encoder's SH degree without allocating or reading point data.
+    pub fn validate_shape(self, n: usize, sh_count: usize) -> Result<u32, SogError> {
+        if n == 0 || n > MAX_COUNT {
+            return Err(SogError::CountOutOfRange);
+        }
+        let bands = match sh_count {
+            1 => 0,
+            4 => 1,
+            9 => 2,
+            16 => 3,
+            25 if self == Self::V3 => 4,
+            k => return Err(SogError::UnsupportedShCount(k)),
+        };
+        if n > self.point_limit(sh_count) {
+            return Err(SogError::CountOutOfRange);
+        }
+        Ok(bands)
+    }
+
+    /// Approximate payload before entropy coding. Five base textures, RGB
+    /// quantized SH and an optional two/three-byte centroid label. ZIP, JSON,
+    /// padding and WebP compression are data-dependent.
+    pub fn estimated_bytes(self, n: usize, sh_count: usize) -> u64 {
+        let label = match (sh_count, self) {
+            (0 | 1, _) => 0,
+            (_, Self::V2) => 2,
+            (_, Self::V3) => 3,
+        };
+        let rest = (sh_count.saturating_sub(1) as u64).saturating_mul(3);
+        (n as u64).saturating_mul(rest.saturating_add(20 + label))
+    }
+
     pub const fn number(self) -> u32 {
         match self {
             Self::V2 => 2,
@@ -899,20 +939,7 @@ fn sigmoid(value: f32) -> f32 {
 pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u8>, SogError> {
     let version = options.version;
     let n = model.len();
-    if n == 0 || n > MAX_COUNT {
-        return Err(SogError::CountOutOfRange);
-    }
-    let bands = match model.sh_count() {
-        1 => 0,
-        4 => 1,
-        9 => 2,
-        16 => 3,
-        25 if version == SogVersion::V3 => 4,
-        k => return Err(SogError::UnsupportedShCount(k)),
-    };
-    if version == SogVersion::V2 && n > 65_536 && bands > 0 {
-        return Err(SogError::CountOutOfRange);
-    }
+    let bands = version.validate_shape(n, model.sh_count())?;
     let width = (n as f64).sqrt().ceil().max(1.0) as u32;
     let height = ((n as u32).saturating_add(width - 1)) / width;
     if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM {

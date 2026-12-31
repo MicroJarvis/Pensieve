@@ -22,6 +22,8 @@ use std::{
 
 #[path = "existing.rs"]
 mod existing;
+#[path = "export.rs"]
+pub(crate) mod export;
 #[path = "intent.rs"]
 pub mod intent;
 #[cfg(target_os = "macos")]
@@ -674,6 +676,7 @@ pub(crate) struct Studio {
     save_sog_as: String,
     sog_version: u32,
     export_status: Option<String>,
+    pub(crate) export: Option<export::Session>,
     editor: Option<pensieve_studio::editor::Workspace>,
     training: Option<training::Workspace>,
     pub(crate) input: Option<pensieve_studio::input::Dispatcher>,
@@ -754,6 +757,7 @@ impl Studio {
             save_sog_as: String::new(),
             sog_version: 3,
             export_status: None,
+            export: None,
             editor: None,
             training: None,
             input: None,
@@ -1376,6 +1380,19 @@ impl eframe::App for Studio {
                 self.request_exit(ExitIntent::CloseWindow, ctx);
             }
         }
+        if self.export.is_some() {
+            // Preserve the dispatcher's key-up and IME bookkeeping while the
+            // modal owns input. Never let underlying HUD/dock hit tests steal
+            // a text edit, dismissal click or drag.
+            input.hovered_files.clear();
+            input.dropped_files.clear();
+            self.drop_preview = None;
+            if let Some(dispatch) = &mut self.input {
+                dispatch.suspend();
+                dispatch.raw_input_hook(ctx, input);
+            }
+            return;
+        }
         // The floating import card is rendered in the foreground, but it must
         // not become a viewport navigation owner. Keep its previous-frame
         // pointer events away from the dispatcher and restore them for egui.
@@ -1539,6 +1556,9 @@ impl eframe::App for Studio {
         );
         self.poll_save(ui.ctx());
         self.poll_welcome_dialog(ui.ctx());
+        if let Some(session) = &mut self.export {
+            session.poll();
+        }
         if let Some(action) = self.exit_guard.show(
             ui.ctx(),
             self.preferences.language,
@@ -1709,6 +1729,19 @@ impl eframe::App for Studio {
             self.workspace(ui, current);
         } else {
             self.diagnostics(ui, current);
+            if self.export.is_some() {
+                self.export_modal(ui.ctx());
+            }
+        }
+        if let Some(session) = &mut self.export
+            && session.browse
+        {
+            let key = match session.draft.format {
+                pensieve_ui::export::Format::Ply => "export.ply",
+                _ => "export.sog",
+            };
+            let filter = pensieve_ui::i18n::text(key, self.preferences.language).unwrap();
+            session.launch(frame, ui.ctx(), filter);
         }
     }
 }
@@ -1958,7 +1991,9 @@ impl Studio {
                 .viewer
                 .request([1, 1])
                 .and_then(|r| r.asset())
-                .filter(|_| self.selecting && (diagnostic || !self.shell.covered()));
+                .filter(|_| {
+                    self.selecting && self.export.is_none() && (diagnostic || !self.shell.covered())
+                });
             if editing != self.active {
                 self.suspend_selection();
             }
@@ -2039,7 +2074,7 @@ impl Studio {
                     }
                 }
                 let live_navigation = if let Some(dispatch) = &mut self.input {
-                    if self.shell.covered() && !diagnostic {
+                    if self.export.is_some() || (self.shell.covered() && !diagnostic) {
                         dispatch.suspend();
                         dispatch.camera()
                     } else {
@@ -2305,7 +2340,9 @@ impl Studio {
                                 }
                                 self.targets.adopt_viewer_selection(&self.viewer);
                             }
-                            MenuAction::ExportSelected => self.shell.open_export(),
+                            MenuAction::ExportSelected => {
+                                self.open_export(pensieve_ui::export::Scope::Selected)
+                            }
                             MenuAction::ImportModel => self.shell.open_import(),
                             MenuAction::ExpandAll => self.shell.expand_all(),
                             MenuAction::CollapseAll => self.shell.collapse_all(&self.viewer),

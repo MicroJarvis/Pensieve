@@ -6,8 +6,36 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "73d41536336cc97bc677963694ee5089d2983df7718a234396268f0f4d9888a9"
+inputs_sha256 = "202bf9fe2d43b688fc82458e06ea896ef9ce43fabb157d3d731ef093e570adb1"
 
+
+# UI-P1-F1 (#230), item 606. Draft-only preflight, no publishing job.
+[ui_p1_f1]
+base_commit = "692e1ed1159787d03bce8332a9071a8ba1d22d29"
+branch = "ui-p1-f1-export-format-params-estimate"
+spec = ["TOP-12", "DLG-12", "DLG-13"]
+source_inputs = [
+  "apps/studio/src/app.rs",
+  "apps/studio/src/dialogs.rs",
+  "apps/studio/src/export.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/src/shell/tests.rs",
+  "apps/studio/tests/export_draft_preflight.rs",
+  "crates/pensieve-io/src/ply_export.rs",
+  "crates/pensieve-io/src/sog.rs",
+  "crates/pensieve-ui/src/export.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio export_draft_preflight::ply_parameters_and_read_only_destination_preflight",
+  "pensieve-studio export_draft_preflight::codec_limits_sh4_and_estimates_follow_scope",
+  "pensieve-studio export_draft_preflight::picker_aligns_only_selected_paths",
+  "pensieve-studio export_draft_preflight::export_draft_native_metal_frames",
+  "pensieve-studio app::shell::fixed_layout_mode_shell_metal",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
+]
 
 # UI-P1-A6 (#205), item 589. Existing native device and local fixtures only.
 [ui_p1_a6]
@@ -240,9 +268,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "bc013d7ab97de99f8342d26cefce49802810a2deff2ab14a7dff3e6616a90aa2"
-test = "bc013d7ab97de99f8342d26cefce49802810a2deff2ab14a7dff3e6616a90aa2"
-clippy = "bc013d7ab97de99f8342d26cefce49802810a2deff2ab14a7dff3e6616a90aa2"
+all = "8f49bbff891279d36171370f57cc2e32f4d287d3528c3f4bcbef7ef3532b4e47"
+test = "8f49bbff891279d36171370f57cc2e32f4d287d3528c3f4bcbef7ef3532b4e47"
+clippy = "8f49bbff891279d36171370f57cc2e32f4d287d3528c3f4bcbef7ef3532b4e47"
 
 
 [code]
@@ -369,9 +397,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "fea9a5071792a2543aa1a69ff43202a996f10c7adaae8f2916767eae88f491a1"
-test = "fea9a5071792a2543aa1a69ff43202a996f10c7adaae8f2916767eae88f491a1"
-clippy = "fea9a5071792a2543aa1a69ff43202a996f10c7adaae8f2916767eae88f491a1"
+all = "7448bfec39b5208115f43cf817ff95fea68aa397665b06bc75af0923205b9cf1"
+test = "7448bfec39b5208115f43cf817ff95fea68aa397665b06bc75af0923205b9cf1"
+clippy = "7448bfec39b5208115f43cf817ff95fea68aa397665b06bc75af0923205b9cf1"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.
