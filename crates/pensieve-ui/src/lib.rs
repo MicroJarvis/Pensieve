@@ -96,6 +96,7 @@ pub mod budget;
 
 pub mod chrome;
 pub mod drawer;
+pub mod exit;
 /// Localized UI catalog shared by Studio surfaces.
 pub mod i18n;
 pub mod jobs;

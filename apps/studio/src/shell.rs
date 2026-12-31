@@ -29,7 +29,7 @@ use pensieve_ui::{
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Item {
+pub(super) enum Item {
     New,
     Open,
     Recent,
@@ -125,7 +125,6 @@ enum Dialog {
     Preferences,
     Open,
     SaveAs,
-    Discard(Item),
 }
 
 #[derive(Default)]
@@ -229,6 +228,10 @@ impl Shell {
 
     pub(super) fn covered(&self) -> bool {
         self.jobs.covered() || self.dialog != Dialog::None || self.chrome.layout.overlay.is_some()
+    }
+
+    pub(super) fn has_active_task(&self) -> bool {
+        self.busy
     }
 }
 
@@ -476,16 +479,17 @@ impl Studio {
         true
     }
 
-    pub(super) fn open_document(&mut self, path: PathBuf) {
+    pub(super) fn open_document(&mut self, path: PathBuf, ctx: &egui::Context) {
         if self.document.saving.is_some() {
             return;
         }
-        if self.needs_confirmation() {
-            self.shell.open_after_discard = Some(path);
-            self.shell.dialog = Dialog::Discard(Item::Open);
-            return;
+        self.shell.open_after_discard = Some(path);
+        if self.request_exit(pensieve_ui::exit::ExitIntent::OpenProject, ctx)
+            && self.exit_guard.pending().is_none()
+        {
+            let next = self.shell.open_after_discard.take().expect("open path");
+            self.mount_document(next);
         }
-        self.mount_document(path);
     }
 
     fn mount_document(&mut self, path: PathBuf) {
@@ -503,15 +507,7 @@ impl Studio {
         }
     }
 
-    fn needs_confirmation(&self) -> bool {
-        self.has_document()
-            && matches!(
-                self.project_status(),
-                ProjectStatus::Dirty | ProjectStatus::Failed
-            )
-    }
-
-    fn leave(&mut self, item: Item) {
+    pub(super) fn leave(&mut self, item: Item) {
         if item == Item::Open {
             if let Some(path) = self.shell.open_after_discard.take() {
                 self.mount_document(path);
@@ -532,9 +528,13 @@ impl Studio {
         match item {
             New | Welcome | Open => {
                 self.shell.open_after_discard = None;
-                if self.needs_confirmation() {
-                    self.shell.dialog = Dialog::Discard(item);
-                } else {
+                let intent = match item {
+                    New => pensieve_ui::exit::ExitIntent::NewProject,
+                    Welcome => pensieve_ui::exit::ExitIntent::Welcome,
+                    Open => pensieve_ui::exit::ExitIntent::OpenProject,
+                    _ => unreachable!(),
+                };
+                if self.request_exit(intent, ctx) && self.exit_guard.pending().is_none() {
                     self.leave(item);
                 }
             }
@@ -1355,13 +1355,6 @@ impl Studio {
                         } else {
                             self.document.failure = Some("project.save_failed");
                         }
-                        ui.close();
-                    }
-                }
-                Dialog::Discard(item) => {
-                    ui.label(self.tr("project.discard"));
-                    if ui.button(self.tr("project.discard_confirm")).clicked() {
-                        self.leave(item);
                         ui.close();
                     }
                 }

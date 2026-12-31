@@ -45,6 +45,51 @@ macro_rules! entries {
 }
 
 entries![
+    ("exit.title", "离开工作台", "Leave workbench"),
+    (
+        "exit.unsaved",
+        "当前工程有未保存改动。",
+        "This project has unsaved changes."
+    ),
+    (
+        "exit.active_task",
+        "仍有任务未完成，请选择如何处理。",
+        "A task is still running. Choose how to proceed."
+    ),
+    ("exit.save_leave", "保存并离开", "Save and leave"),
+    ("exit.discard_leave", "放弃改动并离开", "Discard and leave"),
+    ("exit.cancel", "取消", "Cancel"),
+    ("exit.save_unavailable", "保存不可用", "Save is unavailable"),
+    (
+        "exit.save_readonly",
+        "只读工程无法保存，请使用另存为。",
+        "Read-only projects cannot be saved. Use Save As."
+    ),
+    (
+        "exit.save_busy",
+        "保存正在进行中，请稍候。",
+        "A save is already in progress. Please wait."
+    ),
+    (
+        "exit.save_missing_path",
+        "工程没有可写入的磁盘路径。",
+        "The project has no writable disk path."
+    ),
+    (
+        "exit.save_failed",
+        "保存失败，工程和当前场景保持不变。",
+        "Save failed. The project and current scene were left unchanged."
+    ),
+    (
+        "exit.save_required",
+        "存在未保存改动时需要先保存。",
+        "Save is required while unsaved changes exist."
+    ),
+    (
+        "exit.task_active",
+        "任务未完成。",
+        "The task is not finished."
+    ),
     ("picker.model", "3DGS 模型", "3DGS model"),
     ("picker.project", "Pensieve 工程", "Pensieve project"),
     ("picker.video", "视频", "Video"),

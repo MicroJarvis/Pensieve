@@ -8,6 +8,7 @@ use pensieve_application::{
 use pensieve_brush::{BrushPly, BrushViewer, Preview};
 use pensieve_core::AssetId;
 use pensieve_gpu::{Gpu, Handles};
+use pensieve_ui::exit::{ExitAction, ExitIntent, GuardDecision, SaveAvailability};
 use pensieve_viewport::{DoubleBuffer, ModelRequest, ReadFrame};
 use std::collections::VecDeque;
 use std::sync::{
@@ -406,6 +407,77 @@ impl Studio {
             .or(self.document.source.as_deref())
     }
 
+    fn exit_dirty(&self) -> bool {
+        self.has_document()
+            && matches!(
+                self.project_status(),
+                ProjectStatus::Dirty | ProjectStatus::Failed
+            )
+    }
+
+    fn exit_active_task(&self) -> bool {
+        self.document.saving.is_some()
+            || self
+                .load
+                .as_ref()
+                .is_some_and(|load| load.progress().result.is_none())
+            || self.shell.has_active_task()
+            || self.training.is_some()
+            || self.photos.is_some()
+    }
+
+    fn exit_save_availability(&self) -> SaveAvailability {
+        if self.exit_active_task() {
+            return SaveAvailability::disabled("exit.task_active");
+        }
+        if self.scene_read_only() {
+            return SaveAvailability::disabled("exit.save_readonly");
+        }
+        if self.document.saving.is_some() {
+            return SaveAvailability::disabled("exit.save_busy");
+        }
+        if self.project_path().is_none() {
+            return SaveAvailability::disabled("exit.save_missing_path");
+        }
+        SaveAvailability::enabled()
+    }
+
+    pub(super) fn request_exit(&mut self, intent: ExitIntent, ctx: &egui::Context) -> bool {
+        let dirty = self.exit_dirty();
+        let active = self.exit_active_task();
+        match self.exit_guard.request(intent, dirty, active) {
+            GuardDecision::Allow => true,
+            GuardDecision::Blocked(_) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.controls.cancel();
+                self.viewport.suspend();
+                true
+            }
+        }
+    }
+
+    fn perform_pending_exit(
+        &mut self,
+        pending: pensieve_ui::exit::PendingExit,
+        ctx: &egui::Context,
+    ) {
+        match pending.intent {
+            ExitIntent::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            ExitIntent::NewProject => self.leave(shell::Item::New),
+            ExitIntent::Welcome => self.leave(shell::Item::Welcome),
+            ExitIntent::OpenProject => self.leave(shell::Item::Open),
+        }
+    }
+
+    fn cancel_exit_tasks(&mut self) {
+        if let Some(load) = &self.load {
+            load.cancel();
+        }
+        self.training = None;
+        self.photos = None;
+        self.shell.busy = false;
+    }
+
     fn begin_save(&mut self, destination: Option<PathBuf>) {
         let external = self.document.mounted.as_ref().is_some_and(|m| m.external);
         if self.document.saving.is_some()
@@ -491,6 +563,9 @@ impl Studio {
                 self.document.saved = Some(scene);
                 self.document.untitled = false;
                 self.input.as_mut().unwrap().context.read_only = false;
+                if let Some(pending) = self.exit_guard.take() {
+                    self.perform_pending_exit(pending, ctx);
+                }
             }
             error => {
                 if let Some(m) = &mut self.document.mounted
@@ -501,6 +576,9 @@ impl Studio {
                         .filter(|p| p.metadata() == &m.metadata)
                         .map(Arc::new);
                     m.reader = m.lease.is_none();
+                }
+                if self.exit_guard.pending().is_some() {
+                    self.exit_guard.set_error("exit.save_failed");
                 }
                 self.document.failure = Some(
                     if matches!(
@@ -548,6 +626,7 @@ pub(crate) struct Studio {
     editor: Option<pensieve_studio::editor::Workspace>,
     training: Option<training::Workspace>,
     pub(crate) input: Option<pensieve_studio::input::Dispatcher>,
+    pub(crate) exit_guard: pensieve_ui::exit::ExitGuard,
     controls: pensieve_ui::CameraControls,
     active: Option<AssetId>,
     #[cfg(test)]
@@ -623,6 +702,7 @@ impl Studio {
             editor: None,
             training: None,
             input: None,
+            exit_guard: Default::default(),
             controls: Default::default(),
             active: None,
             #[cfg(test)]
@@ -956,7 +1036,7 @@ impl Studio {
                     path.clone()
                 };
                 if self.input.is_some() && !self.shell.diagnostic {
-                    self.open_document(project_path);
+                    self.open_document(project_path, ui.ctx());
                 } else {
                     self.project = Some(pensieve_ui::project::Desktop::startup(&project_path));
                 }
@@ -1220,6 +1300,22 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.exit_guard.pending().is_some() {
+            input.events.retain(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            return;
+        }
+        if input.viewport().close_requested() {
+            self.request_exit(ExitIntent::CloseWindow, ctx);
+        }
         // The floating import card is rendered in the foreground, but it must
         // not become a viewport navigation owner. Keep its previous-frame
         // pointer events away from the dispatcher and restore them for egui.
@@ -1342,6 +1438,33 @@ impl eframe::App for Studio {
         );
         self.poll_save(ui.ctx());
         self.poll_welcome_dialog(ui.ctx());
+        if let Some(action) = self.exit_guard.show(
+            ui.ctx(),
+            self.preferences.language,
+            self.exit_save_availability(),
+        ) {
+            match action {
+                ExitAction::Cancel => self.exit_guard.clear(),
+                ExitAction::Discard => {
+                    if self.document.saving.is_some() {
+                        self.exit_guard.set_error("exit.save_busy");
+                    } else {
+                        let pending = self.exit_guard.take().expect("pending exit");
+                        self.cancel_exit_tasks();
+                        self.perform_pending_exit(pending, ui.ctx());
+                    }
+                }
+                ExitAction::Save => {
+                    if self.exit_save_availability().enabled {
+                        self.begin_save(None);
+                    }
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+        if self.exit_guard.pending().is_some() {
+            return;
+        }
         if let Some(preview) = &self.drop_preview {
             let painter = ui.ctx().layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,

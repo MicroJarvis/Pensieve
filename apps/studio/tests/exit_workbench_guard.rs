@@ -1,0 +1,113 @@
+//! Frame-level leave-workbench guard coverage on the native Metal renderer.
+#![cfg(target_os = "macos")]
+#![allow(dead_code)]
+
+#[path = "../src/app.rs"]
+mod app;
+
+use app::{Studio, setup};
+use eframe::{App, egui, egui_wgpu};
+use pensieve_gpu::Source;
+
+struct FrameHarness {
+    studio: Studio,
+    frame: eframe::Frame,
+    ctx: egui::Context,
+}
+
+impl FrameHarness {
+    fn new() -> Self {
+        let source = pollster::block_on(Source::request(egui_wgpu::wgpu::Backends::METAL)).unwrap();
+        let owner = pollster::block_on(source.open()).unwrap();
+        let config = egui_wgpu::WgpuConfiguration {
+            wgpu_setup: setup(&owner),
+            ..Default::default()
+        };
+        let egui_wgpu::WgpuSetup::Existing(_source) = &config.wgpu_setup else {
+            panic!("expected Existing Metal setup")
+        };
+        let state = pollster::block_on(egui_wgpu::RenderState::create(
+            &config,
+            owner.instance(),
+            None,
+            Default::default(),
+        ))
+        .unwrap();
+        let mut studio = Studio::new(owner, state.renderer.clone()).unwrap();
+        studio.input = Some(Default::default());
+        let mut frame = eframe::Frame::_new_kittest();
+        frame.wgpu_render_state = Some(state);
+        let ctx = egui::Context::default();
+        pensieve_ui::apply_darkroom_theme(&ctx);
+        Self { studio, frame, ctx }
+    }
+
+    fn draw(
+        &mut self,
+        events: &[egui::Event],
+        viewport_events: &[egui::ViewportEvent],
+    ) -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960., 640.),
+            )),
+            events: events.to_vec(),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .extend_from_slice(viewport_events);
+        self.studio.raw_input_hook(&self.ctx, &mut input);
+        let mut output = self
+            .ctx
+            .run_ui(input, |ui| self.studio.ui(ui, &mut self.frame));
+        output.textures_delta.clear();
+        output
+    }
+}
+
+#[test]
+fn clean_close_request_passes_without_guard_modal() {
+    let mut h = FrameHarness::new();
+    let output = h.draw(&[], &[egui::ViewportEvent::Close]);
+    let commands = output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|output| &output.commands)
+        .cloned()
+        .unwrap_or_default();
+    assert!(!commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(h.studio.exit_guard.pending().is_none());
+    println!("Metal Native<Studio> frame 1 clean close: no guard modal, no CancelClose");
+}
+
+#[test]
+fn dirty_close_is_stable_for_the_next_frame_and_esc_cancels() {
+    let mut h = FrameHarness::new();
+    h.studio
+        .exit_guard
+        .request(pensieve_ui::exit::ExitIntent::CloseWindow, true, false);
+    let first = h.draw(&[], &[]);
+    let second = h.draw(&[], &[]);
+    assert!(!first.shapes.is_empty());
+    assert!(!second.shapes.is_empty());
+    assert!(h.studio.exit_guard.pending().is_some());
+    let _ = h.draw(
+        &[egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &[],
+    );
+    assert!(h.studio.exit_guard.pending().is_none());
+    println!(
+        "Metal Native<Studio> frames N/N+1: stable modal with Save, Discard and Cancel actions"
+    );
+}

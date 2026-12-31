@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "69e1e7185f9e45f431d140cacb1c65a513ec6f5a47254095235beddd49517a92"
+inputs_sha256 = "ed2433feb84edcc078e2e86e769a1fbedf5544e59e453aadd70c8d96e9fb641f"
 
 
 # UI-P1-A6 (#205), item 589. Existing native device and local fixtures only.
@@ -177,6 +177,30 @@ tests = [
   "pensieve-ui jobs::tests::six_states_stages_delay_and_publication_race",
 ]
 
+# UI-P1-B9 (#216): unified exit-workbench guard and native Metal frame coverage.
+[ui_p1_b9]
+base_commit = "1123b1ef488bd908ff190f50ad997be51115da09"
+branch = "ui-p1-b9-exit-workbench-guard"
+spec = ["DLG-18", "TOP-02", "TOP-09"]
+source_inputs = [
+  "crates/pensieve-ui/src/exit.rs",
+  "crates/pensieve-ui/src/lib.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "apps/studio/src/app.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/src/shell/tests.rs",
+  "apps/studio/tests/exit_workbench_guard.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio exit_workbench_guard::clean_close_request_passes_without_guard_modal",
+  "pensieve-studio exit_workbench_guard::dirty_close_is_stable_for_the_next_frame_and_esc_cancels",
+  "pensieve-studio app::shell::tests::exit_guard_modal_is_stable_across_native_metal_frames",
+  "pensieve-ui exit::tests::clean_requests_pass_through_and_blocked_requests_remain_pending",
+  "pensieve-ui exit::tests::active_task_blocks_even_when_clean",
+  "pensieve-ui exit::tests::catalog_has_complete_exit_copy",
+]
+
 # UI-P1-C3 (#219): scene structure deltas, explicit sibling order, visibility
 # inheritance, and legacy scene encoding compatibility.
 [ui_p1_c3]
@@ -245,9 +269,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "d636742ab031cab5a500cbe84f3f50ca7fc6d5e4e94b42cb3ba67448e740ebd4"
-test = "d636742ab031cab5a500cbe84f3f50ca7fc6d5e4e94b42cb3ba67448e740ebd4"
-clippy = "d636742ab031cab5a500cbe84f3f50ca7fc6d5e4e94b42cb3ba67448e740ebd4"
+all = "b59da7268f5b072cba411f4085a72f23c40eb315213694a142e14d123915bd10"
+test = "b59da7268f5b072cba411f4085a72f23c40eb315213694a142e14d123915bd10"
+clippy = "b59da7268f5b072cba411f4085a72f23c40eb315213694a142e14d123915bd10"
 
 
 [code]
