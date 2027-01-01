@@ -661,7 +661,7 @@ pub(crate) struct Studio {
     pub(crate) scene_bridge: scene_bridge::SceneBridge,
     pending: VecDeque<PathBuf>,
     viewport: Viewport,
-    guides: bool,
+    pub(crate) loading_card: Option<egui::Rect>,
     selecting: bool,
     selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
     shell: shell::Shell,
@@ -716,7 +716,7 @@ pub(crate) struct Studio {
     welcome_action: Option<pensieve_ui::WelcomeAction>,
     image: egui::TextureId,
     completed: Arc<AtomicUsize>,
-    preferences: pensieve_studio::preferences::UiPreferences,
+    pub(crate) preferences: pensieve_studio::preferences::UiPreferences,
 }
 
 impl Studio {
@@ -743,7 +743,7 @@ impl Studio {
             viewer,
             pending: Default::default(),
             viewport: Default::default(),
-            guides: false,
+            loading_card: None,
             selecting: false,
             selections: Default::default(),
             shell: Default::default(),
@@ -809,7 +809,7 @@ impl Studio {
         })
     }
 
-    fn load_preferences(&mut self, path: PathBuf, ctx: &egui::Context) {
+    pub(crate) fn load_preferences(&mut self, path: PathBuf, ctx: &egui::Context) {
         use pensieve_studio::preferences::{PreferenceIssue, UiPreferences};
         let load = UiPreferences::load(&path);
         self.shell.warning = match load.issue {
@@ -819,12 +819,55 @@ impl Studio {
         };
         self.preference_file = Some(path);
         self.preferences = load.preferences;
+        self.hud.overlays = self.preferences.overlays;
+        if let Some(d) = &mut self.input {
+            d.grid = self.preferences.overlays.grid;
+        }
         self.shell.chrome.layout.widths = [
             self.preferences.left_panel_width,
             self.preferences.right_panel_width,
         ];
         ctx.set_zoom_factor(self.preferences.interface_scale);
         self.set_language(ctx, self.preferences.language);
+    }
+
+    // The raw hook runs before workspace snapshots its preferences. Persist
+    // both shortcut and card edits here, at their common change boundary.
+    fn update_overlays(&mut self, overlays: pensieve_ui::hud::Overlays) {
+        self.hud.overlays = overlays;
+        if let Some(dispatch) = &mut self.input {
+            dispatch.grid = overlays.grid;
+        }
+        if self.preferences.overlays != overlays {
+            self.preferences.overlays = overlays;
+            if let Some(path) = &self.preference_file
+                && self.preferences.save(path).is_err()
+            {
+                self.shell.warning = Some("error.preference_write");
+            }
+        }
+    }
+
+    // jobs::Panel is an anchored foreground Area created before the docks.
+    // Translate its entire egui layer (paint AND hit testing) when the final
+    // viewport becomes known, and guard the same global rect next batch.
+    fn position_loading_card(&mut self, ctx: &egui::Context, viewport: egui::Rect) {
+        let layer =
+            egui::LayerId::new(egui::Order::Foreground, egui::Id::new("jobs-floating-card"));
+        let delta = self.floating_rect().map_or(egui::Vec2::ZERO, |card| {
+            // With a short viewport (e.g. an open animation drawer), keep
+            // the popup column free, including when it opens this frame.
+            let inset = if viewport.height() < card.height() + 328.
+                && viewport.width() >= card.width() + 324.
+            {
+                244.
+            } else {
+                12.
+            };
+            viewport.right_bottom() - egui::vec2(inset, 12.) - card.right_bottom()
+        });
+        ctx.set_transform_layer(layer, egui::emath::TSTransform::from_translation(delta));
+        self.loading_card = self.floating_rect().map(|r| r.translate(delta));
     }
 
     fn set_language(&mut self, ctx: &egui::Context, language: pensieve_ui::i18n::Language) {
@@ -993,7 +1036,7 @@ impl Studio {
             && Instant::now() < *until
         {
             egui::Area::new(egui::Id::new("studio-import-toast"))
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16., 48.))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0., 152.))
                 .order(egui::Order::Foreground)
                 .interactable(false)
                 .show(ui.ctx(), |ui| {
@@ -1480,10 +1523,25 @@ impl eframe::App for Studio {
         // pointer events away from the dispatcher and restore them for egui.
         let top = self.shell.popup_rect(ctx);
         let popup_events = take_popup_events(ctx, input, &mut self.shell.popup_buttons, top);
-        let floating_events = take_floating_events(input, self.floating_rect());
+        let allow_hud = !self.shell.covered()
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.memory(|m| m.top_modal_layer().is_some())
+            && self
+                .input
+                .as_ref()
+                .is_none_or(|d| d.layers.is_empty() && d.capture.is_none());
+        if allow_hud {
+            input.events.retain(|event| !self.hud.overlay_event(event));
+            self.update_overlays(self.hud.overlays);
+        }
+        let floating_events = take_floating_events(input, self.loading_card);
         let scene_events = take_floating_events(input, self.shell.scene_rect);
         self.guard_docks(ctx, input);
-        let hud_events = take_hud_events(input, &self.hud);
+        let hud_events = if allow_hud {
+            take_hud_events(input, &self.hud)
+        } else {
+            vec![]
+        };
         self.hud
             .capture(&hud_events, input.time.unwrap_or_default());
         if !input.focused
@@ -1600,7 +1658,17 @@ impl eframe::App for Studio {
                     dispatch.text = None;
                 }
                 dispatch.set_projection_locked(self.shell.playing());
+                let layer = egui::Id::new("studio.overlays");
+                if self.hud.open() && allow_hud {
+                    dispatch.open(pensieve_studio::input::Layer {
+                        id: layer,
+                        kind: pensieve_studio::input::LayerKind::Hud,
+                        rect: egui::Rect::EVERYTHING,
+                        child: None,
+                    });
+                }
                 dispatch.raw_input_hook(ctx, input);
+                dispatch.layers.retain(|l| l.id != layer);
                 let camera_commands = dispatch.take_camera_commands();
                 for (command, from, target) in camera_commands {
                     match command {
@@ -2058,16 +2126,12 @@ impl Studio {
                 {
                     self.error = Some(e.to_string());
                 }
-                ui.checkbox(&mut self.guides, if self.input.is_some() { "Axes" } else { "Axes (G)" });
                 ui.toggle_value(&mut self.selecting, "Select").on_hover_text("Choose Click, Rectangle, Lasso, Brush, Sphere or Box. Esc or right-click cancels the stroke or world preview.");
                 ui.label("Navigation").on_hover_text(if self.input.is_some() {
                     "Left drag to orbit, middle drag to pan, scroll to zoom.\nHold right to fly with WASDQE, Shift to speed up, scroll to adjust speed. F to fit, Home to reset."
                 } else {
                     "Left drag to orbit when Select is off, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop."
                 });
-                if self.input.is_none() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::G)) {
-                    self.guides = !self.guides;
-                }
             });
                 let read_only = self.scene_read_only();
                 let actions = pensieve_ui::scene::scene_panels_with_state(
@@ -2164,6 +2228,9 @@ impl Studio {
             let rect =
                 egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32) / ppp);
             self.viewport_rect = Some(rect);
+            if !diagnostic {
+                self.position_loading_card(ui.ctx(), rect);
+            }
             // Switching between a composite view and a local selection tool
             // must not silently change the camera owner to the first instance.
             let navigation_asset = if diagnostic {
@@ -2250,25 +2317,56 @@ impl Studio {
             }
             let image = pensieve_ui::native_viewport(&frame, current);
             let painter = ui.painter().with_clip_rect(rect);
-            painter.rect_filled(rect, 0., egui::Color32::BLACK);
+            let overlays = self.preferences.overlays;
+            if diagnostic {
+                painter.rect_filled(rect, 0., egui::Color32::BLACK);
+            } else {
+                overlays.backdrop.paint(&painter, rect, 16.);
+            }
             painter.image(
                 image,
                 rect,
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                 egui::Color32::WHITE,
             );
-            if self.guides {
-                let origin = rect.left_top() + egui::vec2(20., 20.);
-                for ([x, y], color) in displayed.navigation().axes().into_iter().zip([
-                    egui::Color32::RED,
-                    egui::Color32::GREEN,
-                    egui::Color32::LIGHT_BLUE,
-                ]) {
-                    let delta = egui::vec2(x, y) * 35.;
-                    if delta.length() < 3. {
-                        painter.circle_filled(origin, 3., color);
-                    } else {
-                        painter.arrow(origin, delta, (2., color));
+            let bounds = if diagnostic {
+                Default::default()
+            } else {
+                self.focus_bounds(None)
+            };
+            if !diagnostic && (overlays.grid || overlays.axes) {
+                let frustum = if editing.is_some() {
+                    // Selection owns its own frame queue. Reconstruct from the
+                    // displayed navigation, never from a pending gesture.
+                    let (min, max) = bounds.1.unwrap_or_default();
+                    displayed
+                        .camera(min.into(), max.into())
+                        .ok()
+                        .map(pensieve_viewport::Frustum)
+                } else {
+                    self.viewport.sampled_camera
+                };
+                if let Some(view) = frustum {
+                    use egui::Color32;
+                    let colors = [
+                        Color32::from_white_alpha(55),
+                        Color32::from_rgb(210, 65, 65),
+                        Color32::from_rgb(75, 190, 105),
+                        Color32::from_rgb(80, 135, 230),
+                    ];
+                    for (i, batch) in view
+                        .guide_lines(displayed.projection(), overlays.grid, overlays.axes)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        for edge in batch {
+                            painter.line_segment(
+                                edge.map(|[x, y]| {
+                                    rect.center() + rect.size() * egui::vec2(x, -y) * 0.5
+                                }),
+                                (if i == 0 { 0.75 } else { 1.4 }, colors[i]),
+                            );
+                        }
                     }
                 }
             }
@@ -2294,8 +2392,8 @@ impl Studio {
                     rect,
                     displayed.navigation(),
                     self.viewer.preview().is_some(),
-                    self.focus_bounds(None).0.is_some(),
-                    self.floating_rect(),
+                    bounds.0.is_some(),
+                    self.loading_card,
                     inspect,
                     clean,
                     self.preferences.language,
@@ -2319,6 +2417,9 @@ impl Studio {
             self.viewport_rect = None;
             self.hud.clear();
             let canvas_rect = ui.available_rect_before_wrap();
+            if !diagnostic {
+                self.position_loading_card(ui.ctx(), canvas_rect);
+            }
             if busy {
                 ui.label(
                     pensieve_ui::i18n::text("state.loading", self.preferences.language)
@@ -2744,12 +2845,16 @@ struct Viewport {
     id: u64,
     shown: Option<Arc<ReadFrame>>,
     shown_request: Option<ModelRequest>,
+    last_camera: Option<pensieve_viewport::Frustum>,
+    sampled_camera: Option<pensieve_viewport::Frustum>,
 }
 
 impl Viewport {
     fn suspend(&mut self) {
         self.shown = None;
         self.shown_request = None;
+        self.last_camera = None;
+        self.sampled_camera = None;
         self.last = None;
         self.last_id = None;
         self.scheduler = Scheduler::default();
@@ -2784,6 +2889,7 @@ impl Viewport {
                 return Ok(None);
             };
             self.shown_request = self.last.clone();
+            self.sampled_camera = self.last_camera;
             self.shown = Some(Arc::new(frame));
         }
         let queued = self
@@ -2799,11 +2905,25 @@ impl Viewport {
                 sequence,
                 pose: pose.clone(),
             };
-            if let Err(error) = brush.render(gpu, &mut self.frames, sequence, pose.clone()) {
-                self.scheduler.complete(&work, false);
-                self.id = sequence;
-                return Err(error);
-            }
+            // Pair the actual Brush camera with the same sequence as the
+            // texture. No second scene traversal or GPU readback for guides.
+            let rendered = if pose.instances().is_some() || pose.asset().is_some() {
+                brush
+                    .render_selection(gpu, &mut self.frames, sequence, pose.clone())
+                    .map(|c| Some(pensieve_viewport::Frustum(c)))
+            } else {
+                brush
+                    .render(gpu, &mut self.frames, sequence, pose.clone())
+                    .map(|_| None)
+            };
+            self.last_camera = match rendered {
+                Ok(camera) => camera,
+                Err(error) => {
+                    self.scheduler.complete(&work, false);
+                    self.id = sequence;
+                    return Err(error);
+                }
+            };
             let previous =
                 self.shown
                     .take()

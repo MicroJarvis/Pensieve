@@ -523,7 +523,10 @@ impl Studio {
                     Play if self.shell.mode == Mode::Animate => {
                         self.shell.playing = !self.shell.playing
                     }
-                    Grid => self.guides = !self.guides,
+                    Grid => self.update_overlays(pensieve_ui::hud::Overlays {
+                        grid: !self.preferences.overlays.grid,
+                        ..self.preferences.overlays
+                    }),
                     _ => {}
                 }
                 return;
@@ -1132,8 +1135,6 @@ impl Studio {
                 {
                     self.scene_error(error);
                 }
-                let axes = self.tr("menu.axes");
-                ui.checkbox(&mut self.guides, axes);
                 if let Some(asset) = self.viewer.selected_asset() {
                     ui.strong(asset.name);
                     for (key, arg, value) in [

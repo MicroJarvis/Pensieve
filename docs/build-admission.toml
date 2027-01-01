@@ -6,8 +6,37 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "fb19caae72b036ea68a844f8d82d5e06d2a8ef7912480ae2d6a4d18bd2f90b7e"
+inputs_sha256 = "37a1c084a407ec99d3208d3467bee596ebc05d968659ea82bc37dd7c0a77d39b"
 
+
+# UI-P1-D5 (#228), item 608. Display preferences only, with the existing
+# transparent native attachment and the existing local synthetic PLY fixture.
+[ui_p1_d5]
+base_commit = "2b6a21d45873a316dc0d64791bcddb0946bf59a2"
+branch = "ui-p1-d5-overlays-backdrop-corners"
+spec = ["VP-06", "VP-08", "VP-10", "VP-11"]
+source_inputs = [
+  "apps/studio/src/app.rs",
+  "apps/studio/src/preferences.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/src/shell/tests.rs",
+  "apps/studio/tests/overlays_backdrop_layout.rs",
+  "crates/pensieve-ui/src/hud.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "crates/pensieve-viewport/src/model.rs",
+  "crates/pensieve-viewport/src/tests.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-viewport tests::guide_lines_are_independent_clipped_and_share_display_projection",
+  "pensieve-ui hud::tests::overlay_gesture_keeps_all_button_releases_and_clears_on_empty",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
+  "pensieve-studio preferences::tests::overlays_round_trip_independently_and_legacy_preferences_keep_their_language",
+  "pensieve-studio overlays_backdrop_layout::overlays_backdrop_native_metal",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+  "pensieve-studio orthographic_picking_projection::native_metal_projection_capsules_and_disabled_hover",
+  "pensieve-studio export_draft_preflight::export_draft_native_metal_frames",
+]
 
 # UI-P1-F1 (#230), item 606. Draft-only preflight, no publishing job.
 [ui_p1_f1]
@@ -299,9 +328,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "fd31897a5c49ecff5440fee27040f6c162680ceaaf25b24f14b136b5fa9330d5"
-test = "fd31897a5c49ecff5440fee27040f6c162680ceaaf25b24f14b136b5fa9330d5"
-clippy = "fd31897a5c49ecff5440fee27040f6c162680ceaaf25b24f14b136b5fa9330d5"
+all = "3054d30a02bb8bc3a602246c9677fa24a5af14a312ef7a8803b4fcf77b4d8847"
+test = "3054d30a02bb8bc3a602246c9677fa24a5af14a312ef7a8803b4fcf77b4d8847"
+clippy = "3054d30a02bb8bc3a602246c9677fa24a5af14a312ef7a8803b4fcf77b4d8847"
 
 
 [code]
@@ -428,9 +457,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "c0addebd5673db5fb7155e73f3670b363d0693a15f0898ec507498e80d0452be"
-test = "c0addebd5673db5fb7155e73f3670b363d0693a15f0898ec507498e80d0452be"
-clippy = "c0addebd5673db5fb7155e73f3670b363d0693a15f0898ec507498e80d0452be"
+all = "fb2313ba7f5910e262d90bcd9c054721e36d98ce68d031d9fef55479a989e3c9"
+test = "fb2313ba7f5910e262d90bcd9c054721e36d98ce68d031d9fef55479a989e3c9"
+clippy = "fb2313ba7f5910e262d90bcd9c054721e36d98ce68d031d9fef55479a989e3c9"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.

@@ -404,3 +404,52 @@ fn orthographic_gaussian_covariance_keeps_principal_angle_and_yaw_shape() {
     assert!((yaw_covariance.y_axis.y - expected_y).abs() < 1e-12);
     assert!(yaw_covariance.x_axis.x > yaw_covariance.y_axis.y);
 }
+
+#[test]
+fn guide_lines_are_independent_clipped_and_share_display_projection() {
+    let mut nav = Navigation::default();
+    nav.orbit(0.49, -0.37);
+    nav.pan(0.06, 0.04);
+    let camera = nav.camera([900, 600], None).unwrap();
+    let view = Frustum(camera);
+    let ortho = nav.orthographic_projection(camera, None, false);
+    for projection in [ProjectionMode::Perspective, ProjectionMode::Orthographic] {
+        let expected = |p| {
+            match projection {
+                ProjectionMode::Perspective => view.project(p),
+                ProjectionMode::Orthographic => ortho.project(p),
+            }
+            .unwrap()
+            .ndc
+            .truncate()
+        };
+        let all = view.guide_lines(projection, true, true);
+        assert!(all[0].len() > 12);
+        for (i, axis) in [DVec3::X, DVec3::Y, DVec3::Z].into_iter().enumerate() {
+            let [[a, b]] = all[i + 1][..] else {
+                panic!("missing axis {i}")
+            };
+            let [a, b] = [a, b].map(|p| DVec2::from_array(p.map(f64::from)));
+            for point in [DVec3::ZERO, axis * 0.45] {
+                let p = expected(point);
+                assert!((p - a).perp_dot(b - a).abs() < 1e-6);
+                assert!((p - a).dot(p - b) <= 0.);
+            }
+        }
+        for grid in [false, true] {
+            for axes in [false, true] {
+                let lines = view.guide_lines(projection, grid, axes);
+                assert_eq!(!lines[0].is_empty(), grid);
+                assert!(lines[1..].iter().all(|v| v.len() == usize::from(axes)));
+                assert!(
+                    lines
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .flatten()
+                        .all(|v| v.abs() <= 1.)
+                );
+            }
+        }
+    }
+}

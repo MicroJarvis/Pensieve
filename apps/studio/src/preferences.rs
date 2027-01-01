@@ -1,6 +1,9 @@
 //! UI-only preference persistence with safe defaults and path rendering.
 
-use pensieve_ui::i18n::Language;
+use pensieve_ui::{
+    hud::{Backdrop, Overlays},
+    i18n::Language,
+};
 use serde_json::{Map, Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -13,6 +16,7 @@ const MAX_PREFERENCE_BYTES: u64 = 64 * 1024;
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiPreferences {
     pub language: Language,
+    pub overlays: Overlays,
     pub interface_scale: f32,
     pub show_tooltips: bool,
     pub left_panel_width: Option<f32>,
@@ -23,6 +27,7 @@ impl Default for UiPreferences {
     fn default() -> Self {
         Self {
             language: Language::En,
+            overlays: Default::default(),
             interface_scale: 1.0,
             show_tooltips: true,
             left_panel_width: None,
@@ -167,6 +172,9 @@ impl UiPreferences {
     pub fn to_json(&self) -> Vec<u8> {
         json!({
             "language": self.language.as_str(),
+            "grid": self.overlays.grid,
+            "axes": self.overlays.axes,
+            "backdrop": self.overlays.backdrop.id(),
             "interface_scale": self.interface_scale,
             "show_tooltips": self.show_tooltips,
             "left_panel_width": self.left_panel_width,
@@ -187,7 +195,19 @@ impl UiPreferences {
         let show_tooltips = object.get("show_tooltips")?.as_bool()?;
         let left_panel_width = optional_width(object, "left_panel_width")?;
         let right_panel_width = optional_width(object, "right_panel_width")?;
+        let flag = |name: &str| object.get(name).map_or(Some(false), Value::as_bool);
+        let backdrop = match object.get("backdrop") {
+            None => Backdrop::default(),
+            Some(id) => Backdrop::ALL
+                .into_iter()
+                .find(|b| id.as_str() == Some(b.id()))?,
+        };
         Some(Self {
+            overlays: Overlays {
+                grid: flag("grid")?,
+                axes: flag("axes")?,
+                backdrop,
+            },
             language,
             interface_scale,
             show_tooltips,
@@ -279,6 +299,11 @@ mod tests {
         let path = dir.path().join("ui.json");
         let expected = UiPreferences {
             language: Language::Zh,
+            overlays: Overlays {
+                grid: true,
+                axes: false,
+                backdrop: Backdrop::Checker,
+            },
             interface_scale: 1.25,
             show_tooltips: false,
             left_panel_width: Some(320.0),
@@ -295,6 +320,36 @@ mod tests {
             UiPreferences::load(&path).preferences,
             UiPreferences::default()
         );
+    }
+
+    #[test]
+    fn overlays_round_trip_independently_and_legacy_preferences_keep_their_language() {
+        let legacy=br#"{"language":"zh-CN","interface_scale":1.25,"show_tooltips":false,"left_panel_width":260}"#;
+        let mut prefs = UiPreferences::from_json(legacy).unwrap();
+        assert_eq!(prefs.language, Language::Zh);
+        assert_eq!(prefs.left_panel_width, Some(260.));
+        assert_eq!(prefs.overlays, Overlays::default());
+        for grid in [true, false] {
+            for axes in [true, false] {
+                for backdrop in Backdrop::ALL {
+                    prefs.overlays = Overlays {
+                        grid,
+                        axes,
+                        backdrop,
+                    };
+                    assert_eq!(UiPreferences::from_json(&prefs.to_json()).unwrap(), prefs);
+                }
+            }
+        }
+        for (field, invalid) in [
+            ("grid", json!(1)),
+            ("axes", json!("true")),
+            ("backdrop", json!("unknown")),
+        ] {
+            let mut value: Value = serde_json::from_slice(legacy).unwrap();
+            value[field] = invalid;
+            assert!(UiPreferences::from_json(value.to_string().as_bytes()).is_none());
+        }
     }
 
     #[test]
