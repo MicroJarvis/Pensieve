@@ -35,7 +35,7 @@ fn model() -> PackedGaussians {
         4,
         1,
         transforms,
-        vec![0.2, -0.3, 0.4, 0.1].repeat(3),
+        [0.2, -0.3, 0.4, 0.1].repeat(3),
         vec![1.; 4],
     )
     .unwrap()
