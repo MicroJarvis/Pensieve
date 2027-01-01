@@ -118,24 +118,220 @@ impl crate::LocalTransform {
         self,
         preview: &mut pensieve_engine::PackedGaussians,
     ) -> Result<(), ModifierError> {
-        let matrix = self.matrix().as_dmat4();
-        let linear = DMat3::from_mat4(matrix);
-        for row in preview.transforms_mut().as_chunks_mut::<10>().0 {
-            let p = glam::Vec3::from_slice(row).as_dvec3();
-            let rotation = DQuat::from_array([row[4], row[5], row[6], row[3]].map(f64::from));
-            let logs = glam::Vec3::from_slice(&row[7..]).as_dvec3();
-            let factor =
-                linear * DMat3::from_quat(rotation.normalize()) * DMat3::from_diagonal(logs.exp());
-            let (axes, radii) = principal_axes(factor)?;
-            store(
-                row,
-                matrix.transform_point3(p),
-                DQuat::from_mat3(&axes).normalize(),
-                radii.map(f64::ln),
-            )?;
-        }
-        Ok(())
+        transform_matrix_preview(self.matrix(), preview)
     }
+}
+
+/// Apply an arbitrary finite scene affine to a disposable Gaussian model.
+/// The matrix is kept intact for centres and covariance, so a parent chain
+/// with non-uniform scale is not reduced to a local approximation.
+pub fn transform_matrix_preview(
+    matrix: glam::Mat4,
+    preview: &mut pensieve_engine::PackedGaussians,
+) -> Result<(), ModifierError> {
+    let matrix = matrix.as_dmat4();
+    let linear = DMat3::from_mat4(matrix);
+    for row in preview.transforms_mut().as_chunks_mut::<10>().0 {
+        let p = glam::Vec3::from_slice(row).as_dvec3();
+        let rotation = DQuat::from_array([row[4], row[5], row[6], row[3]].map(f64::from));
+        let logs = glam::Vec3::from_slice(&row[7..]).as_dvec3();
+        let factor =
+            linear * DMat3::from_quat(rotation.normalize()) * DMat3::from_diagonal(logs.exp());
+        let (axes, radii) = principal_axes(factor)?;
+        store(
+            row,
+            matrix.transform_point3(p),
+            DQuat::from_mat3(&axes).normalize(),
+            radii.map(f64::ln),
+        )?;
+    }
+    let rotation = matrix.to_scale_rotation_translation().1.normalize();
+    rotate_sh_coefficients(preview, rotation)?;
+    Ok(())
+}
+
+/// Rotate the real Brush SH basis through a proper world-space quaternion.
+/// The quadrature is exact for the degree-four basis products and is shared
+/// by every row in the model, so source assets remain immutable and one
+/// coefficient matrix is built per degree per instance.
+pub fn rotate_sh_coefficients(
+    model: &mut pensieve_engine::PackedGaussians,
+    rotation: DQuat,
+) -> Result<(), ModifierError> {
+    if model.sh_count() == 1 || !rotation.is_finite() {
+        return Ok(());
+    }
+    let rotation = rotation.normalize();
+    if rotation.abs_diff_eq(DQuat::IDENTITY, 1e-12) {
+        return Ok(());
+    }
+    let mut bands = Vec::new();
+    for degree in 1..=4 {
+        let start = degree * degree;
+        if start >= model.sh_count() {
+            break;
+        }
+        bands.push((start, (2 * degree + 1).min(model.sh_count() - start)));
+    }
+    let matrices = bands
+        .iter()
+        .map(|&(start, width)| rotation_matrix(rotation, start, width))
+        .collect::<Result<Vec<_>, _>>()?;
+    let k = model.sh_count();
+    let len = model.len();
+    let sh = model.sh_mut();
+    for row in 0..len {
+        let coefficients = &mut sh[row * k * 3..(row + 1) * k * 3];
+        for ((start, width), matrix) in bands.iter().zip(&matrices) {
+            let mut source = vec![[0.0f32; 3]; *width];
+            for column in 0..*width {
+                source[column].copy_from_slice(
+                    &coefficients[(*start + column) * 3..(*start + column + 1) * 3],
+                );
+            }
+            for target in 0..*width {
+                for channel in 0..3 {
+                    coefficients[(*start + target) * 3 + channel] = (0..*width)
+                        .map(|column| source[column][channel] * matrix[target][column] as f32)
+                        .sum();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sh_basis(direction: DVec3) -> [f64; 25] {
+    let [x, y, z] = direction.to_array();
+    let z2 = z * z;
+    let fc1 = x * x - y * y;
+    let fs1 = 2. * x * y;
+    let fc2 = x * fc1 - y * fs1;
+    let fs2 = x * fs1 + y * fc1;
+    let fc3 = x * fc2 - y * fs2;
+    let fs3 = x * fs2 + y * fc2;
+    let p6 = 0.946_174_695_757_560_1 * z2 - 0.315_391_565_252_520_05;
+    let p12 = z * (1.865_881_662_950_577 * z2 - 1.119_528_997_770_346);
+    [
+        0.282_094_791_773_878_14,
+        -0.488_602_511_902_919_9 * y,
+        0.488_602_511_902_919_9 * z,
+        -0.488_602_511_902_919_9 * x,
+        0.546_274_215_296_039_6 * fs1,
+        -1.092_548_430_592_079_2 * z * y,
+        p6,
+        -1.092_548_430_592_079_2 * z * x,
+        0.546_274_215_296_039_6 * fc1,
+        -0.590_043_589_926_643_5 * fs2,
+        1.445_305_721_320_277 * z * fs1,
+        (-2.285_228_997_322_182 * z2 + 0.457_045_799_464_436) * y,
+        p12,
+        (-2.285_228_997_322_182 * z2 + 0.457_045_799_464_436) * x,
+        1.445_305_721_320_277 * z * fc1,
+        -0.590_043_589_926_643_5 * fc2,
+        0.625_835_735_449_176_1 * fs3,
+        -1.770_130_769_779_930_4 * z * fs2,
+        (3.311_611_435_151_46 * z2 - 0.473_087_347_878_78) * fs1,
+        z * (-4.683_325_804_901_025 * z2 + 2.007_139_630_671_867) * y,
+        1.984_313_483_298_443 * z * p12 - 1.006_230_589_668_795 * p6,
+        z * (-4.683_325_804_901_025 * z2 + 2.007_139_630_671_867) * x,
+        (3.311_611_435_151_46 * z2 - 0.473_087_347_878_78) * fc1,
+        -1.770_130_769_779_930_4 * z * fc2,
+        0.625_835_735_449_176_1 * fc3,
+    ]
+}
+
+fn rotation_matrix(
+    rotation: DQuat,
+    start: usize,
+    width: usize,
+) -> Result<Vec<Vec<f64>>, ModifierError> {
+    const Z: [f64; 12] = [
+        -0.981_560_634_246_719_2,
+        -0.904_117_256_370_474_9,
+        -0.769_902_674_194_304_6,
+        -0.587_317_954_286_617_5,
+        -0.367_831_498_998_180_2,
+        -0.125_233_408_511_468_9,
+        0.125_233_408_511_468_9,
+        0.367_831_498_998_180_2,
+        0.587_317_954_286_617_5,
+        0.769_902_674_194_304_9,
+        0.904_117_256_370_474_9,
+        0.981_560_634_246_719_2,
+    ];
+    const W: [f64; 12] = [
+        0.047_175_336_386_511_83,
+        0.106_939_325_995_318_43,
+        0.160_078_328_543_346_22,
+        0.203_167_426_723_065_92,
+        0.233_492_536_538_354_8,
+        0.249_147_045_813_402_77,
+        0.249_147_045_813_402_77,
+        0.233_492_536_538_354_8,
+        0.203_167_426_723_065_92,
+        0.160_078_328_543_346_22,
+        0.106_939_325_995_318_43,
+        0.047_175_336_386_511_83,
+    ];
+    let inverse = rotation.inverse();
+    let mut gram = vec![vec![0.0; width]; width];
+    let mut right = vec![vec![0.0; width]; width];
+    for (z, weight) in Z.into_iter().zip(W) {
+        let radius = (1. - z * z).sqrt();
+        for index in 0..32 {
+            let angle = std::f64::consts::TAU * index as f64 / 32.;
+            let direction = DVec3::new(radius * angle.cos(), radius * angle.sin(), z);
+            let source = sh_basis(inverse * direction);
+            let target = sh_basis(direction);
+            let target_band = &target[start..start + width];
+            let source_band = &source[start..start + width];
+            for row in 0..width {
+                for column in 0..width {
+                    gram[row][column] += weight * target_band[row] * target_band[column];
+                    right[row][column] += weight * target_band[row] * source_band[column];
+                }
+            }
+        }
+    }
+    solve(gram, right)
+}
+
+fn solve(
+    mut left: Vec<Vec<f64>>,
+    mut right: Vec<Vec<f64>>,
+) -> Result<Vec<Vec<f64>>, ModifierError> {
+    let n = left.len();
+    for column in 0..n {
+        let pivot = (column..n)
+            .max_by(|&a, &b| left[a][column].abs().total_cmp(&left[b][column].abs()))
+            .unwrap();
+        if left[pivot][column].abs() <= f64::EPSILON {
+            return Err(ModifierError::DecompositionFailed);
+        }
+        left.swap(column, pivot);
+        right.swap(column, pivot);
+        let scale = left[column][column];
+        for item in &mut left[column][column..] {
+            *item /= scale;
+        }
+        for item in &mut right[column] {
+            *item /= scale;
+        }
+        for row in 0..n {
+            if row == column {
+                continue;
+            }
+            let factor = left[row][column];
+            for index in column..n {
+                left[row][index] -= factor * left[column][index];
+            }
+            for index in 0..n {
+                right[row][index] -= factor * right[column][index];
+            }
+        }
+    }
+    Ok(right)
 }
 
 fn store(

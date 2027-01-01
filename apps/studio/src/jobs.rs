@@ -168,6 +168,11 @@ impl Exports {
             Err(failure) => {
                 let (key, detail) = match failure {
                     Failure::Exists => ("export.exists", None),
+                    Failure::Empty => ("export.empty_output", None),
+                    Failure::TargetChanged => ("export.target_changed", None),
+                    Failure::TargetSymlink => ("export.target_symlink", None),
+                    Failure::TargetAppeared => ("export.target_appeared", None),
+                    Failure::AtomicUnsupported => ("export.atomic_unsupported", None),
                     Failure::Source => ("export.unavailable", None),
                     Failure::V2Sh4 => ("export.v2_sh4", None),
                     Failure::Extension => ("export.bad_extension", None),

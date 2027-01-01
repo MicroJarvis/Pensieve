@@ -3,6 +3,7 @@
 use super::{Studio, egui, egui_wgpu, photos};
 use super::{export, telemetry::TelemetryReadout};
 use egui::{Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui, vec2};
+use pensieve_application::export::{DestinationIdentity, Failure};
 use pensieve_gpu::Budget;
 use pensieve_studio::input::Action;
 use pensieve_ui::export::{self as wizard, Scope};
@@ -1655,10 +1656,40 @@ impl Studio {
         {
             let draft = self.export.take().unwrap().draft;
             self.shell.dialog = Dialog::None;
-            if response.inner == Some(wizard::Action::Confirm)
-                && let Some(version) = scope.single(draft.scope)
-            {
-                self.start_export(version, draft, ctx);
+            if response.inner == Some(wizard::Action::Confirm) {
+                match self.capture_export(&scope, draft.scope) {
+                    Ok((version, source)) => {
+                        match DestinationIdentity::capture(std::path::Path::new(&draft.path)) {
+                            Ok(DestinationIdentity::Missing) => {
+                                self.start_export_source(version, draft, source, None, ctx)
+                            }
+                            Ok(identity) => {
+                                self.overwrite = Some(super::PendingExport {
+                                    version,
+                                    draft,
+                                    source,
+                                    identity,
+                                });
+                                ctx.request_repaint();
+                            }
+                            Err(error) => {
+                                self.notice = Some(match error {
+                                    Failure::TargetSymlink => {
+                                        self.tr("export.target_symlink").into()
+                                    }
+                                    _ => self.tr("export.unavailable").into(),
+                                });
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.notice = Some(match error {
+                            Failure::Empty => self.tr("export.empty_output").into(),
+                            Failure::TargetSymlink => self.tr("export.target_symlink").into(),
+                            _ => self.tr("export.unavailable").into(),
+                        });
+                    }
+                }
             }
             ctx.memory_mut(|memory| {
                 if let Some(id) = memory.focused() {
@@ -1671,7 +1702,87 @@ impl Studio {
         }
     }
 
+    fn overwrite_modal(&mut self, ctx: &egui::Context) {
+        let language = self.preferences.language;
+        let Some(pending) = self.overwrite.as_ref() else {
+            return;
+        };
+        let mut action = None;
+        let response = egui::Modal::new(egui::Id::new("studio.export.overwrite")).show(ctx, |ui| {
+            ui.set_max_width(520.);
+            ui.heading(self.tr("export.overwrite_title"));
+            ui.label(self.tr("export.exists_legacy"));
+            ui.label(
+                pensieve_ui::i18n::format(
+                    "export.overwrite_detail",
+                    language,
+                    &[("identity", &pending.identity.summary())],
+                )
+                .unwrap(),
+            );
+            ui.label(&pending.draft.path);
+            ui.horizontal(|ui| {
+                if ui.button(self.tr("export.copy_details")).clicked() {
+                    let details = serde_json::json!({
+                        "source": "export",
+                        "version": pending.version,
+                        "format": match pending.draft.format {
+                            wizard::Format::Ply => "binary PLY",
+                            wizard::Format::SogV2 => "SOG v2",
+                            wizard::Format::SogV3 => "SOG v3",
+                        },
+                        "path": pending.draft.path,
+                        "reason": "export.exists",
+                    });
+                    ctx.copy_text(details.to_string());
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button(self.tr("export.overwrite_confirm")).clicked() {
+                    action = Some(true);
+                    ui.close();
+                }
+                if ui.button(self.tr("export.overwrite_cancel")).clicked() {
+                    action = Some(false);
+                    ui.close();
+                }
+                if ui.button(self.tr("action.close")).clicked() {
+                    action = Some(false);
+                    ui.close();
+                }
+            });
+        });
+        if response.should_close() {
+            if action == Some(true) {
+                if let Some(pending) = self.overwrite.take() {
+                    self.start_export_source(
+                        pending.version,
+                        pending.draft,
+                        pending.source,
+                        Some(pending.identity),
+                        ctx,
+                    );
+                }
+            } else if action == Some(false) {
+                self.overwrite = None;
+            }
+            ctx.memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
+            // The overwrite confirmation is a separate modal layer from the
+            // export wizard. Discard its old layer before the next frame so
+            // navigation can receive input immediately after the decision.
+            ctx.request_discard("export overwrite closed");
+        }
+    }
+
     fn dialogs(&mut self, ui: &Ui, frame: &eframe::Frame) {
+        if self.overwrite.is_some() {
+            self.overwrite_modal(ui.ctx());
+            return;
+        }
         let dialog = self.shell.dialog;
         if dialog == Dialog::None {
             return;

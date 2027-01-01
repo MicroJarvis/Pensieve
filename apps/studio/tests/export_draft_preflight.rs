@@ -7,12 +7,15 @@ mod app;
 use app::{
     Desktop,
     export::{Session, inspect},
+    scene_bridge::TransformSpace,
 };
 use eframe::egui::{Color32, Event, Id, ImeEvent, Key, Modifiers, PointerButton, Pos2, vec2};
+use pensieve_engine::PackedGaussians;
 use pensieve_io::{
     ply_export,
     sog::{self, SogVersion},
 };
+use pensieve_scene::{modifiers, modifiers::Transform};
 use pensieve_studio::dialogs::Outcome;
 use pensieve_ui::{
     commands::Platform,
@@ -20,7 +23,12 @@ use pensieve_ui::{
     i18n::{self, Language},
     theme,
 };
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 fn scene(points: usize, sh_count: usize) -> Sources {
     Sources {
@@ -120,6 +128,10 @@ fn codec_limits_sh4_and_estimates_follow_scope() {
             points: 65_536,
             sh_count: 16,
         },
+        current: Stats {
+            points: 17,
+            sh_count: 4,
+        },
     };
     assert_eq!(
         inspect(&draft, input).errors,
@@ -180,6 +192,14 @@ fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
 fn settle(d: &mut Desktop) {
     d.draw(vec![]);
     d.draw(vec![]);
+}
+fn wait_export(d: &mut Desktop) {
+    let started = Instant::now();
+    while d.native.app.export_active() {
+        assert!(started.elapsed() < Duration::from_secs(45));
+        d.draw(vec![]);
+    }
+    settle(d);
 }
 fn draft(d: &Desktop) -> &Draft {
     &d.native.app.export.as_ref().unwrap().draft
@@ -395,8 +415,26 @@ fn export_draft_native_metal_frames() {
         assert_eq!(draft(d), &Draft::default());
         type_path(d, &existing);
         d.click(d.label("Confirm draft"));
+        settle(d);
+        d.label("Confirm target overwrite");
+        assert_eq!(fs::read(&existing).unwrap(), b"preserve");
+        d.click(d.label("Cancel"));
+        settle(d);
         navigation_now(d);
         assert_eq!(fs::read(&existing).unwrap(), b"preserve");
+
+        shortcut(d, Platform::Mac, Modifiers::MAC_CMD);
+        settle(d);
+        assert_eq!(draft(d), &Draft::default());
+        type_path(d, &existing);
+        d.click(d.label("Confirm draft"));
+        settle(d);
+        d.label("Confirm target overwrite");
+        assert_eq!(fs::read(&existing).unwrap(), b"preserve");
+        d.click(d.label("Confirm overwrite"));
+        wait_export(d);
+        navigation_now(d);
+        assert_ne!(fs::read(&existing).unwrap(), b"preserve");
         shortcut(d, Platform::Other, Modifiers::CTRL);
         settle(d);
         type_path(d, &output);
@@ -407,15 +445,16 @@ fn export_draft_native_metal_frames() {
         settle(d);
         type_path(d, &output);
         d.click(d.label("Confirm draft"));
+        wait_export(d);
         navigation_now(d);
-        assert!(!output.exists());
+        assert!(output.exists());
         d.open_menu(d.label(&original));
         d.choose("Export selected");
         settle(d);
         assert_eq!(draft(d).scope, Scope::Selected);
         d.click(d.label("Close"));
         navigation_now(d);
-        assert!(!output.exists());
+        assert!(output.exists());
         assert_eq!(d.native.app.viewer.project(), Some(&before));
         assert_eq!(d.native.app.viewer.selected(), Some(model));
         assert_eq!(d.native.app.export_sources(), sources);
@@ -492,5 +531,161 @@ fn export_draft_native_metal_frames() {
         println!(
             "F1 PASS Native<Studio> Metal, bilingual wizard, Dispatcher arbitration, scene/selection SH4 scope, unchanged graph, history, file, mode and first-event navigation"
         );
+        f4_freeze_selected_instances(d, root);
     });
+}
+
+fn f4_freeze_selected_instances(d: &mut Desktop, root: &Path) {
+    let input = root.join("freeze.sog");
+    let source = PackedGaussians::from_parts(
+        2,
+        25,
+        [
+            0., 0., 1., 1., 0., 0., 0., -2., -2., -2., 2., -1., 0.5, 1., 0., 0., 0., -1., -1.5,
+            -2.5,
+        ]
+        .to_vec(),
+        (0..150).map(|value| (value as f32 + 1.) * 0.003).collect(),
+        vec![0.; 2],
+    )
+    .unwrap();
+    fs::write(&input, sog::encode(&source, Default::default()).unwrap()).unwrap();
+    d.drop_model(input.clone());
+    settle(d);
+
+    let first = d.native.app.viewer.preview().unwrap();
+    let version = d.native.app.viewer.target(first).unwrap().expected;
+    let second = d
+        .native
+        .app
+        .scene_bridge
+        .instantiate(&mut d.native.app.viewer, version)
+        .unwrap();
+    d.native
+        .app
+        .scene_bridge
+        .transform_many(
+            &mut d.native.app.viewer,
+            [first],
+            TransformSpace::World,
+            Transform {
+                translation: [10., 2., -3.],
+                rotation_xyzw: [0., 0., 0.38268343, 0.9238795],
+                scale: [2., 3., 4.],
+            },
+        )
+        .unwrap();
+    d.native
+        .app
+        .scene_bridge
+        .transform_many(
+            &mut d.native.app.viewer,
+            [second],
+            TransformSpace::World,
+            Transform {
+                translation: [-5., 1., 6.],
+                rotation_xyzw: [0.25881904, 0., 0., 0.9659258],
+                scale: [1.5, 2.5, 0.75],
+            },
+        )
+        .unwrap();
+    let first_world = d.native.app.viewer.world_matrix(first).unwrap();
+    let second_world = d.native.app.viewer.world_matrix(second).unwrap();
+    let base = d
+        .native
+        .app
+        .viewer
+        .resolve(version)
+        .unwrap()
+        .points()
+        .parameters()
+        .clone();
+    let first_label = format!("#{}  freeze.sog", first.0);
+    let second_label = format!("#{}  freeze.sog", second.0);
+    d.size = vec2(1440., 900.);
+    settle(d);
+    d.click(d.label("Scene"));
+    settle(d);
+    d.click(d.label(&first_label));
+    d.click_with(
+        d.label(&second_label),
+        Modifiers {
+            command: true,
+            ..Modifiers::NONE
+        },
+    );
+    settle(d);
+    let sources = d.native.app.export_sources();
+    assert_eq!(sources.scene.points, 7);
+    assert_eq!(sources.current.points, 2);
+    assert_eq!(sources.selected.points, 4);
+
+    d.native.app.mark_scene_saved();
+    let cursor = d.native.app.scene_bridge.cursor();
+    assert!(!d.native.app.exit_dirty());
+    let output = root.join("frozen-selected.sog");
+    d.click(d.label("Export"));
+    settle(d);
+    d.click(d.label("Selected models only"));
+    type_path(d, &output);
+    d.click(d.label("Confirm draft"));
+    assert_eq!(d.native.app.scene_bridge.cursor(), cursor);
+    assert!(!d.native.app.exit_dirty());
+
+    // These edits happen after capture. They must affect the live scene
+    // while leaving the in-flight export's frozen instance list intact.
+    d.native
+        .app
+        .scene_bridge
+        .set_visibility(&mut d.native.app.viewer, second, false)
+        .unwrap();
+    d.native
+        .app
+        .scene_bridge
+        .rename(&mut d.native.app.viewer, second, "renamed after export")
+        .unwrap();
+    d.native
+        .app
+        .scene_bridge
+        .transform_many(
+            &mut d.native.app.viewer,
+            [first],
+            TransformSpace::World,
+            Transform {
+                translation: [99., 98., 97.],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(d.native.app.scene_bridge.cursor() > cursor);
+    wait_export(d);
+
+    let actual = sog::read(&output).unwrap().model;
+    assert_eq!(actual.len(), 4);
+    let mut expected_first = base.clone();
+    let mut expected_second = base.clone();
+    modifiers::transform_matrix_preview(first_world, &mut expected_first).unwrap();
+    modifiers::transform_matrix_preview(second_world, &mut expected_second).unwrap();
+    expected_first.append(&expected_second).unwrap();
+    assert_eq!(actual.len(), expected_first.len());
+    let mut expected_swapped = expected_second.clone();
+    let mut first_only = base.clone();
+    modifiers::transform_matrix_preview(first_world, &mut first_only).unwrap();
+    expected_swapped.append(&first_only).unwrap();
+    let matches = |candidate: &PackedGaussians| {
+        actual
+            .transforms()
+            .iter()
+            .zip(candidate.transforms())
+            .chain(actual.sh().iter().zip(candidate.sh()))
+            .all(|(actual, expected)| (actual - expected).abs() < 1e-2)
+    };
+    assert!(matches(&expected_first) || matches(&expected_swapped));
+    println!(
+        "F4 Native<Studio> frozen selected instances points={} scene={} current={} selected={} cursor={cursor}",
+        actual.len(),
+        sources.scene.points,
+        sources.current.points,
+        sources.selected.points
+    );
 }

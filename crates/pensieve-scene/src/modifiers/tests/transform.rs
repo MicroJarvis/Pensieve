@@ -49,6 +49,76 @@ fn unpack(r: &[f32]) -> (DVec3, DMat3, DVec3, DMat3, f64) {
     (DVec3::new(a, b, c), axes, values, covariance, norm2.sqrt())
 }
 
+fn sh_basis_oracle(direction: DVec3) -> [f64; 25] {
+    let [x, y, z] = direction.to_array();
+    let z2 = z * z;
+    let fc1 = x * x - y * y;
+    let fs1 = 2. * x * y;
+    let fc2 = x * fc1 - y * fs1;
+    let fs2 = x * fs1 + y * fc1;
+    let fc3 = x * fc2 - y * fs2;
+    let fs3 = x * fs2 + y * fc2;
+    let p6 = 0.946_174_695_757_560_1 * z2 - 0.315_391_565_252_520_05;
+    let p12 = z * (1.865_881_662_950_577 * z2 - 1.119_528_997_770_346);
+    [
+        0.282_094_791_773_878_14,
+        -0.488_602_511_902_919_9 * y,
+        0.488_602_511_902_919_9 * z,
+        -0.488_602_511_902_919_9 * x,
+        0.546_274_215_296_039_6 * fs1,
+        -1.092_548_430_592_079_2 * z * y,
+        p6,
+        -1.092_548_430_592_079_2 * z * x,
+        0.546_274_215_296_039_6 * fc1,
+        -0.590_043_589_926_643_5 * fs2,
+        1.445_305_721_320_277 * z * fs1,
+        (-2.285_228_997_322_182 * z2 + 0.457_045_799_464_436) * y,
+        p12,
+        (-2.285_228_997_322_182 * z2 + 0.457_045_799_464_436) * x,
+        1.445_305_721_320_277 * z * fc1,
+        -0.590_043_589_926_643_5 * fc2,
+        0.625_835_735_449_176_1 * fs3,
+        -1.770_130_769_779_930_4 * z * fs2,
+        (3.311_611_435_151_46 * z2 - 0.473_087_347_878_78) * fs1,
+        z * (-4.683_325_804_901_025 * z2 + 2.007_139_630_671_867) * y,
+        1.984_313_483_298_443 * z * p12 - 1.006_230_589_668_795 * p6,
+        z * (-4.683_325_804_901_025 * z2 + 2.007_139_630_671_867) * x,
+        (3.311_611_435_151_46 * z2 - 0.473_087_347_878_78) * fc1,
+        -1.770_130_769_779_930_4 * z * fc2,
+        0.625_835_735_449_176_1 * fc3,
+    ]
+}
+
+#[test]
+fn world_sh_rotation_preserves_color_for_a_general_quaternion() {
+    let mut model = PackedGaussians::from_parts(
+        1,
+        25,
+        vec![0.; 10],
+        (0..75).map(|value| value as f32 * 0.013 - 0.4).collect(),
+        vec![0.],
+    )
+    .unwrap();
+    let original = model.sh().to_vec();
+    let rotation = glam::DQuat::from_rotation_z(0.73) * glam::DQuat::from_rotation_x(-0.41);
+    rotate_sh_coefficients(&mut model, rotation).unwrap();
+    for direction in [
+        DVec3::new(0.31, -0.44, 0.843).normalize(),
+        DVec3::new(-0.27, 0.59, 0.76).normalize(),
+        DVec3::new(0.88, 0.17, -0.44).normalize(),
+    ] {
+        let source_basis = sh_basis_oracle(rotation.inverse() * direction);
+        let target_basis = sh_basis_oracle(direction);
+        let source = (0..25)
+            .map(|index| source_basis[index] * f64::from(original[index * 3]))
+            .sum::<f64>();
+        let target = (0..25)
+            .map(|index| target_basis[index] * f64::from(model.sh()[index * 3]))
+            .sum::<f64>();
+        assert!((source - target).abs() < 2e-6, "{source} != {target}");
+    }
+}
+
 // Roots of the depressed cubic for a real symmetric 3x3 matrix. Recover
 // each simple eigenvector from two independent rows of C - lambda I.
 fn eigen(c: DMat3) -> (DVec3, DMat3) {

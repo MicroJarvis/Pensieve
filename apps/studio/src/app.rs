@@ -1,6 +1,7 @@
 //! Private native assembly. No RenderState, app creator or paint jobs escape.
 use eframe::{egui, egui_wgpu, wgpu};
 use pensieve_application::{
+    export::{DestinationIdentity, Source},
     loading::Load,
     scheduling::{Scheduler, Work},
     viewer::{AssetAction, AssetCard, AssetState, NodeKind, Target, Viewer},
@@ -504,6 +505,7 @@ impl Studio {
                 .is_some_and(|load| load.progress().result.is_none())
             || self.shell.has_active_task()
             || self.export_active()
+            || self.overwrite.is_some()
             || self.training.is_some()
             || self.photos.is_some()
     }
@@ -712,6 +714,13 @@ impl Studio {
     }
 }
 
+pub(crate) struct PendingExport {
+    version: pensieve_application::viewer::PointVersion,
+    draft: pensieve_ui::export::Draft,
+    source: Source,
+    identity: DestinationIdentity,
+}
+
 pub(crate) struct Studio {
     document: ProjectState,
     preference_file: Option<PathBuf>,
@@ -754,6 +763,7 @@ pub(crate) struct Studio {
     export_status: Option<&'static str>,
     leaving: Option<pensieve_ui::exit::PendingExit>,
     pub(crate) export: Option<export::Session>,
+    pub(crate) overwrite: Option<PendingExport>,
     editor: Option<pensieve_studio::editor::Workspace>,
     training: Option<training::Workspace>,
     pub(crate) input: Option<pensieve_studio::input::Dispatcher>,
@@ -848,6 +858,7 @@ impl Studio {
             export_status: None,
             leaving: None,
             export: None,
+            overwrite: None,
             editor: None,
             training: None,
             input: None,
@@ -1816,7 +1827,7 @@ impl eframe::App for Studio {
                 self.request_exit(ExitIntent::CloseWindow, ctx);
             }
         }
-        if self.export.is_some() {
+        if self.export.is_some() || self.overwrite.is_some() {
             // Preserve the dispatcher's key-up and IME bookkeeping while the
             // modal owns input. Never let underlying HUD/dock hit tests steal
             // a text edit, dismissal click or drag.
@@ -3003,7 +3014,7 @@ impl Studio {
         use pensieve_ui::scene::{MenuAction, SceneAction, menu_enabled, merge_available};
         // The tree also reads raw Enter/F2 and drag releases. A modal blocks
         // widget clicks, but those raw events still reach the background UI.
-        if self.export.is_some() {
+        if self.export.is_some() || self.overwrite.is_some() {
             return;
         }
         if tree_interacted && let Some(dispatch) = &mut self.input {
