@@ -89,11 +89,61 @@ fn menu_and_capsule_native_metal() {
         d.draw(vec![]);
         d.click(d.label("Visible"));
         d.draw(vec![]);
+        d.status("Saved", green);
+        // C5: view visibility is presentation state and must not dirty or
+        // rewrite the document. Toggling it back leaves the persisted scene
+        // intact.
+        d.click(d.label("Visible"));
+        d.draw(vec![]);
+        d.status("Saved", green);
+        let view_scene = Project::open_read_only(&path)
+            .unwrap()
+            .load_scene()
+            .unwrap()
+            .unwrap();
+        d.status("Saved", green);
+        assert!(
+            view_scene
+                .document
+                .live()
+                .scene()
+                .nodes
+                .last()
+                .unwrap()
+                .visible
+        );
+        assert_eq!(
+            Project::open_read_only(&path).unwrap().metadata().revision,
+            disk.metadata().revision
+        );
+        println!("C5 view visibility toggles remain clean and leave the persisted scene intact");
+
+        // TOP-02: real scene edits remain dirty while an earlier frozen scene
+        // is being saved. View visibility alone cannot stand in for a document
+        // mutation in this concurrency check.
+        let initial_nodes = view_scene.document.live().scene().nodes.len();
+        d.click(d.label("+ New group"));
+        d.draw(vec![]);
+        d.press(Key::Escape, false);
+        d.draw(vec![]);
         d.status("Unsaved", amber);
+        assert_eq!(
+            d.native.app.viewer.project().unwrap().nodes().len(),
+            initial_nodes + 1
+        );
+        let first_cursor = d.native.app.scene_bridge.cursor();
         d.press(Key::S, true);
         d.status("Saving…", blue);
-        // The frozen generation cannot clear a newer visibility edit.
-        d.click(d.label("Visible"));
+        d.native
+            .app
+            .scene_bridge
+            .new_group(&mut d.native.app.viewer)
+            .unwrap();
+        assert_eq!(d.native.app.scene_bridge.cursor(), first_cursor + 1);
+        assert_eq!(
+            d.native.app.viewer.project().unwrap().nodes().len(),
+            initial_nodes + 2
+        );
         d.wait_save();
         d.status("Unsaved", amber);
         let prior = Project::open_read_only(&path)
@@ -101,17 +151,24 @@ fn menu_and_capsule_native_metal() {
             .load_scene()
             .unwrap()
             .unwrap();
-        assert!(!prior.document.live().scene().nodes.last().unwrap().visible);
+        assert_eq!(prior.document.live().scene().nodes.len(), initial_nodes + 1);
         d.press(Key::S, true);
         d.status("Saving…", blue);
         d.wait_save();
         d.status("Saved", green);
-        println!(
-            "TOP-02 frozen hidden node published, newer visibility edit stayed dirty until next save"
+        let final_scene = Project::open_read_only(&path)
+            .unwrap()
+            .load_scene()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            final_scene.document.live().scene().nodes.len(),
+            initial_nodes + 2
         );
         assert!(
             Project::open_read_only(&path).unwrap().metadata().revision > disk.metadata().revision
         );
+        println!("TOP-02 frozen scene saved first group, newer group stayed dirty until next save");
         d.save_as_shortcut();
         d.enter_path(&path, "Save Project");
         d.wait_save();

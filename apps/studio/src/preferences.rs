@@ -22,7 +22,14 @@ pub struct UiPreferences {
     pub show_tooltips: bool,
     pub left_panel_width: Option<f32>,
     pub right_panel_width: Option<f32>,
+    pub recent_projects: Vec<RecentProject>,
     pub budget: Budget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentProject {
+    pub path: PathBuf,
+    pub opened_at: u64,
 }
 
 impl Default for UiPreferences {
@@ -34,6 +41,7 @@ impl Default for UiPreferences {
             show_tooltips: true,
             left_panel_width: None,
             right_panel_width: None,
+            recent_projects: Vec::new(),
             budget: Budget::Standard,
         }
     }
@@ -172,6 +180,36 @@ impl UiPreferences {
         })
     }
 
+    pub fn record_recent(&mut self, path: &Path, opened_at: u64) {
+        let path = path.to_path_buf();
+        self.recent_projects.retain(|entry| entry.path != path);
+        self.recent_projects
+            .insert(0, RecentProject { path, opened_at });
+        self.recent_projects.truncate(12);
+    }
+
+    pub fn remove_recent(&mut self, path: &Path) {
+        self.recent_projects.retain(|entry| entry.path != path);
+    }
+
+    pub fn relocate_recent(&mut self, old: &Path, new: &Path, opened_at: u64) -> bool {
+        let Some(index) = self
+            .recent_projects
+            .iter()
+            .position(|entry| entry.path == old)
+        else {
+            return false;
+        };
+        let mut entry = self.recent_projects.remove(index);
+        self.recent_projects
+            .retain(|candidate| candidate.path != new);
+        entry.path = new.to_path_buf();
+        entry.opened_at = opened_at;
+        self.recent_projects
+            .insert(index.min(self.recent_projects.len()), entry);
+        true
+    }
+
     pub fn to_json(&self) -> Vec<u8> {
         json!({
             "language": self.language.as_str(),
@@ -182,6 +220,10 @@ impl UiPreferences {
             "show_tooltips": self.show_tooltips,
             "left_panel_width": self.left_panel_width,
             "right_panel_width": self.right_panel_width,
+            "recent_projects": self.recent_projects.iter().map(|entry| json!({
+                "path": entry.path.to_string_lossy(),
+                "opened_at": entry.opened_at,
+            })).collect::<Vec<_>>(),
             "gpu_budget": self.budget.to_string(),
         })
         .to_string()
@@ -199,6 +241,22 @@ impl UiPreferences {
         let show_tooltips = object.get("show_tooltips")?.as_bool()?;
         let left_panel_width = optional_width(object, "left_panel_width")?;
         let right_panel_width = optional_width(object, "right_panel_width")?;
+        let recent_projects = object
+            .get("recent_projects")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| {
+                        let object = entry.as_object()?;
+                        Some(RecentProject {
+                            path: PathBuf::from(object.get("path")?.as_str()?),
+                            opened_at: object.get("opened_at")?.as_u64()?,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let budget = match object.get("gpu_budget").and_then(Value::as_str) {
             Some(value) => value.parse::<Budget>().ok()?,
             None => Budget::Standard,
@@ -221,6 +279,7 @@ impl UiPreferences {
             show_tooltips,
             left_panel_width,
             right_panel_width,
+            recent_projects,
             budget,
         })
     }
@@ -317,6 +376,7 @@ mod tests {
             show_tooltips: false,
             left_panel_width: Some(320.0),
             right_panel_width: None,
+            recent_projects: Vec::new(),
             budget: Budget::Standard,
         };
         expected.save(&path).unwrap();
@@ -330,6 +390,52 @@ mod tests {
             UiPreferences::load(&path).preferences,
             UiPreferences::default()
         );
+    }
+
+    #[test]
+    fn recent_projects_round_trip_relocation_and_removal_are_metadata_only() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ui.json");
+        let old = dir.path().join("old.pensieve");
+        let new = dir.path().join("new.pensieve");
+        let mut preferences = UiPreferences::default();
+        preferences.record_recent(&old, 10);
+        preferences.record_recent(&old, 20);
+        assert_eq!(preferences.recent_projects.len(), 1);
+        assert!(preferences.relocate_recent(&old, &new, 30));
+        preferences.save(&path).unwrap();
+        assert_eq!(UiPreferences::load(&path).preferences, preferences);
+        preferences.remove_recent(&new);
+        assert!(preferences.recent_projects.is_empty());
+        assert!(!old.exists() && !new.exists());
+    }
+
+    #[test]
+    fn relocation_deduplicates_an_existing_target_path() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("old.pensieve");
+        let target = dir.path().join("target.pensieve");
+        let mut preferences = UiPreferences::default();
+        preferences.record_recent(&target, 10);
+        preferences.record_recent(&old, 20);
+        assert!(preferences.relocate_recent(&old, &target, 30));
+        assert_eq!(preferences.recent_projects.len(), 1);
+        assert_eq!(preferences.recent_projects[0].path, target);
+        assert_eq!(preferences.recent_projects[0].opened_at, 30);
+    }
+
+    #[test]
+    fn old_preferences_without_recent_projects_load_with_an_empty_list() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy.json");
+        fs::write(
+            &path,
+            br#"{"language":"en-US","interface_scale":1.0,"show_tooltips":true}"#,
+        )
+        .unwrap();
+        let loaded = UiPreferences::load(&path);
+        assert_eq!(loaded.issue, None);
+        assert!(loaded.preferences.recent_projects.is_empty());
     }
 
     #[test]

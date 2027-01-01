@@ -15,7 +15,6 @@ use image::{ExtendedColorType, ImageEncoder, ImageFormat};
 use pensieve_core::Cancellation;
 use pensieve_engine::{LayoutError, PackedGaussians};
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
@@ -937,6 +936,23 @@ fn sigmoid(value: f32) -> f32 {
 /// Encode a host model as one bundled v2/v3 SOG ZIP. The bytes can be handed
 /// to another decoder without relying on Pensieve's reader.
 pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u8>, SogError> {
+    encode_with(model, options, &Cancellation::default(), |_| {})
+}
+
+fn check_cancel(cancel: &Cancellation) -> Result<(), SogError> {
+    cancel.check().map_err(|_| SogError::Cancelled)
+}
+
+/// Report encoding milestones separately from writing the ZIP to disk.
+/// The lossless WebP library takes one image at a time. Check on both sides
+/// of each call, and in batches inside every long host-side pass.
+pub fn encode_with(
+    model: &PackedGaussians,
+    options: SogWriteOptions,
+    cancel: &Cancellation,
+    mut progress: impl FnMut(u8),
+) -> Result<Vec<u8>, SogError> {
+    check_cancel(cancel)?;
     let version = options.version;
     let n = model.len();
     let bands = version.validate_shape(n, model.sh_count())?;
@@ -950,11 +966,20 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
     let mut rotations = Vec::with_capacity(n * 4);
     let mut dc = Vec::with_capacity(n * 3);
     let mut opacity = Vec::with_capacity(n);
+    let mut mins = [f64::INFINITY; 3];
+    let mut maxs = [f64::NEG_INFINITY; 3];
     for i in 0..n {
+        if i % 4096 == 0 {
+            check_cancel(cancel)?;
+            progress((i * 15 / n) as u8);
+        }
         let row = &model.transforms()[i * 10..(i + 1) * 10];
         for (axis, &value) in row[..3].iter().enumerate() {
             check_position(value, axis)?;
-            positions.push(symmetric_log(value));
+            let position = symmetric_log(value);
+            positions.push(position);
+            mins[axis] = mins[axis].min(position);
+            maxs[axis] = maxs[axis].max(position);
         }
         let q = normalize_quaternion(&row[3..7]).ok_or(SogError::InvalidValue {
             field: "rotation",
@@ -985,39 +1010,8 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
         opacity.push(sigmoid(logit));
     }
     let mut assets = Vec::new();
-    let mins = [
-        positions
-            .iter()
-            .step_by(3)
-            .fold(f64::INFINITY, |a, &b| a.min(b)),
-        positions
-            .iter()
-            .skip(1)
-            .step_by(3)
-            .fold(f64::INFINITY, |a, &b| a.min(b)),
-        positions
-            .iter()
-            .skip(2)
-            .step_by(3)
-            .fold(f64::INFINITY, |a, &b| a.min(b)),
-    ];
-    let maxs = [
-        positions
-            .iter()
-            .step_by(3)
-            .fold(f64::NEG_INFINITY, |a, &b| a.max(b)),
-        positions
-            .iter()
-            .skip(1)
-            .step_by(3)
-            .fold(f64::NEG_INFINITY, |a, &b| a.max(b)),
-        positions
-            .iter()
-            .skip(2)
-            .step_by(3)
-            .fold(f64::NEG_INFINITY, |a, &b| a.max(b)),
-    ];
-    let means_l = encode_rgba(width, height, |i| {
+    progress(15);
+    let means_l = encode_rgba(cancel, width, height, |i| {
         if i >= n {
             return [0, 0, 0, 255];
         }
@@ -1034,7 +1028,8 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
         p[3] = 255;
         p
     })?;
-    let means_u = encode_rgba(width, height, |i| {
+    progress(22);
+    let means_u = encode_rgba(cancel, width, height, |i| {
         if i >= n {
             return [0, 0, 0, 255];
         }
@@ -1051,12 +1046,10 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
         p[3] = 255;
         p
     })?;
-    let scale_codebook = make_codebook(&scales)?;
-    let scale_indices = scales
-        .iter()
-        .map(|v| nearest_index(&scale_codebook, *v))
-        .collect::<Vec<_>>();
-    let scales_webp = encode_rgba(width, height, |i| {
+    progress(30);
+    let scale_codebook = make_codebook(cancel, &scales)?;
+    let scale_indices = indices(&scale_codebook, &scales, cancel)?;
+    let scales_webp = encode_rgba(cancel, width, height, |i| {
         if i >= n {
             return [0, 0, 0, 255];
         }
@@ -1067,23 +1060,18 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
             255,
         ]
     })?;
-    let mut quat_webp = Vec::with_capacity(n * 4);
-    for q in &rotations {
-        quat_webp.push(encode_quaternion(version, *q));
-    }
-    let quats_webp = encode_rgba(width, height, |i| {
+    progress(45);
+    let quats_webp = encode_rgba(cancel, width, height, |i| {
         if i >= n {
             [128, 128, 128, 255]
         } else {
-            quat_webp[i]
+            encode_quaternion(version, rotations[i])
         }
     })?;
-    let dc_codebook = make_codebook(&dc)?;
-    let dc_indices = dc
-        .iter()
-        .map(|v| nearest_index(&dc_codebook, *v))
-        .collect::<Vec<_>>();
-    let sh0_webp = encode_rgba(width, height, |i| {
+    progress(52);
+    let dc_codebook = make_codebook(cancel, &dc)?;
+    let dc_indices = indices(&dc_codebook, &dc, cancel)?;
+    let sh0_webp = encode_rgba(cancel, width, height, |i| {
         if i >= n {
             return [0, 0, 0, 0];
         }
@@ -1109,36 +1097,32 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
     let mut shn_meta = None;
     if bands > 0 {
         let coeffs = coeffs_for_bands(bands)? as usize;
-        let values: Vec<f32> = (0..n)
-            .flat_map(|i| {
-                (0..coeffs).flat_map(move |c| {
-                    let base = i * model.sh_count() * 3 + 3;
-                    [
-                        model.sh()[base + c * 3],
-                        model.sh()[base + c * 3 + 1],
-                        model.sh()[base + c * 3 + 2],
-                    ]
-                })
-            })
-            .collect();
-        if values
-            .iter()
-            .any(|v| !v.is_finite() || v.abs() > SH_ABS_LIMIT)
-        {
-            return Err(SogError::InvalidValue {
-                field: "sh",
-                index: 3,
-            });
+        progress(66);
+        let mut values = Vec::with_capacity(n * coeffs * 3);
+        for (i, point) in model.sh().chunks_exact(model.sh_count() * 3).enumerate() {
+            if i % 1024 == 0 {
+                check_cancel(cancel)?;
+            }
+            if point[3..]
+                .iter()
+                .any(|v| !v.is_finite() || v.abs() > SH_ABS_LIMIT)
+            {
+                return Err(SogError::InvalidValue {
+                    field: "sh",
+                    index: 3,
+                });
+            }
+            values.extend_from_slice(&point[3..]);
         }
-        let codebook = make_codebook(&values)?;
+        progress(70);
+        let codebook = make_codebook(cancel, &values)?;
         let palette_count = n;
         let centroid_width = coeffs as u32 * 64;
         let centroid_height = ((palette_count as u32).saturating_add(63)) / 64;
-        let centroid_indices = values
-            .iter()
-            .map(|v| nearest_index(&codebook, *v))
-            .collect::<Vec<_>>();
-        let centroids = encode_rgba(centroid_width, centroid_height, |i| {
+        progress(75);
+        let centroid_indices = indices(&codebook, &values, cancel)?;
+        progress(85);
+        let centroids = encode_rgba(cancel, centroid_width, centroid_height, |i| {
             let x = i as u32 % centroid_width;
             let y = i as u32 / centroid_width;
             let c = (x as usize) % coeffs;
@@ -1155,7 +1139,7 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
                 [0, 0, 0, 255]
             }
         })?;
-        let labels = encode_rgba(width, height, |i| {
+        let labels = encode_rgba(cancel, width, height, |i| {
             let label = if i < n { i as u32 } else { 0 };
             [
                 label as u8,
@@ -1180,6 +1164,7 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
             ],
         });
     }
+    progress(95);
     let meta = Meta {
         version: version.number(),
         count: n as u64,
@@ -1220,9 +1205,14 @@ pub fn encode(model: &PackedGaussians, options: SogWriteOptions) -> Result<Vec<u
     zip.write_all(&meta_json)?;
     for (name, bytes) in assets {
         zip.start_file(name, file_options)?;
-        zip.write_all(&bytes)?;
+        for chunk in bytes.chunks(64 * 1024) {
+            check_cancel(cancel)?;
+            zip.write_all(chunk)?;
+        }
     }
     zip.finish()?;
+    check_cancel(cancel)?;
+    progress(100);
     Ok(output.into_inner())
 }
 
@@ -1235,7 +1225,7 @@ pub fn write(
     cancellation: &Cancellation,
 ) -> Result<(), SogError> {
     cancellation.check().map_err(|_| SogError::Cancelled)?;
-    let bytes = encode(model, options)?;
+    let bytes = encode_with(model, options, cancellation, |_| {})?;
     cancellation.check().map_err(|_| SogError::Cancelled)?;
     write_atomically(path, &bytes, cancellation)
 }
@@ -1250,7 +1240,7 @@ pub fn write_noclobber(
     cancellation: &Cancellation,
 ) -> Result<(), SogError> {
     cancellation.check().map_err(|_| SogError::Cancelled)?;
-    let bytes = encode(model, options)?;
+    let bytes = encode_with(model, options, cancellation, |_| {})?;
     cancellation.check().map_err(|_| SogError::Cancelled)?;
     write_atomically_noclobber(path, &bytes, cancellation)
 }
@@ -1357,30 +1347,62 @@ fn write_atomically_with(
     Ok(())
 }
 
-fn encode_rgba<F>(width: u32, height: u32, mut pixel: F) -> Result<Vec<u8>, SogError>
+fn encode_rgba<F>(
+    cancel: &Cancellation,
+    width: u32,
+    height: u32,
+    mut pixel: F,
+) -> Result<Vec<u8>, SogError>
 where
     F: FnMut(usize) -> [u8; 4],
 {
     let mut raw = vec![0u8; width as usize * height as usize * 4];
     for i in 0..width as usize * height as usize {
+        if i % 4096 == 0 {
+            check_cancel(cancel)?;
+        }
         raw[i * 4..i * 4 + 4].copy_from_slice(&pixel(i));
     }
     let mut output = Vec::new();
+    check_cancel(cancel)?;
     image::codecs::webp::WebPEncoder::new_lossless(&mut output)
         .write_image(&raw, width, height, ExtendedColorType::Rgba8)
         .map_err(|e| SogError::Image {
             file: "generated.webp".into(),
             message: e.to_string(),
         })?;
+    check_cancel(cancel)?;
     Ok(output)
 }
-fn make_codebook(values: &[f32]) -> Result<Vec<f32>, SogError> {
-    if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
-        return Err(SogError::InvalidMetadata("empty/nonfinite codebook input"));
+
+fn indices(book: &[f32], values: &[f32], cancel: &Cancellation) -> Result<Vec<u8>, SogError> {
+    let mut indices = Vec::with_capacity(values.len());
+    for chunk in values.chunks(1024) {
+        check_cancel(cancel)?;
+        indices.extend(chunk.iter().map(|v| nearest_index(book, *v)));
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    sorted.dedup_by(|a, b| *a == *b);
+    Ok(indices)
+}
+
+fn make_codebook(cancel: &Cancellation, values: &[f32]) -> Result<Vec<f32>, SogError> {
+    // Only <=256 distinct values need sorting. Once the palette overflows,
+    // the format uses a linear ramp between min and max. Avoid a long,
+    // uninterruptible full sort and a second copy of every SH coefficient.
+    let mut sorted = Vec::<f32>::with_capacity(257);
+    let (mut min, mut max) = (f32::INFINITY, f32::NEG_INFINITY);
+    for chunk in values.chunks(4096) {
+        check_cancel(cancel)?;
+        for &value in chunk {
+            min = min.min(value);
+            max = max.max(value);
+            if sorted.len() <= 256
+                && let Err(index) = sorted
+                    .binary_search_by(|v| v.partial_cmp(&value).expect("validated finite values"))
+            {
+                sorted.insert(index, value);
+            }
+        }
+    }
     let mut codebook = Vec::with_capacity(256);
     if sorted.len() <= 256 {
         codebook.extend_from_slice(&sorted);
@@ -1389,8 +1411,6 @@ fn make_codebook(values: &[f32]) -> Result<Vec<f32>, SogError> {
             codebook.push(fill);
         }
     } else {
-        let min = sorted[0];
-        let max = *sorted.last().unwrap();
         for i in 0..256 {
             codebook.push(min + (max - min) * i as f32 / 255.0);
         }
@@ -1635,7 +1655,7 @@ mod tests {
 
     #[test]
     fn rejects_trailing_webp_bytes_and_reversed_means_range() {
-        let mut webp = encode_rgba(1, 1, |_| [0, 0, 0, 255]).unwrap();
+        let mut webp = encode_rgba(&Cancellation::default(), 1, 1, |_| [0, 0, 0, 255]).unwrap();
         webp.push(0);
         assert!(matches!(
             ensure_lossless_webp("trailing.webp", &webp),
@@ -1730,7 +1750,7 @@ mod tests {
 
     #[test]
     fn rejects_orphan_riff_tail_and_invalid_chunk_padding() {
-        let valid = encode_rgba(1, 1, |_| [0, 0, 0, 255]).unwrap();
+        let valid = encode_rgba(&Cancellation::default(), 1, 1, |_| [0, 0, 0, 255]).unwrap();
         for suffix in [
             &[0][..],
             b"JUNK\x01\x00\x00\x00x",

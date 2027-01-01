@@ -32,6 +32,8 @@
 
 use std::collections::BTreeMap;
 
+pub use glam::{Mat4, Quat, Vec3};
+
 pub mod camera;
 mod evaluated;
 pub mod modifiers;

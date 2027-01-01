@@ -22,6 +22,7 @@ pensieve-gpu.workspace = true
 pensieve-engine.workspace = true
 pensieve-brush.workspace = true
 pensieve-io = { path = "../../crates/pensieve-io" }
+pensieve-scene = { path = "../../crates/pensieve-scene" }
 skrifa = { version = "=0.44.0", default-features = false, features = ["std"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]

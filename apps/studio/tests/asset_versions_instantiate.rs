@@ -404,6 +404,7 @@ mod metal {
     fn c6_asset_versions_native_metal() {
         let mut ledgers = None;
         app::top_metal_frames(|d, root| {
+            assert!(!d.native.app.viewer.all_effectively_hidden());
             ledgers = Some((
                 d.native.app.assets.cpu_ledger().clone(),
                 d.native.app.viewer.gpu().ledger().clone(),

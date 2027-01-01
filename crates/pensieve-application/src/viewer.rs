@@ -10,7 +10,9 @@ pub use merge::{MergeHistory, MergeInput, MergeStorage, MergeTarget};
 pub use versions::{AssetAction, AssetCard, AssetState, Origin, Target, Version};
 
 use pensieve_gpu::{AssetError, Gpu};
-pub use pensieve_scene::{AssetId, NodeKind, PointVersion, Project, SceneNode, SceneNodeId};
+pub use pensieve_scene::{
+    AssetId, LocalTransform, Mat4, NodeKind, PointVersion, Project, SceneNode, SceneNodeId,
+};
 use pensieve_scene::{EvaluatedScene, GraphError, ObjectId, SceneId};
 use pensieve_viewport::ModelRequest;
 
@@ -32,6 +34,10 @@ pub struct Viewer {
     preview: Option<SceneNodeId>,
     hidden_groups: BTreeSet<SceneNodeId>,
     scene_names: BTreeMap<SceneNodeId, String>,
+    node_transforms: BTreeMap<SceneNodeId, LocalTransform>,
+    view_visibility: BTreeMap<SceneNodeId, bool>,
+    solo_snapshot: Option<BTreeMap<SceneNodeId, bool>>,
+    solo_node: Option<SceneNodeId>,
 }
 
 /// Complete CPU state required by the Studio scene transaction layer.
@@ -48,6 +54,7 @@ pub struct SceneState {
     pub hidden_groups: BTreeSet<SceneNodeId>,
     pub names: BTreeMap<SceneNodeId, String>,
     pub next_node: u64,
+    pub node_transforms: BTreeMap<SceneNodeId, LocalTransform>,
 }
 
 pub struct Row<'a> {
@@ -82,6 +89,10 @@ impl Viewer {
             preview: None,
             hidden_groups: BTreeSet::new(),
             scene_names: BTreeMap::new(),
+            node_transforms: BTreeMap::new(),
+            view_visibility: BTreeMap::new(),
+            solo_snapshot: None,
+            solo_node: None,
         }
     }
     pub fn gpu(&self) -> &Gpu {
@@ -97,6 +108,7 @@ impl Viewer {
             hidden_groups: self.hidden_groups.clone(),
             names: self.scene_names.clone(),
             next_node: self.next_node,
+            node_transforms: self.node_transforms.clone(),
         })
     }
 
@@ -144,6 +156,12 @@ impl Viewer {
                 }
             }
         }
+        // `replace_scene` changes only document data. Keep presentation state
+        // across undo and redo, then discard entries for nodes that vanished.
+        // This prevents document replay from consuming eye or solo state.
+        let view_visibility = self.view_visibility.clone();
+        let solo_snapshot = self.solo_snapshot.clone();
+        let solo_node = self.solo_node;
         self.edit()?.replace_scene(graph)?;
         self.replacements.extend(changes);
         let ids = state.project.nodes();
@@ -158,6 +176,12 @@ impl Viewer {
             .copied()
             .filter(|id| ids.get(id).is_some_and(|node| node.kind == NodeKind::Group))
             .collect();
+        self.node_transforms = state
+            .node_transforms
+            .iter()
+            .filter(|(id, _)| ids.get(id).is_some_and(|node| node.kind == NodeKind::Group))
+            .map(|(id, transform)| (*id, *transform))
+            .collect();
         self.scene_names = state
             .names
             .iter()
@@ -167,6 +191,26 @@ impl Viewer {
             .map(|(id, name)| (*id, name.clone()))
             .collect();
         self.next_node = self.next_node.max(state.next_node);
+        let existing = ids
+            .iter()
+            .filter_map(|(&id, node)| {
+                matches!(node.kind, NodeKind::Group | NodeKind::Instance(_)).then_some(id)
+            })
+            .collect::<BTreeSet<_>>();
+        self.view_visibility = view_visibility
+            .into_iter()
+            .filter(|(id, _)| existing.contains(id))
+            .collect();
+        self.solo_snapshot = solo_snapshot.map(|snapshot| {
+            snapshot
+                .into_iter()
+                .filter(|(id, _)| existing.contains(id))
+                .collect()
+        });
+        self.solo_node = solo_node.filter(|id| existing.contains(id));
+        if self.solo_node.is_none() {
+            self.solo_snapshot = None;
+        }
         Ok(())
     }
 
@@ -190,6 +234,8 @@ impl Viewer {
         self.versions.clear();
         self.hidden_groups.clear();
         self.scene_names.clear();
+        self.node_transforms.clear();
+        self.clear_view_overrides();
         self.replacements.clear();
         Ok(())
     }
@@ -346,8 +392,184 @@ impl Viewer {
         Ok(())
     }
 
+    /// Change the effective viewport visibility without touching the document,
+    /// dirty state, or undo history. Local eye values remain available in rows.
+    pub fn set_view_visibility(
+        &mut self,
+        id: SceneNodeId,
+        visible: bool,
+    ) -> Result<(), AssetError> {
+        let node = self.node(id)?;
+        match node.kind {
+            NodeKind::Group | NodeKind::Instance(_) => {
+                self.view_visibility.insert(id, visible);
+            }
+            NodeKind::Camera | NodeKind::CropVolume => {
+                return Err(AssetError::Upload("unsupported visibility target".into()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn toggle_solo(&mut self, id: SceneNodeId) -> Result<(), AssetError> {
+        let node = self.node(id)?.clone();
+        if let Some(solo_node) = self.solo_node {
+            if solo_node == id {
+                if let Some(visibility) = self.solo_snapshot.take() {
+                    self.view_visibility = visibility;
+                }
+                self.solo_node = None;
+                return Ok(());
+            }
+            self.view_visibility = self.solo_visibility(id, &node)?;
+            self.solo_node = Some(id);
+            return Ok(());
+        }
+        self.solo_snapshot = Some(self.view_visibility.clone());
+        self.view_visibility = self.solo_visibility(id, &node)?;
+        self.solo_node = Some(id);
+        Ok(())
+    }
+
+    fn solo_visibility(
+        &self,
+        id: SceneNodeId,
+        node: &SceneNode,
+    ) -> Result<BTreeMap<SceneNodeId, bool>, AssetError> {
+        let project = self
+            .project()
+            .ok_or_else(|| AssetError::Upload("scene is not mounted".into()))?;
+        let mut visibility = project
+            .nodes()
+            .iter()
+            .filter_map(|(&node_id, node)| {
+                matches!(node.kind, NodeKind::Group | NodeKind::Instance(_))
+                    .then_some((node_id, false))
+            })
+            .collect::<BTreeMap<_, _>>();
+        visibility.insert(id, true);
+        if node.kind == NodeKind::Group {
+            for (candidate, candidate_node) in project.preorder() {
+                let mut parent = candidate_node.parent;
+                while let Some(ancestor) = parent {
+                    if ancestor == id {
+                        if matches!(candidate_node.kind, NodeKind::Group | NodeKind::Instance(_)) {
+                            visibility.insert(candidate, true);
+                        }
+                        break;
+                    }
+                    parent = project.nodes().get(&ancestor).and_then(|item| item.parent);
+                }
+            }
+        }
+        let mut parent = node.parent;
+        while let Some(group) = parent {
+            visibility.insert(group, true);
+            parent = project.nodes().get(&group).and_then(|item| item.parent);
+        }
+        Ok(visibility)
+    }
+
+    pub fn restore_all_view_visibility(&mut self) {
+        self.clear_view_overrides();
+    }
+
+    pub fn clear_view_overrides(&mut self) {
+        self.view_visibility.clear();
+        self.solo_snapshot = None;
+        self.solo_node = None;
+    }
+
+    pub fn has_view_overrides(&self) -> bool {
+        !self.view_visibility.is_empty() || self.solo_snapshot.is_some()
+    }
+
+    pub fn effective_visibility(&self, id: SceneNodeId) -> bool {
+        self.rows()
+            .into_iter()
+            .find(|row| row.id == id)
+            .is_some_and(|row| row.effective)
+    }
+
+    pub fn eye_visible(&self, id: SceneNodeId) -> bool {
+        self.view_visibility.get(&id).copied().unwrap_or_else(|| {
+            self.rows()
+                .into_iter()
+                .find(|row| row.id == id)
+                .is_some_and(|row| row.visible)
+        })
+    }
+
+    pub fn all_effectively_hidden(&self) -> bool {
+        let instances = self
+            .rows()
+            .into_iter()
+            .filter(|row| matches!(row.node.kind, NodeKind::Instance(_)))
+            .collect::<Vec<_>>();
+        !instances.is_empty() && instances.iter().all(|row| !row.effective)
+    }
+
+    pub fn node_transform(&self, id: SceneNodeId) -> Option<LocalTransform> {
+        let project = self.project()?;
+        let node = project.nodes().get(&id)?;
+        match node.kind {
+            NodeKind::Instance(_) => project.instance(id).ok().map(|state| state.local),
+            NodeKind::Group => Some(self.node_transforms.get(&id).copied().unwrap_or_default()),
+            _ => None,
+        }
+    }
+
+    pub fn world_matrix(&self, id: SceneNodeId) -> Option<Mat4> {
+        let project = self.project()?;
+        let node = project.nodes().get(&id)?;
+        let local = self.node_transform(id)?.matrix();
+        Some(node.parent.map_or(local, |parent| {
+            self.world_matrix(parent).unwrap_or(Mat4::IDENTITY) * local
+        }))
+    }
+
+    pub fn parent_world_matrix(&self, id: SceneNodeId) -> Option<Mat4> {
+        let parent = self.project()?.nodes().get(&id)?.parent?;
+        self.world_matrix(parent)
+    }
+
+    pub fn set_group_transform(
+        &mut self,
+        id: SceneNodeId,
+        transform: LocalTransform,
+    ) -> Result<(), AssetError> {
+        let node = self.node(id)?;
+        if node.kind != NodeKind::Group {
+            return Err(AssetError::Upload("transform target is not a group".into()));
+        }
+        self.node_transforms.insert(id, transform);
+        Ok(())
+    }
+
+    pub fn set_node_transform(
+        &mut self,
+        id: SceneNodeId,
+        transform: LocalTransform,
+    ) -> Result<(), AssetError> {
+        let node = self.node(id)?;
+        match node.kind {
+            NodeKind::Group => self.set_group_transform(id, transform),
+            NodeKind::Instance(_) => {
+                let scene = self
+                    .active
+                    .ok_or_else(|| AssetError::Upload("scene is not mounted".into()))?;
+                let mut state = *self.gpu.scene(scene)?.instance(id)?;
+                state.local = transform;
+                self.edit()?.set_instance(scene, id, state)
+            }
+            _ => Err(AssetError::Upload(
+                "transform target is not editable".into(),
+            )),
+        }
+    }
+
     pub fn visible(&self) -> Option<bool> {
-        Some(self.project()?.instance(self.preview?).ok()?.visible)
+        Some(self.eye_visible(self.preview?))
     }
 
     pub fn set_visible(&mut self, visible: bool) -> Result<(), AssetError> {
@@ -371,7 +593,8 @@ impl Viewer {
                 NodeKind::Instance(_) => project.instance(id).expect("instance state").visible,
                 _ => !self.hidden_groups.contains(&id),
             };
-            let effective = visible && ancestors.last().is_none_or(|a| a.1);
+            let view_visible = self.view_visibility.get(&id).copied().unwrap_or(visible);
+            let effective = view_visible && ancestors.last().is_none_or(|a| a.1);
             rows.push(Row {
                 id,
                 node,
@@ -412,7 +635,21 @@ impl Viewer {
         let nodes = self.rows().into_iter().filter_map(|row| {
             (row.effective && matches!(row.node.kind, NodeKind::Instance(_))).then_some(row.id)
         });
-        ModelRequest::from_instances(self.project()?, self.preview, nodes, size)
+        let mut request = ModelRequest::from_instances(self.project()?, self.preview, nodes, size)?;
+        if let Some(scene) = request.instances_mut_for_viewer() {
+            for item in scene {
+                if let Some(world) = self.world_matrix(item.node) {
+                    let (scale, rotation, translation) = world.to_scale_rotation_translation();
+                    item.state.local = LocalTransform::from_trs(
+                        translation.to_array(),
+                        rotation.to_array(),
+                        scale.to_array(),
+                    )
+                    .unwrap_or(item.state.local);
+                }
+            }
+        }
+        Some(request)
     }
 
     /// Keep the original resident fast path for one unmodified instance.
@@ -440,12 +677,8 @@ impl Viewer {
         let project = self.project()?;
         let id = self.preview?;
         let request = ModelRequest::from_scene(project, id, size)?;
-        let mut parent = project.nodes().get(&id)?.parent;
-        while let Some(group) = parent {
-            if self.hidden_groups.contains(&group) {
-                return Some(request.cleared());
-            }
-            parent = project.nodes().get(&group)?.parent;
+        if !self.effective_visibility(id) {
+            return Some(request.cleared());
         }
         Some(request)
     }

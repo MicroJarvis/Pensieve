@@ -4,10 +4,11 @@
 //! The shell is intentionally not imported here. `SceneBridge` only receives a
 //! mutable Viewer and owns one before/after history entry per accepted edit.
 use pensieve_application::viewer::{
-    AssetId, IMPORTS_ROOT, NodeKind, PointVersion, Project, SCENE_ROOT, SceneNode, SceneNodeId,
-    SceneState, Target, Viewer,
+    AssetId, IMPORTS_ROOT, PointVersion, Project, SCENE_ROOT, SceneNode, SceneNodeId, SceneState,
+    Target, Viewer,
 };
 use pensieve_gpu::{AssetError, AssetPin, Holder};
+use pensieve_scene::{LocalTransform, Mat4, NodeKind, Quat, Vec3, modifiers::Transform};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -27,6 +28,9 @@ pub enum SceneBridgeError {
     Unavailable,
     Graph(String),
     Gpu(String),
+    InvalidTransform,
+    SingularTransform(SceneNodeId),
+    TransformTarget(SceneNodeId),
 }
 
 impl std::fmt::Display for SceneBridgeError {
@@ -44,8 +48,17 @@ impl std::fmt::Display for SceneBridgeError {
             Self::InjectedFailure => f.write_str("scene transaction publish was rejected"),
             Self::Graph(error) => f.write_str(error),
             Self::Gpu(error) => f.write_str(error),
+            Self::InvalidTransform => f.write_str("transform values are invalid"),
+            Self::SingularTransform(id) => write!(f, "transform parent {} is singular", id.0),
+            Self::TransformTarget(id) => write!(f, "node {} cannot be transformed", id.0),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransformSpace {
+    Local,
+    World,
 }
 
 impl std::error::Error for SceneBridgeError {}
@@ -530,6 +543,166 @@ impl SceneBridge {
         })
     }
 
+    /// Apply one relative TRS delta to a deduplicated set of transform roots.
+    /// All validation and matrix inversion happens before the single publish,
+    /// so a singular parent rejects the complete batch without a partial edit.
+    pub fn transform_many(
+        &mut self,
+        viewer: &mut Viewer,
+        ids: impl IntoIterator<Item = SceneNodeId>,
+        space: TransformSpace,
+        delta: Transform,
+    ) -> Result<(), SceneBridgeError> {
+        delta
+            .validate()
+            .map_err(|_| SceneBridgeError::InvalidTransform)?;
+        let selected = ids.into_iter().collect::<BTreeSet<_>>();
+        if selected.is_empty() {
+            return Err(SceneBridgeError::NoOp);
+        }
+        self.commit(viewer, "transform", |state| {
+            if let Some(id) = selected.iter().find(|id| Self::protected(**id)) {
+                return Err(SceneBridgeError::ProtectedNode(*id));
+            }
+            let mut roots = selected.clone();
+            for id in &selected {
+                let mut parent = state
+                    .project
+                    .nodes()
+                    .get(id)
+                    .ok_or(SceneBridgeError::MissingNode(*id))?
+                    .parent;
+                while let Some(ancestor) = parent {
+                    if selected.contains(&ancestor) {
+                        roots.remove(id);
+                        break;
+                    }
+                    parent = state
+                        .project
+                        .nodes()
+                        .get(&ancestor)
+                        .ok_or(SceneBridgeError::MissingNode(ancestor))?
+                        .parent;
+                }
+            }
+            let delta_matrix = Mat4::from_scale_rotation_translation(
+                Vec3::from_array(delta.scale),
+                Quat::from_array(delta.rotation_xyzw).normalize(),
+                Vec3::from_array(delta.translation),
+            );
+            let mut world_cache = BTreeMap::new();
+            for id in &roots {
+                let node = state
+                    .project
+                    .nodes()
+                    .get(id)
+                    .ok_or(SceneBridgeError::MissingNode(*id))?;
+                if !matches!(node.kind, NodeKind::Group | NodeKind::Instance(_)) {
+                    return Err(SceneBridgeError::TransformTarget(*id));
+                }
+                let mut parent = node.parent;
+                while let Some(ancestor) = parent {
+                    let matrix = local_matrix(state, ancestor)?;
+                    if !matrix.is_finite() || matrix.determinant().abs() <= 1e-8 {
+                        return Err(SceneBridgeError::SingularTransform(ancestor));
+                    }
+                    parent = state
+                        .project
+                        .nodes()
+                        .get(&ancestor)
+                        .ok_or(SceneBridgeError::MissingNode(ancestor))?
+                        .parent;
+                }
+                let parent_world = node
+                    .parent
+                    .map(|parent| world_matrix(state, parent, &mut world_cache))
+                    .transpose()?
+                    .unwrap_or(Mat4::IDENTITY);
+                if !parent_world.is_finite() || parent_world.determinant().abs() <= 1e-8 {
+                    return Err(SceneBridgeError::SingularTransform(
+                        node.parent.unwrap_or(*id),
+                    ));
+                }
+                let world = world_matrix(state, *id, &mut world_cache)?;
+                if !world.is_finite() || world.determinant().abs() <= 1e-8 {
+                    return Err(SceneBridgeError::SingularTransform(*id));
+                }
+            }
+            for id in roots {
+                let current_world = world_matrix(state, id, &mut world_cache)?;
+                let updated_world = match space {
+                    TransformSpace::World => delta_matrix * current_world,
+                    TransformSpace::Local => {
+                        let local = local_matrix(state, id)?;
+                        let updated_local = local * delta_matrix;
+                        let parent = state
+                            .project
+                            .nodes()
+                            .get(&id)
+                            .and_then(|node| node.parent)
+                            .map(|parent| world_matrix(state, parent, &mut world_cache))
+                            .transpose()?
+                            .unwrap_or(Mat4::IDENTITY);
+                        parent * updated_local
+                    }
+                };
+                let parent = state
+                    .project
+                    .nodes()
+                    .get(&id)
+                    .and_then(|node| node.parent)
+                    .map(|parent| world_matrix(state, parent, &mut world_cache))
+                    .transpose()?
+                    .unwrap_or(Mat4::IDENTITY);
+                if !parent.is_finite() || parent.determinant().abs() <= 1e-8 {
+                    return Err(SceneBridgeError::SingularTransform(
+                        state
+                            .project
+                            .nodes()
+                            .get(&id)
+                            .and_then(|node| node.parent)
+                            .unwrap_or(id),
+                    ));
+                }
+                let updated_local = parent.inverse() * updated_world;
+                if !updated_local.is_finite() || updated_local.determinant().abs() <= 1e-8 {
+                    return Err(SceneBridgeError::InvalidTransform);
+                }
+                let (scale, rotation, translation) = updated_local.to_scale_rotation_translation();
+                let local = LocalTransform::from_trs(
+                    translation.to_array(),
+                    rotation.to_array(),
+                    scale.to_array(),
+                )
+                .ok_or(SceneBridgeError::InvalidTransform)?;
+                match state
+                    .project
+                    .nodes()
+                    .get(&id)
+                    .ok_or(SceneBridgeError::MissingNode(id))?
+                    .kind
+                {
+                    NodeKind::Group => {
+                        state.node_transforms.insert(id, local);
+                    }
+                    NodeKind::Instance(_) => {
+                        let mut instance = *state
+                            .project
+                            .instance(id)
+                            .map_err(|_| SceneBridgeError::TransformTarget(id))?;
+                        instance.local = local;
+                        state
+                            .project
+                            .set_instance(id, instance)
+                            .map_err(|_| SceneBridgeError::TransformTarget(id))?;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub fn delete(&mut self, viewer: &mut Viewer, id: SceneNodeId) -> Result<(), SceneBridgeError> {
         self.delete_many(viewer, std::iter::once(id))
     }
@@ -700,5 +873,138 @@ impl SceneBridge {
 impl From<AssetError> for SceneBridgeError {
     fn from(error: AssetError) -> Self {
         Self::Gpu(error.to_string())
+    }
+}
+
+fn local_matrix(state: &SceneState, id: SceneNodeId) -> Result<Mat4, SceneBridgeError> {
+    let node = state
+        .project
+        .nodes()
+        .get(&id)
+        .ok_or(SceneBridgeError::MissingNode(id))?;
+    match node.kind {
+        NodeKind::Group => Ok(state
+            .node_transforms
+            .get(&id)
+            .copied()
+            .unwrap_or_default()
+            .matrix()),
+        NodeKind::Instance(_) => Ok(state
+            .project
+            .instance(id)
+            .map_err(|_| SceneBridgeError::TransformTarget(id))?
+            .local
+            .matrix()),
+        _ => Err(SceneBridgeError::TransformTarget(id)),
+    }
+}
+
+fn world_matrix(
+    state: &SceneState,
+    id: SceneNodeId,
+    cache: &mut BTreeMap<SceneNodeId, Mat4>,
+) -> Result<Mat4, SceneBridgeError> {
+    if let Some(matrix) = cache.get(&id) {
+        return Ok(*matrix);
+    }
+    let node = state
+        .project
+        .nodes()
+        .get(&id)
+        .ok_or(SceneBridgeError::MissingNode(id))?;
+    let local = local_matrix(state, id)?;
+    let world = match node.parent {
+        Some(parent) => world_matrix(state, parent, cache)? * local,
+        None => local,
+    };
+    cache.insert(id, world);
+    Ok(world)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod tests {
+    use super::*;
+    use pensieve_application::viewer::{SCENE_ROOT, SceneState};
+    use pensieve_scene::{AssetId, Project, SceneId};
+
+    fn nested_state() -> SceneState {
+        let mut project = Project::new(SceneId(1));
+        let group = SceneNodeId(3);
+        let instance = SceneNodeId(4);
+        project
+            .add_node(
+                SCENE_ROOT,
+                SceneNode {
+                    name: "root".into(),
+                    parent: None,
+                    kind: NodeKind::Group,
+                },
+            )
+            .unwrap();
+        project
+            .add_node(
+                group,
+                SceneNode {
+                    name: "group".into(),
+                    parent: Some(SCENE_ROOT),
+                    kind: NodeKind::Group,
+                },
+            )
+            .unwrap();
+        project.add_asset(AssetId(1), "model").unwrap();
+        project
+            .add_node(
+                instance,
+                SceneNode {
+                    name: "instance".into(),
+                    parent: Some(group),
+                    kind: NodeKind::Instance(AssetId(1)),
+                },
+            )
+            .unwrap();
+        let mut node_transforms = BTreeMap::new();
+        node_transforms.insert(
+            group,
+            LocalTransform::from_trs([2., 0., 0.], [0., 0., 0., 1.], [1.; 3]).unwrap(),
+        );
+        SceneState {
+            project,
+            selected: Some(instance),
+            preview: Some(instance),
+            hidden_groups: BTreeSet::new(),
+            names: BTreeMap::new(),
+            next_node: 5,
+            node_transforms,
+        }
+    }
+
+    #[test]
+    fn nested_world_matrix_round_trips_local_transform() {
+        let state = nested_state();
+        let mut cache = BTreeMap::new();
+        let world = world_matrix(&state, SceneNodeId(4), &mut cache).unwrap();
+        assert!((world.transform_point3(Vec3::ZERO).x - 2.).abs() < 1e-6);
+        let (scale, rotation, translation) = world.to_scale_rotation_translation();
+        assert!(
+            LocalTransform::from_trs(
+                translation.to_array(),
+                rotation.to_array(),
+                scale.to_array()
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn singular_parent_is_detectable_before_a_batch_publish() {
+        let mut state = nested_state();
+        state.node_transforms.insert(
+            SceneNodeId(3),
+            LocalTransform::from_trs([0.; 3], [0., 0., 0., 1.], [0., 1., 1.]).unwrap(),
+        );
+        let mut cache = BTreeMap::new();
+        let parent = world_matrix(&state, SceneNodeId(3), &mut cache).unwrap();
+        assert!(parent.determinant().abs() <= 1e-8);
     }
 }

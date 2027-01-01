@@ -465,20 +465,20 @@ impl Studio {
                 Kind::Group,
             );
             node.visible = row.visible;
+            let local = self.viewer.node_transform(row.id).unwrap_or_default();
             if let NodeKind::Instance(asset) = row.node.kind {
                 let state = graph.instance(row.id).expect("viewer instance");
                 let mut model = Instance::new(self.viewer.versions()[&asset].version);
                 model.tint = state.tint;
                 model.opacity = state.opacity;
                 node.kind = Kind::Instance(model);
-                let (scale, rotation, position) =
-                    state.local.matrix().to_scale_rotation_translation();
-                node.local = pensieve_editor::Transform {
-                    translation: position.to_array(),
-                    rotation_xyzw: rotation.to_array(),
-                    scale: scale.to_array(),
-                };
             }
+            let (scale, rotation, position) = local.matrix().to_scale_rotation_translation();
+            node.local = pensieve_editor::Transform {
+                translation: position.to_array(),
+                rotation_xyzw: rotation.to_array(),
+                scale: scale.to_array(),
+            };
             scene.nodes.push(node);
         }
         scene
@@ -528,6 +528,7 @@ impl Studio {
                 .as_ref()
                 .is_some_and(|load| load.progress().result.is_none())
             || self.shell.has_active_task()
+            || self.export_active()
             || self.training.is_some()
             || self.photos.is_some()
     }
@@ -551,6 +552,7 @@ impl Studio {
     pub(super) fn request_exit(&mut self, intent: ExitIntent, ctx: &egui::Context) -> bool {
         if !matches!(intent, ExitIntent::OpenProject) {
             self.shell.clear_open_after_discard();
+            self.recent_relocation = None;
         }
         let dirty = self.exit_dirty();
         let active = self.exit_active_task();
@@ -707,6 +709,7 @@ impl Studio {
             error => {
                 let save_for_exit = self.save_in_flight;
                 self.save_in_flight = false;
+                self.recent_relocation = None;
                 if let Some(m) = &mut self.document.mounted
                     && m.lease.is_none()
                 {
@@ -775,7 +778,8 @@ pub(crate) struct Studio {
     save_as: String,
     save_sog_as: String,
     sog_version: u32,
-    export_status: Option<String>,
+    export_status: Option<&'static str>,
+    leaving: Option<pensieve_ui::exit::PendingExit>,
     pub(crate) export: Option<export::Session>,
     editor: Option<pensieve_studio::editor::Workspace>,
     training: Option<training::Workspace>,
@@ -811,6 +815,7 @@ pub(crate) struct Studio {
     drop_preview: Option<self::intent::DropPreview>,
     fit_after_load: bool,
     welcome_action: Option<pensieve_ui::WelcomeAction>,
+    recent_relocation: Option<PathBuf>,
     image: egui::TextureId,
     completed: Arc<AtomicUsize>,
     pub(crate) preferences: pensieve_studio::preferences::UiPreferences,
@@ -870,6 +875,7 @@ impl Studio {
             save_sog_as: String::new(),
             sog_version: 3,
             export_status: None,
+            leaving: None,
             export: None,
             editor: None,
             training: None,
@@ -905,6 +911,7 @@ impl Studio {
             drop_preview: None,
             fit_after_load: false,
             welcome_action: None,
+            recent_relocation: None,
             image,
             completed: Arc::default(),
             preferences: Default::default(),
@@ -2181,6 +2188,7 @@ impl Studio {
                         None => classify_drop(&path) != DropTarget::Unsupported,
                     };
                     if !valid {
+                        self.recent_relocation = None;
                         self.notice = Some(match card {
                             Some(pensieve_ui::WelcomeCard::Model) => {
                                 self.tr("picker.model_error").into()
@@ -2200,6 +2208,25 @@ impl Studio {
                         self.notice = Some(self.tr("picker.media_pending").into());
                     } else {
                         self.notice = None;
+                        if self.recent_relocation.is_some()
+                            && card == Some(pensieve_ui::WelcomeCard::Project)
+                        {
+                            let project_path = if path
+                                .file_name()
+                                .is_some_and(|name| name.eq_ignore_ascii_case("project.json"))
+                            {
+                                path.parent().unwrap_or(&path).to_owned()
+                            } else {
+                                path.clone()
+                            };
+                            if let Ok(project_path) = std::path::absolute(project_path) {
+                                self.open_document(project_path, ctx);
+                                ctx.request_repaint();
+                                return;
+                            } else {
+                                self.recent_relocation = None;
+                            }
+                        }
                         if matches!(classify_drop(&path), DropTarget::Ply | DropTarget::Sog) && {
                             let ledger = self.viewer.gpu().ledger();
                             let budget = ledger.budget().bytes();
@@ -2220,12 +2247,16 @@ impl Studio {
                     ctx.request_repaint();
                 }
                 pensieve_studio::dialogs::Outcome::Cancelled
-                | pensieve_studio::dialogs::Outcome::CancelledOrUnavailable => {}
+                | pensieve_studio::dialogs::Outcome::CancelledOrUnavailable => {
+                    self.recent_relocation = None;
+                }
                 pensieve_studio::dialogs::Outcome::BackendUnavailable => {
+                    self.recent_relocation = None;
                     self.notice = Some(self.tr("picker.unavailable").into());
                     ctx.request_repaint();
                 }
                 pensieve_studio::dialogs::Outcome::PermissionDenied => {
+                    self.recent_relocation = None;
                     self.notice = Some(self.tr("picker.denied").into());
                     ctx.request_repaint();
                 }
@@ -2289,7 +2320,7 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if self.exit_guard.pending().is_some() {
+        if self.exit_guard.pending().is_some() || self.leaving.is_some() {
             self.controls.cancel();
             if let Some(dispatch) = &mut self.input {
                 dispatch.suspend();
@@ -2338,6 +2369,18 @@ impl eframe::App for Studio {
         let floating_events = take_floating_events(input, self.loading_card);
         let scene_events = take_floating_events(input, self.shell.scene_rect);
         let recovery_events = take_floating_events(input, self.budget_recovery_rect);
+        let viewport_interacted = self.viewport_rect.is_some_and(|rect| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed: true,
+                        ..
+                    } if rect.contains(*pos)
+                )
+            })
+        });
         self.guard_docks(ctx, input);
         let vram_events = take_floating_events(input, self.shell.vram.popup_rect);
         let hud_events = if allow_hud {
@@ -2435,6 +2478,9 @@ impl eframe::App for Studio {
             if covered {
                 dispatch.suspend();
             } else {
+                if viewport_interacted {
+                    dispatch.context.focus = pensieve_ui::commands::Focus::Viewport;
+                }
                 dispatch.sync_scene(
                     &self.viewer,
                     self.selecting,
@@ -2547,6 +2593,17 @@ impl eframe::App for Studio {
             Arc::ptr_eq(&self.renderer, &current.renderer),
             "foreign renderer"
         );
+        self.poll_export(ui.ctx());
+        if self.leaving.is_some() {
+            if self.export_active() {
+                egui::Modal::new(egui::Id::new("export.wait")).show(ui.ctx(), |ui| {
+                    ui.spinner();
+                    ui.label(self.tr("export.wait"));
+                });
+            } else if let Some(pending) = self.leaving.take() {
+                self.perform_pending_exit(pending, ui.ctx());
+            }
+        }
         self.poll_save(ui.ctx());
         self.poll_welcome_dialog(ui.ctx());
         if let Some(session) = &mut self.export {
@@ -2561,6 +2618,7 @@ impl eframe::App for Studio {
                 ExitAction::Cancel => {
                     self.save_in_flight = false;
                     self.shell.clear_open_after_discard();
+                    self.recent_relocation = None;
                     self.exit_guard.clear();
                 }
                 ExitAction::Discard => {
@@ -2570,7 +2628,12 @@ impl eframe::App for Studio {
                         self.save_in_flight = false;
                         let pending = self.exit_guard.take().expect("pending exit");
                         self.cancel_exit_tasks();
-                        self.perform_pending_exit(pending, ui.ctx());
+                        if self.export_active() {
+                            self.cancel_export();
+                            self.leaving = Some(pending);
+                        } else {
+                            self.perform_pending_exit(pending, ui.ctx());
+                        }
                     }
                 }
                 ExitAction::Save => {
@@ -2637,6 +2700,24 @@ impl eframe::App for Studio {
                     frame,
                     ui.ctx(),
                 ),
+                pensieve_ui::WelcomeAction::Recent(path) => {
+                    self.open_document(path, ui.ctx());
+                }
+                pensieve_ui::WelcomeAction::RemoveRecent(path) => {
+                    self.preferences.remove_recent(&path);
+                    if let Some(preferences) = &self.preference_file {
+                        let _ = self.preferences.save(preferences);
+                    }
+                    ui.ctx().request_repaint();
+                }
+                pensieve_ui::WelcomeAction::Relocate(path) => {
+                    self.recent_relocation = Some(path);
+                    self.begin_welcome_dialog(
+                        Some(pensieve_ui::WelcomeCard::Project),
+                        frame,
+                        ui.ctx(),
+                    );
+                }
             }
         }
         #[cfg(test)]
@@ -2945,11 +3026,16 @@ impl Studio {
                 if toggle && !clicked {
                     visible = !visible;
                 }
-                if (clicked || toggle) && !self.scene_read_only()
+                if (clicked || toggle)
                     && let Some(id) = self.viewer.preview()
-                    && let Err(e) = self.scene_bridge.set_visibility(&mut self.viewer, id, visible)
+                    && let Err(e) = self.viewer.set_view_visibility(id, visible)
                 {
                     self.error = Some(e.to_string());
+                }
+                if self.viewer.all_effectively_hidden()
+                    && ui.button(self.tr("scene.restore_all_visibility")).clicked()
+                {
+                    self.viewer.restore_all_view_visibility();
                 }
                 ui.toggle_value(&mut self.selecting, "Select").on_hover_text("Choose Click, Rectangle, Lasso, Brush, Sphere or Box. Esc or right-click cancels the stroke or world preview.");
                 ui.label("Navigation").on_hover_text(if self.input.is_some() {
@@ -2973,6 +3059,7 @@ impl Studio {
                     });
                 }
                 let read_only = self.scene_read_only();
+                let export_active = self.export_active();
                 let actions = pensieve_ui::scene::scene_panels_with_state(
                     ui,
                     &mut self.viewer,
@@ -2981,6 +3068,7 @@ impl Studio {
                         collapsed: &self.shell.collapsed_groups,
                         rect: &mut self.shell.scene_rect,
                         rename: &mut self.shell.rename,
+                        export_active,
                     },
                     self.targets.selected(),
                     self.targets.active(),
@@ -3325,10 +3413,27 @@ impl Studio {
                 ui.centered_and_justified(|ui| ui.label(self.tr("project.loaded")));
             } else {
                 let preview = self.drop_preview.as_ref().map(|p| p.message());
+                let recent = self
+                    .preferences
+                    .recent_projects
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.path.clone(),
+                            entry.path.exists()
+                                && classify_drop(&entry.path) == DropTarget::Project,
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 let action = if diagnostic {
                     pensieve_ui::welcome::show(ui, preview.as_deref(), self.drop_preview.is_some())
                 } else {
-                    pensieve_ui::chrome::welcome(ui, self.preferences.language, preview.as_deref())
+                    pensieve_ui::chrome::welcome_with_recent(
+                        ui,
+                        self.preferences.language,
+                        preview.as_deref(),
+                        &recent,
+                    )
                 };
                 if let Some(action) = action {
                     self.welcome_action = Some(action);
@@ -3397,6 +3502,11 @@ impl Studio {
 
     fn scene_error(&mut self, error: scene_bridge::SceneBridgeError) {
         match error {
+            scene_bridge::SceneBridgeError::InvalidTransform
+            | scene_bridge::SceneBridgeError::SingularTransform(_)
+            | scene_bridge::SceneBridgeError::TransformTarget(_) => {
+                self.error = Some(self.tr("scene.transform_invalid").into());
+            }
             scene_bridge::SceneBridgeError::Gpu(_)
             | scene_bridge::SceneBridgeError::InjectedFailure => {
                 self.notice = Some(error.to_string())
@@ -3422,11 +3532,15 @@ impl Studio {
         ui: &egui::Ui,
         mut actions: Vec<pensieve_ui::scene::SceneAction>,
     ) {
+        let tree_interacted = pensieve_ui::scene::take_tree_interaction(ui.ctx());
         use pensieve_ui::scene::{MenuAction, SceneAction, menu_enabled, merge_available};
         // The tree also reads raw Enter/F2 and drag releases. A modal blocks
         // widget clicks, but those raw events still reach the background UI.
         if self.export.is_some() {
             return;
+        }
+        if tree_interacted && let Some(dispatch) = &mut self.input {
+            dispatch.context.focus = pensieve_ui::commands::Focus::Tree;
         }
         let read_only = self.scene_read_only();
         self.scene_bridge.set_read_only(read_only);
@@ -3463,12 +3577,13 @@ impl Studio {
                 }
                 SceneAction::Focus(id) => self.focus_scene_node(Some(id)),
                 SceneAction::ToggleVisibility(id, visible) => {
-                    if !read_only
-                        && let Err(error) =
-                            self.scene_bridge
-                                .set_visibility(&mut self.viewer, id, visible)
-                    {
-                        self.scene_error(error);
+                    if let Err(error) = self.viewer.set_view_visibility(id, visible) {
+                        self.error = Some(error.to_string());
+                    }
+                }
+                SceneAction::ToggleSolo(id) => {
+                    if let Err(error) = self.viewer.toggle_solo(id) {
+                        self.error = Some(error.to_string());
                     }
                 }
                 SceneAction::ToggleFold(id) => self.shell.toggle_fold(id),
@@ -3505,6 +3620,10 @@ impl Studio {
                 }
                 SceneAction::RenameCancel(_) => self.shell.cancel_rename(),
                 SceneAction::Menu(menu) => {
+                    if menu == MenuAction::ExportSelected && self.export_active() {
+                        self.notice = Some(self.tr("export.busy_hint").into());
+                        continue;
+                    }
                     if !menu_enabled(
                         menu,
                         read_only,

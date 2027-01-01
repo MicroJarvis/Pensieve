@@ -250,7 +250,9 @@ fn orbit_gizmo_clean_tree_timeline_and_primary_precedence() {
         assert_eq!(commands(r.tap(k)), [expected]);
         assert_eq!(r.d.context.mode, mode);
     }
-    for k in [V, F2, Space, K, CloseBracket, A, D, S] {
+    assert!(r.tap(V).is_empty(), "viewport V must not reach visibility");
+    assert_eq!(r.d.context.focus, Focus::Viewport);
+    for k in [F2, Space, K, CloseBracket, A, D, S] {
         assert!(r.tap(k).is_empty());
     }
     assert_eq!(r.d.camera(), start);

@@ -63,6 +63,11 @@ fn export(d: &mut Desktop, root: &Path, stem: &str) -> [Vec<u8>; 2] {
     for label in ["Export PLY", "Export SOG"] {
         d.draw(vec![]);
         d.click(d.label(label));
+        let started = std::time::Instant::now();
+        while d.native.app.export_active() {
+            assert!(started.elapsed().as_secs() < 30, "{label} timed out");
+            d.draw(vec![]);
+        }
     }
     d.draw(vec![]);
     d.click(d.label("Close"));

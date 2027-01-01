@@ -163,6 +163,10 @@ impl ModelRequest {
         self.scene.as_deref()
     }
 
+    pub fn instances_mut_for_viewer(&mut self) -> Option<&mut [SceneInstance]> {
+        self.scene.as_mut().map(Arc::make_mut)
+    }
+
     pub fn with_instance_evaluated(
         mut self,
         node: SceneNodeId,

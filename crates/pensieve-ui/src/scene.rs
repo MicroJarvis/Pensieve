@@ -1,9 +1,10 @@
 //! The scene tree emits target and menu actions. The Studio target adapter owns
 //! selection state so the Viewer keeps its historical single-selection API.
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Button, Checkbox, Panel, RichText, ScrollArea, Sense, TextEdit, Ui};
+use egui::{Button, Checkbox, Event, Panel, RichText, ScrollArea, Sense, TextEdit, Ui};
 use pensieve_application::viewer::SceneNodeId;
 use pensieve_application::viewer::{NodeKind, Row, Viewer};
+use pensieve_scene::Quat;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::i18n::{self, Language};
@@ -32,6 +33,7 @@ pub enum SceneAction {
     Focus(SceneNodeId),
     Menu(MenuAction),
     ToggleVisibility(SceneNodeId, bool),
+    ToggleSolo(SceneNodeId),
     ToggleFold(SceneNodeId),
     Reparent {
         id: SceneNodeId,
@@ -43,6 +45,29 @@ pub enum SceneAction {
         name: String,
     },
     RenameCancel(SceneNodeId),
+}
+
+fn tree_interaction_id() -> egui::Id {
+    egui::Id::new("scene.tree.interaction")
+}
+
+fn remember_tree_interaction(ui: &Ui) {
+    let bounds = ui.clip_rect();
+    let interacted = ui.input(|input| {
+        input.events.iter().any(|event| match event {
+            Event::PointerButton { pos, pressed, .. } => *pressed && bounds.contains(*pos),
+            Event::Touch { pos, .. } => bounds.contains(*pos),
+            _ => false,
+        })
+    });
+    if interacted {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(tree_interaction_id(), true));
+    }
+}
+
+pub fn take_tree_interaction(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| data.remove_temp(tree_interaction_id()).unwrap_or(false))
 }
 
 /// Centralize the enabled-state contract so the rendered menu and frame-level
@@ -222,6 +247,7 @@ pub fn scene_panels(
             collapsed: &BTreeSet::new(),
             rect: &mut None,
             rename: &mut rename,
+            export_active: false,
         },
         selected,
         active,
@@ -235,6 +261,7 @@ pub struct ScenePanelState<'a> {
     pub collapsed: &'a BTreeSet<SceneNodeId>,
     pub rect: &'a mut Option<egui::Rect>,
     pub rename: &'a mut Option<(SceneNodeId, String)>,
+    pub export_active: bool,
 }
 
 pub fn scene_panels_with_state(
@@ -264,6 +291,7 @@ pub fn scene_panels_with_state(
                             viewer,
                             selected,
                             read_only,
+                            state.export_active,
                             language,
                             "",
                             state.collapsed,
@@ -290,6 +318,7 @@ pub fn scene_panels_with_state(
                         viewer,
                         selected,
                         read_only,
+                        state.export_active,
                         language,
                         "",
                         state.collapsed,
@@ -317,15 +346,18 @@ pub fn scene_tree(
     viewer: &mut Viewer,
     selected: &BTreeSet<SceneNodeId>,
     read_only: bool,
+    export_active: bool,
     language: Language,
     query: &str,
     collapsed: &BTreeSet<SceneNodeId>,
     rename: &mut Option<(SceneNodeId, String)>,
 ) -> Result<Vec<SceneAction>, String> {
+    remember_tree_interaction(ui);
     let mut actions = Vec::new();
     ui.heading(text("dock.scene", language));
     let mut select = None;
     let mut toggle = None;
+    let mut solo = None;
     let mut fold = None;
     let mut rename_requested = false;
     let drag_id = egui::Id::new("scene.tree.drag");
@@ -361,13 +393,20 @@ pub fn scene_tree(
         ui.push_id(row.id, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space((row.depth as f32 * 12.).min(ui.available_width() * 0.35));
-                let mut local = row.visible;
-                if ui
-                    .add_enabled(!read_only, Checkbox::without_text(&mut local))
-                    .on_hover_text(text("dock.local_visibility", language))
-                    .changed()
-                {
-                    toggle = Some((row.id, local));
+                let mut local = viewer.eye_visible(row.id);
+                let eye = ui
+                    .add(Checkbox::without_text(&mut local))
+                    .on_hover_text(format!(
+                        "{} · {}",
+                        text("dock.local_visibility", language),
+                        text("dock.solo_visibility", language)
+                    ));
+                if eye.clicked() {
+                    if ui.input(|input| input.modifiers.alt) {
+                        solo = Some(row.id);
+                    } else if eye.changed() {
+                        toggle = Some((row.id, local));
+                    }
                 }
                 if let Some(folded) = folded {
                     if ui.small_button(if folded { "▸" } else { "▾" }).clicked() {
@@ -542,6 +581,7 @@ pub fn scene_tree(
                     node_menu(
                         menu,
                         read_only,
+                        export_active,
                         is_selected && merge_available(viewer, selected),
                         language,
                         &mut actions,
@@ -556,6 +596,9 @@ pub fn scene_tree(
     }
     if let Some((id, visible)) = toggle {
         actions.push(SceneAction::ToggleVisibility(id, visible));
+    }
+    if let Some(id) = solo {
+        actions.push(SceneAction::ToggleSolo(id));
     }
     if let Some(id) = fold {
         actions.push(SceneAction::ToggleFold(id));
@@ -597,6 +640,7 @@ pub fn scene_tree(
 fn node_menu(
     menu: &mut Ui,
     read_only: bool,
+    export_active: bool,
     merge_available: bool,
     language: Language,
     actions: &mut Vec<SceneAction>,
@@ -649,14 +693,20 @@ fn node_menu(
         actions.push(SceneAction::Menu(MenuAction::MergeSelected));
         menu.close();
     }
-    menu_item(
-        menu,
-        "scene.menu.export_selected",
-        menu_enabled(MenuAction::ExportSelected, read_only, merge_available),
-        language,
-        actions,
-        MenuAction::ExportSelected,
-    );
+    let export = menu
+        .add_enabled(
+            menu_enabled(MenuAction::ExportSelected, read_only, merge_available) && !export_active,
+            Button::new(text("scene.menu.export_selected", language)),
+        )
+        .on_disabled_hover_text(if export_active {
+            text("export.busy_hint", language)
+        } else {
+            text("project.readonly_hint", language)
+        });
+    if export.clicked() {
+        actions.push(SceneAction::Menu(MenuAction::ExportSelected));
+        menu.close();
+    }
     menu_item(
         menu,
         "scene.menu.import_model",
@@ -814,9 +864,12 @@ pub fn scene_properties(
         );
         ui.label(
             i18n::format(
-                "scene.sh",
+                "asset.sh",
                 language,
-                &[("count", &asset.sh_count.to_string())],
+                &[(
+                    "count",
+                    &(asset.sh_count.isqrt().saturating_sub(1)).to_string(),
+                )],
             )
             .unwrap(),
         );
@@ -828,7 +881,200 @@ pub fn scene_properties(
             )
             .unwrap(),
         );
+        let instances = viewer
+            .project()
+            .map(|project| {
+                project
+                    .nodes()
+                    .values()
+                    .filter(|node| node.kind == NodeKind::Instance(asset.version.asset))
+                    .count()
+            })
+            .unwrap_or_default();
+        ui.label(
+            i18n::format(
+                "asset.instances",
+                language,
+                &[("count", &instances.to_string())],
+            )
+            .unwrap(),
+        );
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformEdit {
+    pub world: bool,
+    pub translation: [f32; 3],
+    pub rotation_xyzw: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TransformDraft {
+    translation: [f32; 3],
+    rotation_xyzw: [f32; 4],
+    scale: [f32; 3],
+}
+
+impl Default for TransformDraft {
+    fn default() -> Self {
+        Self {
+            translation: [0.; 3],
+            rotation_xyzw: [0., 0., 0., 1.],
+            scale: [1.; 3],
+        }
+    }
+}
+
+fn mixed_value(values: impl IntoIterator<Item = f32>) -> Option<f32> {
+    let mut values = values.into_iter();
+    let first = values.next()?;
+    values
+        .all(|value| (value - first).abs() <= 1e-4)
+        .then_some(first)
+}
+
+fn show_current_trs(
+    ui: &mut Ui,
+    viewer: &Viewer,
+    selected: &BTreeSet<SceneNodeId>,
+    world: bool,
+    language: Language,
+) {
+    let values = selected.iter().filter_map(|id| {
+        let matrix = if world {
+            viewer.world_matrix(*id)?
+        } else {
+            viewer.node_transform(*id)?.matrix()
+        };
+        let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
+        Some((
+            translation.to_array(),
+            rotation.normalize().to_array(),
+            scale.to_array(),
+        ))
+    });
+    let values = values.collect::<Vec<_>>();
+    if values.is_empty() {
+        return;
+    }
+    ui.label(text("scene.transform_current", language));
+    ui.columns(3, |columns| {
+        let position = [
+            mixed_value(values.iter().map(|value| value.0[0])),
+            mixed_value(values.iter().map(|value| value.0[1])),
+            mixed_value(values.iter().map(|value| value.0[2])),
+        ];
+        let rotation = [
+            mixed_value(values.iter().map(|value| value.1[0])),
+            mixed_value(values.iter().map(|value| value.1[1])),
+            mixed_value(values.iter().map(|value| value.1[2])),
+            mixed_value(values.iter().map(|value| value.1[3])),
+        ];
+        let scale = [
+            mixed_value(values.iter().map(|value| value.2[0])),
+            mixed_value(values.iter().map(|value| value.2[1])),
+            mixed_value(values.iter().map(|value| value.2[2])),
+        ];
+        for (column, (label, values)) in columns.iter_mut().zip([
+            ("Position", position.as_slice()),
+            ("Rotation", rotation.as_slice()),
+            ("Scale", scale.as_slice()),
+        ]) {
+            column.weak(label);
+            for (axis, value) in values.iter().copied().enumerate() {
+                let value = value
+                    .map(|value| format!("{value:.3}"))
+                    .unwrap_or_else(|| text("scene.mixed", language).to_owned());
+                column.monospace(format!("{} {value}", ["X", "Y", "Z", "W"][axis]));
+            }
+        }
+    });
+}
+
+/// Inspector controls publish one relative TRS delta after the user presses
+/// Apply. The caller owns document validation and the undo transaction.
+pub fn scene_transform_controls(
+    ui: &mut Ui,
+    viewer: &Viewer,
+    selected: &BTreeSet<SceneNodeId>,
+    read_only: bool,
+    language: Language,
+) -> Option<TransformEdit> {
+    if selected.is_empty() {
+        return None;
+    }
+    ui.separator();
+    ui.heading(text("scene.transform", language));
+    let space_id = ui.make_persistent_id("scene.transform.space");
+    let mut world = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(space_id).unwrap_or(false));
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut world, false, text("scene.local_space", language));
+        ui.selectable_value(&mut world, true, text("scene.world_space", language));
+    });
+    ui.ctx().data_mut(|data| data.insert_temp(space_id, world));
+    show_current_trs(ui, viewer, selected, world, language);
+    let draft_id = ui.make_persistent_id((
+        "scene.transform.draft",
+        world,
+        selected.iter().map(|id| id.0).collect::<Vec<_>>(),
+    ));
+    let mut draft = ui.ctx().data(|data| {
+        data.get_temp::<TransformDraft>(draft_id)
+            .unwrap_or_default()
+    });
+    ui.label(text("scene.transform_delta", language));
+    for (index, label) in [(0, "X"), (1, "Y"), (2, "Z")] {
+        let value = &mut draft.translation[index];
+        ui.horizontal(|ui| {
+            ui.label(label);
+            ui.add_enabled(!read_only, egui::DragValue::new(value).speed(0.05));
+        });
+    }
+    ui.label(text("scene.rotation_quaternion", language));
+    for (index, label) in [(0, "X"), (1, "Y"), (2, "Z"), (3, "W")] {
+        let value = &mut draft.rotation_xyzw[index];
+        ui.horizontal(|ui| {
+            ui.label(label);
+            ui.add_enabled(!read_only, egui::DragValue::new(value).speed(0.01));
+        });
+    }
+    ui.label(text("scene.scale_delta", language));
+    for (index, label) in [(0, "X"), (1, "Y"), (2, "Z")] {
+        let value = &mut draft.scale[index];
+        ui.horizontal(|ui| {
+            ui.label(label);
+            ui.add_enabled(
+                !read_only,
+                egui::DragValue::new(value)
+                    .speed(0.01)
+                    .range(0.001..=1_000_000.0),
+            );
+        });
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(draft_id, draft));
+    let mut response = ui.add_enabled(
+        !read_only,
+        egui::Button::new(text("scene.apply_transform", language)),
+    );
+    if read_only {
+        response = response.on_disabled_hover_text(text("scene.transform_readonly", language));
+    }
+    let rotation = Quat::from_array(draft.rotation_xyzw);
+    let rotation = if rotation.is_finite() && rotation.length_squared() > f32::EPSILON {
+        rotation.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    response.clicked().then_some(TransformEdit {
+        world,
+        translation: draft.translation,
+        rotation_xyzw: rotation.to_array(),
+        scale: draft.scale,
+    })
 }
 
 fn visibility(value: bool, language: Language) -> &'static str {

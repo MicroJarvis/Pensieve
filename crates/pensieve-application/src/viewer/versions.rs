@@ -264,6 +264,12 @@ impl Viewer {
         self.replacements.remove(&id);
         self.hidden_groups.remove(&id);
         self.scene_names.remove(&id);
+        self.node_transforms.remove(&id);
+        self.view_visibility.remove(&id);
+        if self.solo_node == Some(id) {
+            self.solo_node = None;
+            self.solo_snapshot = None;
+        }
         if self.preview == Some(id) {
             self.preview = self
                 .project()

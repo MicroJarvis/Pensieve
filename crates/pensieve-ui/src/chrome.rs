@@ -407,6 +407,15 @@ pub fn welcome(
     language: crate::i18n::Language,
     preview: Option<&str>,
 ) -> Option<crate::WelcomeAction> {
+    welcome_with_recent(ui, language, preview, &[])
+}
+
+pub fn welcome_with_recent(
+    ui: &mut Ui,
+    language: crate::i18n::Language,
+    preview: Option<&str>,
+    recent: &[(std::path::PathBuf, bool)],
+) -> Option<crate::WelcomeAction> {
     use crate::{WelcomeAction, WelcomeCard};
     use egui::{Button, RichText};
     let tr = |key| crate::i18n::text(key, language).unwrap();
@@ -439,6 +448,41 @@ pub fn welcome(
                 }
             });
         ui.add_space(28.);
+        if !recent.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.heading(crate::i18n::text("project.recent", language).unwrap());
+                for (path, valid) in recent {
+                    ui.horizontal(|ui| {
+                        let label = if *valid {
+                            path.to_string_lossy().to_string()
+                        } else {
+                            format!(
+                                "{} · {}",
+                                path.to_string_lossy(),
+                                crate::i18n::text("project.recent_missing", language).unwrap()
+                            )
+                        };
+                        if ui.button(label).clicked() {
+                            action = Some(if *valid {
+                                crate::WelcomeAction::Recent(path.clone())
+                            } else {
+                                crate::WelcomeAction::Relocate(path.clone())
+                            });
+                        }
+                        if ui
+                            .small_button("×")
+                            .on_hover_text(
+                                crate::i18n::text("project.recent_remove", language).unwrap(),
+                            )
+                            .clicked()
+                        {
+                            action = Some(crate::WelcomeAction::RemoveRecent(path.clone()));
+                        }
+                    });
+                }
+            });
+            ui.add_space(20.);
+        }
         ui.weak(tr("welcome.begin"));
         ui.add_space(10.);
         ui.allocate_ui_with_layout(

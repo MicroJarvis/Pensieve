@@ -371,6 +371,11 @@ entries![
     ("dock.add_group_hint", "添加一个场景组", "Add a scene group"),
     ("dock.local_visibility", "本地可见性", "Local visibility"),
     (
+        "dock.solo_visibility",
+        "Alt+点击独显，恢复原显隐",
+        "Alt-click to solo, click again to restore"
+    ),
+    (
         "dock.search_empty",
         "没有找到“{query}”",
         "No results for “{query}”"
@@ -398,6 +403,38 @@ entries![
     ("scene.parameters", "参数 {bytes} B", "Parameters {bytes} B"),
     ("scene.visible", "可见", "Visible"),
     ("scene.hidden", "隐藏", "Hidden"),
+    (
+        "scene.restore_all_visibility",
+        "恢复全部显示",
+        "Restore all visibility"
+    ),
+    (
+        "scene.transform_invalid",
+        "变换无效或父变换不可逆，整批操作已拒绝。",
+        "The transform is invalid or a parent is singular. The batch was rejected."
+    ),
+    (
+        "scene.transform_readonly",
+        "只读工程不能编辑变换。",
+        "Transforms cannot be edited in read-only projects."
+    ),
+    ("scene.transform", "变换", "Transform"),
+    ("scene.transform_current", "当前变换", "Current transform"),
+    ("scene.mixed", "混合", "Mixed"),
+    ("scene.local_space", "局部空间", "Local space"),
+    ("scene.world_space", "世界空间", "World space"),
+    ("scene.transform_delta", "平移增量", "Translation delta"),
+    (
+        "scene.rotation_quaternion",
+        "旋转四元数",
+        "Rotation quaternion"
+    ),
+    ("scene.scale_delta", "缩放增量", "Scale delta"),
+    (
+        "scene.apply_transform",
+        "应用相对变换",
+        "Apply relative transform"
+    ),
     ("scene.type.group", "组", "Group"),
     ("scene.type.model", "模型", "Model"),
     ("scene.type.camera", "相机", "Camera"),
@@ -468,6 +505,8 @@ entries![
     ("project.save", "保存工程", "Save Project"),
     ("project.save_as", "另存为", "Save As"),
     ("project.recent", "最近打开", "Recent Projects"),
+    ("project.recent_missing", "路径不存在", "Path not found"),
+    ("project.recent_remove", "从列表移除", "Remove from recent"),
     ("project.copy_path", "复制路径", "Copy Path"),
     ("vram.lite", "轻量 2G", "Lite 2G"),
     ("vram.std", "标准 4G", "Std 4G"),
@@ -640,9 +679,63 @@ entries![
     ),
     (
         "export.draft_only",
-        "体积估算不含文件头，实际压缩率取决于内容。确认草稿不会写入文件。",
-        "Size excludes headers and varies with compression. Confirming this draft will not write a file."
+        "多模型合并仅支持预检。请选择单个实例后导出，确认草稿不会写入文件。",
+        "Multi-model merging is preview only. Select one instance to export. Confirming this draft writes no file."
     ),
+    (
+        "export.import_history",
+        "导入记录与诊断",
+        "Import history and diagnostics"
+    ),
+    ("export.publish", "开始导出", "Start export"),
+    (
+        "export.no_replace",
+        "仅导出该资产的原始版本，不合并场景变换。已有文件将保留，请使用新文件名。",
+        "Exports the asset in its own frame. Choose a new name to preserve existing files."
+    ),
+    ("export.busy", "导出中 {percent}%", "Exporting {percent}%"),
+    (
+        "export.busy_hint",
+        "当前导出正在进行，请等待完成后再开始新的导出。",
+        "An export is already running. Wait for it to finish before starting another."
+    ),
+    ("export.encoding", "正在编码", "Encoding"),
+    ("export.writing", "正在写入", "Writing"),
+    ("export.publishing", "正在发布", "Publishing"),
+    (
+        "export.wait",
+        "正在等待导出安全结束…",
+        "Waiting for export to finish safely…"
+    ),
+    (
+        "export.exists",
+        "目标文件已存在。请改用新文件名。",
+        "File already exists. Choose a new name."
+    ),
+    (
+        "export.unavailable",
+        "源版本不可用，请重新选择模型。",
+        "Source version unavailable. Select the model again."
+    ),
+    (
+        "export.encode_error",
+        "编码失败，请检查模型数据和参数。",
+        "Encoding failed. Check the model and settings."
+    ),
+    (
+        "export.write_error",
+        "写入失败，请检查输出路径、权限和磁盘空间。",
+        "Write failed. Check the path, permissions and free space."
+    ),
+    ("export.failed", "导出失败", "Export failed"),
+    ("export.details", "查看原因", "View reason"),
+    ("export.copy_details", "复制详情", "Copy details"),
+    ("export.locate", "定位结果", "Locate result"),
+    ("export.clear", "清除导出记录", "Clear completed exports"),
+    ("export.dismiss", "收起", "Dismiss"),
+    ("export.version", "SOG 版本", "SOG version"),
+    ("export.exported", "已导出 {path}", "Exported {path}"),
+    ("export.step", "第 {step} 步", "Step {step}"),
     ("export.start", "确认草稿", "Confirm draft"),
     ("export.cancel", "取消", "Cancel"),
     ("menu.legacy_export", "旧版直接导出", "Legacy direct export"),

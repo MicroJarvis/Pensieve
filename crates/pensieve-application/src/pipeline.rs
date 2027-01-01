@@ -432,10 +432,17 @@ fn prepare_export(
     Ok(tmp)
 }
 
+/// Shared final no-replace operation. Callers own cancellation arbitration.
+pub(crate) fn publish_export(
+    tmp: tempfile::TempPath,
+    path: &Path,
+) -> Result<(), tempfile::PathPersistError> {
+    tmp.persist_noclobber(path)
+}
+
 fn commit_export(tmp: tempfile::TempPath, path: &Path, cancel: &Cancellation) -> Result<(), Error> {
     cancel.check()?;
-    tmp.persist_noclobber(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    publish_export(tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(())
 }
 
