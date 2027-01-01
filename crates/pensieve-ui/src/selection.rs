@@ -1,7 +1,11 @@
 //! Controls for a locked edit viewport. The displayed count is derived from
 //! the published set so a rejected edit cannot leave an optimistic UI count.
+use crate::i18n::{self, Language};
 use pensieve_application::picking::{EditPicks, LockedInstance};
-use pensieve_editor::selection::{Operation, PickingMode, SelectionSet};
+use pensieve_editor::{
+    outlier::OutlierQuery,
+    selection::{Operation, PickingMode, SelectionSet},
+};
 use pensieve_gpu::Gpu;
 use pensieve_viewport::picking::PickQuery;
 
@@ -14,8 +18,16 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 pub struct SelectionPanel {
     pub tool: SelectionTool,
     pub mode: PickingMode,
+    pub last_depth_mode: PickingMode,
     operation: Operation,
     radius: f32,
+    color: [f32; 3],
+    color_threshold: f32,
+    opacity: [f32; 2],
+    outlier_radius: f32,
+    outlier_neighbors: u32,
+    language: Language,
+    apply_special: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,11 +38,25 @@ pub enum SelectionTool {
     Brush,
     Sphere,
     Box,
+    Color,
+    Opacity,
+    Outlier,
 }
 
 impl SelectionTool {
     fn is_world(self) -> bool {
         matches!(self, Self::Sphere | Self::Box)
+    }
+
+    pub fn is_screen(self) -> bool {
+        matches!(
+            self,
+            Self::Click | Self::Rectangle | Self::Lasso | Self::Brush
+        )
+    }
+
+    pub fn is_special(self) -> bool {
+        matches!(self, Self::Color | Self::Opacity | Self::Outlier)
     }
 }
 
@@ -39,15 +65,103 @@ impl Default for SelectionPanel {
         Self {
             tool: SelectionTool::Click,
             mode: PickingMode::VisibleOnly,
+            last_depth_mode: PickingMode::VisibleOnly,
             operation: Operation::Replace,
             radius: 8.,
+            color: [0.5; 3],
+            color_threshold: 0.2,
+            opacity: [0., 1.],
+            outlier_radius: 1.,
+            outlier_neighbors: 1,
+            language: Language::En,
+            apply_special: false,
         }
     }
 }
 
 impl SelectionPanel {
+    pub fn tool(&self) -> SelectionTool {
+        self.tool
+    }
+
+    pub fn set_tool(&mut self, tool: SelectionTool) {
+        if self.tool != tool {
+            self.tool = tool;
+        }
+    }
+
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
+    }
+
+    pub fn adjust_radius(&mut self, delta: f32) {
+        if delta.is_finite() {
+            self.radius = (self.radius + delta).clamp(8., 200.);
+        }
+    }
+
+    pub fn radius(&self) -> f32 {
+        self.radius
+    }
+
+    pub fn toggle_depth_mode(&mut self) {
+        if self.mode == PickingMode::Through {
+            self.mode = self.last_depth_mode;
+        } else {
+            self.last_depth_mode = self.mode;
+            self.mode = PickingMode::Through;
+        }
+    }
+
+    pub fn set_depth_mode(&mut self, mode: PickingMode) {
+        if mode != PickingMode::Through {
+            self.last_depth_mode = mode;
+        }
+        self.mode = mode;
+    }
+
+    pub fn mode(&self) -> PickingMode {
+        self.mode
+    }
+
+    pub fn take_special_apply(&mut self) -> bool {
+        std::mem::take(&mut self.apply_special)
+    }
+
+    pub fn color_query(
+        &self,
+        camera_pos: [f32; 3],
+        sh: pensieve_gpu::color_select::ShEvaluation,
+    ) -> pensieve_gpu::color_select::ColorSelectQuery {
+        pensieve_gpu::color_select::ColorSelectQuery::new(
+            self.color,
+            self.color_threshold,
+            pensieve_gpu::color_select::ColorSpace::LinearRgb,
+            sh,
+            camera_pos,
+        )
+    }
+
+    pub fn opacity_query(&self) -> pensieve_gpu::opacity_select::OpacitySelectQuery {
+        pensieve_gpu::opacity_select::OpacitySelectQuery::new(self.opacity[0], self.opacity[1])
+    }
+
+    pub fn outlier_query(&self) -> OutlierQuery {
+        OutlierQuery::new(self.outlier_radius, self.outlier_neighbors as f32)
+    }
+
     pub fn operation(&self) -> Operation {
         self.operation
+    }
+
+    pub fn operation_with_modifiers(&self, modifiers: egui::Modifiers) -> Operation {
+        if modifiers.alt {
+            Operation::Subtract
+        } else if modifiers.shift {
+            Operation::Union
+        } else {
+            self.operation
+        }
     }
 
     pub fn accept(
@@ -77,62 +191,111 @@ impl SelectionPanel {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, count: usize) -> bool {
-        self.toolbar(ui, count, false)
+        self.toolbar(ui, count, true)
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, count: usize, world_tools: bool) -> bool {
+    fn toolbar(&mut self, ui: &mut egui::Ui, count: usize, _world_tools: bool) -> bool {
+        let language = self.language;
+        let tr = |key| i18n::text(key, language).unwrap_or(key);
         ui.horizontal_wrapped(|ui| {
-            for (tool, label) in [
-                (SelectionTool::Click, "Click"),
-                (SelectionTool::Rectangle, "Rectangle"),
-                (SelectionTool::Lasso, "Lasso"),
-                (SelectionTool::Brush, "Brush"),
+            for (tool, key) in [
+                (SelectionTool::Click, "selection.tool.click"),
+                (SelectionTool::Rectangle, "selection.tool.rectangle"),
+                (SelectionTool::Lasso, "selection.tool.lasso"),
+                (SelectionTool::Brush, "selection.tool.brush"),
+                (SelectionTool::Sphere, "selection.tool.sphere"),
+                (SelectionTool::Box, "selection.tool.box"),
+                (SelectionTool::Color, "selection.tool.color"),
+                (SelectionTool::Opacity, "selection.tool.opacity"),
+                (SelectionTool::Outlier, "selection.tool.outlier"),
             ] {
-                ui.selectable_value(&mut self.tool, tool, label);
-            }
-            if world_tools {
-                ui.selectable_value(&mut self.tool, SelectionTool::Sphere, "Sphere");
-                ui.selectable_value(&mut self.tool, SelectionTool::Box, "Box");
+                let response = ui.selectable_value(&mut self.tool, tool, tr(key));
+                if response.changed() {
+                    self.apply_special = false;
+                }
             }
             if self.tool == SelectionTool::Brush {
-                ui.label("Radius");
+                ui.label(tr("selection.radius"));
                 ui.add(
                     egui::DragValue::new(&mut self.radius)
-                        .range(0.1..=512.)
+                        .range(8.0..=200.0)
                         .speed(0.25)
                         .suffix(" pt"),
                 );
+                self.radius = self.radius.clamp(8., 200.);
+            } else if self.tool == SelectionTool::Color {
+                for value in &mut self.color {
+                    ui.add(egui::DragValue::new(value).range(0.0..=1.0).speed(0.01));
+                }
+                ui.label(tr("selection.threshold"));
+                ui.add(
+                    egui::DragValue::new(&mut self.color_threshold)
+                        .range(0.0..=1.73205)
+                        .speed(0.01),
+                );
+                self.apply_special = ui.button(tr("selection.apply")).clicked();
+            } else if self.tool == SelectionTool::Opacity {
+                ui.label(tr("selection.opacity_min"));
+                ui.add(egui::DragValue::new(&mut self.opacity[0]).range(0.0..=1.0));
+                ui.label(tr("selection.opacity_max"));
+                ui.add(egui::DragValue::new(&mut self.opacity[1]).range(0.0..=1.0));
+                self.opacity[0] = self.opacity[0].clamp(0., 1.);
+                self.opacity[1] = self.opacity[1].clamp(self.opacity[0], 1.);
+                self.apply_special = ui.button(tr("selection.apply")).clicked();
+            } else if self.tool == SelectionTool::Outlier {
+                ui.label(tr("selection.outlier_radius"));
+                ui.add(
+                    egui::DragValue::new(&mut self.outlier_radius)
+                        .range(0.0001..=1e6)
+                        .speed(0.01),
+                );
+                ui.label(tr("selection.outlier_neighbors"));
+                ui.add(egui::DragValue::new(&mut self.outlier_neighbors).range(0..=1 << 24));
+                self.apply_special = ui.button(tr("selection.apply")).clicked();
             }
-            ui.separator();
-            if !self.tool.is_world() {
+            if !self.tool.is_world() && !self.tool.is_special() {
                 for (mode, label) in [
-                    (PickingMode::VisibleOnly, "Visible"),
-                    (PickingMode::Through, "Through"),
-                    (PickingMode::Dominant, "Dominant"),
+                    (PickingMode::VisibleOnly, tr("selection.mode.visible")),
+                    (PickingMode::Through, tr("selection.mode.through")),
+                    (PickingMode::Dominant, tr("selection.mode.dominant")),
                 ] {
-                    ui.selectable_value(&mut self.mode, mode, label);
+                    let response = ui.selectable_label(self.mode == mode, label);
+                    if response.clicked() {
+                        self.set_depth_mode(mode);
+                    }
                 }
                 ui.separator();
             }
-            for op in [
-                Operation::Replace,
-                Operation::Union,
-                Operation::Intersect,
-                Operation::Subtract,
-                Operation::Toggle,
-            ] {
-                let label = if (self.tool == SelectionTool::Brush || self.tool.is_world())
-                    && op == Operation::Union
-                {
-                    "Add".to_string()
-                } else {
-                    format!("{op:?}")
-                };
-                ui.selectable_value(&mut self.operation, op, label);
+            if !self.tool.is_special() {
+                for (op, label) in [
+                    (Operation::Replace, tr("selection.op.replace")),
+                    (
+                        Operation::Union,
+                        if self.tool == SelectionTool::Brush || self.tool.is_world() {
+                            tr("selection.op.add")
+                        } else {
+                            tr("selection.op.union")
+                        },
+                    ),
+                    (Operation::Intersect, tr("selection.op.intersect")),
+                    (Operation::Subtract, tr("selection.op.subtract")),
+                    (Operation::Toggle, tr("selection.op.toggle")),
+                ] {
+                    ui.selectable_value(&mut self.operation, op, label);
+                }
             }
-            ui.label(format!("Selected {count}"));
-            ui.add_enabled(count != 0, egui::Button::new("Clear"))
-                .clicked()
+            ui.label(
+                i18n::format(
+                    "selection.selected",
+                    language,
+                    &[("count", &count.to_string())],
+                )
+                .unwrap_or_else(|| format!("Selected {count}")),
+            );
+            let clear = ui
+                .add_enabled(count != 0, egui::Button::new(tr("selection.clear")))
+                .on_disabled_hover_text(tr("selection.clear_disabled"));
+            clear.clicked()
         })
         .inner
     }
@@ -186,4 +349,52 @@ fn count_modes_and_clear_follow_the_active_instance() {
     assert!(!click(0, "Clear"));
     assert_eq!(panel.mode, PickingMode::Through);
     assert_eq!(panel.operation(), Operation::Subtract);
+}
+
+#[test]
+fn nine_tools_and_temporary_modifiers_are_bounded() {
+    let mut panel = SelectionPanel::default();
+    let tools = [
+        SelectionTool::Click,
+        SelectionTool::Rectangle,
+        SelectionTool::Lasso,
+        SelectionTool::Brush,
+        SelectionTool::Sphere,
+        SelectionTool::Box,
+        SelectionTool::Color,
+        SelectionTool::Opacity,
+        SelectionTool::Outlier,
+    ];
+    for tool in tools {
+        panel.set_tool(tool);
+        assert_eq!(panel.tool(), tool);
+    }
+    panel.adjust_radius(-1000.);
+    assert_eq!(panel.radius(), 8.);
+    panel.adjust_radius(1000.);
+    assert_eq!(panel.radius(), 200.);
+    assert_eq!(
+        panel.operation_with_modifiers(egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        }),
+        Operation::Union
+    );
+    assert_eq!(
+        panel.operation_with_modifiers(egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        }),
+        Operation::Subtract
+    );
+    assert_eq!(panel.operation(), Operation::Replace);
+    panel.toggle_depth_mode();
+    assert_eq!(panel.mode(), PickingMode::Through);
+    panel.toggle_depth_mode();
+    assert_eq!(panel.mode(), PickingMode::VisibleOnly);
+    panel.set_depth_mode(PickingMode::Dominant);
+    panel.toggle_depth_mode();
+    assert_eq!(panel.mode(), PickingMode::Through);
+    panel.toggle_depth_mode();
+    assert_eq!(panel.mode(), PickingMode::Dominant);
 }
