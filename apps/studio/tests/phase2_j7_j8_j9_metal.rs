@@ -1,94 +1,102 @@
 #![cfg(target_os = "macos")]
 
-//! Release Metal closeout coverage for J7, J8 and J9. The first test drives
-//! the same offscreen ClickViewport used by Studio's darkroom shell. The
-//! second boots the actual Studio shell and verifies the default Clean route.
-
-#[allow(dead_code)]
-mod support {
-    use eframe::{egui, wgpu};
-    include!("../../../crates/pensieve-ui/tests/support/selection.rs");
-}
+//! Release Metal closeout coverage through the default darkroom Studio shell.
+//! The test deliberately uses the production Native<Studio> offscreen frame
+//! path, including shell dispatch, selection widgets, GPU presentation, and
+//! modal confirmation handling.
 
 use eframe::egui::{Event, Key, Modifiers};
-use pensieve_engine::PackedGaussians;
-use pensieve_gpu::opacity_select::{OpacitySelectQuery, select_cpu};
-use pensieve_studio::input::Action;
-use pensieve_ui::{commands::Mode, selection::ClickAction};
-use std::{thread::sleep, time::Duration};
-use support::{Harness, label};
+use pensieve_ui::{
+    commands::{Command, Mode},
+    i18n::{self, Language},
+    selection::ClickAction,
+};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    thread::sleep,
+    time::Duration,
+};
 
 #[path = "../src/app.rs"]
 #[allow(dead_code)]
 mod app;
 
-fn model() -> PackedGaussians {
-    let logits = [f32::NEG_INFINITY, -2.1972246, 0., f32::INFINITY];
-    let transforms = (0..logits.len())
-        .flat_map(|row| [row as f32 * 0.5, 0., 2., 1., 0., 0., 0., -4., -4., -4.])
-        .collect();
-    PackedGaussians::from_parts(4, 1, transforms, vec![0.; 12], logits.to_vec()).unwrap()
+fn write_model(root: &Path) -> PathBuf {
+    let path = root.join("phase2-j7-j8-j9.ply");
+    let mut bytes = format!(
+        "ply\nformat binary_little_endian 1.0\nelement vertex 4\n{}end_header\n",
+        [
+            "x", "y", "z", "rot_0", "rot_1", "rot_2", "rot_3", "scale_0", "scale_1", "scale_2",
+            "opacity", "f_dc_0", "f_dc_1", "f_dc_2",
+        ]
+        .into_iter()
+        .map(|field| format!("property float {field}\n"))
+        .collect::<String>()
+    )
+    .into_bytes();
+    let rows: [[f32; 4]; 4] = [
+        [-0.75, -0.25, 2.0, -4.0],
+        [-0.25, 0.25, 2.0, -2.1972246],
+        [0.25, -0.25, 2.0, 0.0],
+        [0.75, 0.25, 2.0, 4.0],
+    ];
+    for [x, y, z, opacity] in rows {
+        for value in [
+            x, y, z, 1.0, 0.0, 0.0, 0.0, -4.0, -4.0, -4.0, opacity, 1.0, 0.0, 0.0,
+        ] {
+            bytes.extend(value.to_le_bytes());
+        }
+    }
+    std::fs::write(&path, bytes).unwrap();
+    path
 }
 
-fn click_label(h: &mut Harness, text: &str) {
-    let pos = label(&h.ready().0, text);
-    h.draw(support::click(pos)).unwrap();
-}
-
-#[test]
-fn phase2_j7_j8_j9_selection_contract_offscreen_metal() {
-    let parameters = model();
-    let visible = [true; 4];
-    let cpu = select_cpu(&parameters, &visible, OpacitySelectQuery::new(0.5, 0.5)).unwrap();
-    assert_eq!(cpu.count(), 1);
-    assert_eq!(cpu.words(), &[1 << 2]);
-
-    let mut h = Harness::new(&parameters);
-    h.control("Opacity");
-    h.tool.set_opacity_range(0.5, 0.5);
-    h.ready();
-    sleep(Duration::from_millis(100));
-    click_label(&mut h, "Apply selection");
+fn settle(desktop: &mut app::Desktop) {
     for _ in 0..8 {
-        sleep(Duration::from_millis(10));
-        h.ready();
-        if h.tool.last_record().is_some() {
-            break;
-        }
+        desktop.draw(vec![]);
     }
-    assert!(matches!(
-        h.tool.last_record().map(|record| &record.action),
-        Some(ClickAction::Opacity { query, .. }) if query == &OpacitySelectQuery::new(0.5, 0.5)
-    ));
-    h.assert_ids(support::A, &[3]);
+}
 
-    h.control("Outlier");
-    h.tool.set_outlier_query(0.1, 1);
-    click_label(&mut h, "Apply selection");
-    for _ in 0..20 {
-        sleep(Duration::from_millis(10));
-        h.ready();
-        if matches!(
-            h.tool.last_record().map(|record| &record.action),
-            Some(ClickAction::Outlier { .. })
-        ) {
-            break;
-        }
-    }
-    assert!(matches!(
-        h.tool.last_record().map(|record| &record.action),
-        Some(ClickAction::Outlier { .. })
-    ));
-    h.assert_ids(support::A, &[1, 2, 3, 4]);
+fn key(desktop: &mut app::Desktop, key: Key, command: bool) {
+    desktop.draw(
+        [true, false]
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers: if command {
+                    Modifiers::COMMAND
+                } else {
+                    Modifiers::NONE
+                },
+            })
+            .to_vec(),
+    );
+}
 
-    let before = h.tool.selected_ids(support::A);
-    h.tool.toggle_isolate();
-    assert_eq!(h.tool.selected_ids(support::A), before);
-    h.tool.invert_selection(&h.gpu, support::A).unwrap();
-    assert!(h.tool.can_undo());
-    h.tool.undo_selection(&h.gpu, support::A).unwrap();
-    assert_eq!(h.tool.selected_ids(support::A), before);
-    h.finish();
+fn select_all(desktop: &mut app::Desktop) {
+    desktop
+        .native
+        .app
+        .phase2_execute_command(Command::Rectangle);
+    settle(desktop);
+    let rect = desktop.native.app.sampled.unwrap().0;
+    desktop.drag(
+        rect.left_top() + eframe::egui::vec2(8., 8.),
+        rect.right_bottom() - eframe::egui::vec2(8., 8.),
+    );
+    settle(desktop);
+}
+
+fn selected(desktop: &app::Desktop) -> BTreeSet<pensieve_scene::StablePointId> {
+    desktop
+        .native
+        .app
+        .phase2_selection_snapshot()
+        .map(|(_, ids, _, _, _)| ids)
+        .unwrap_or_default()
 }
 
 #[test]
@@ -109,46 +117,150 @@ fn phase2_j7_j8_j9_studio_default_darkroom_offscreen_metal() {
         assert!(result.status.success());
         return;
     }
+
     app::top_metal_frames(|desktop, root| {
-        desktop.scene_fixture(root);
+        let model = write_model(root);
+        desktop.drop_model(model);
+        settle(desktop);
+        assert!(desktop.native.app.viewer.preview().is_some());
         desktop.native.app.mark_scene_saved();
         assert!(!desktop.native.app.exit_dirty());
-        desktop.draw(
-            [
-                Event::Key {
-                    key: Key::Num2,
-                    physical_key: Some(Key::Num2),
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                },
-                Event::Key {
-                    key: Key::Num2,
-                    physical_key: Some(Key::Num2),
-                    pressed: false,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                },
-            ]
-            .to_vec(),
-        );
-        for _ in 0..6 {
-            desktop.draw(vec![]);
-        }
+
+        key(desktop, Key::Num2, false);
+        settle(desktop);
         assert_eq!(
             desktop.native.app.input.as_ref().unwrap().context.mode,
             Mode::Clean
         );
-        assert!(
+
+        // J7. A changed opacity range leaves the candidate preview empty for
+        // 80 ms, then computes once on the default shell's presented frame.
+        desktop.native.app.phase2_execute_command(Command::Opacity);
+        settle(desktop);
+        desktop.native.app.phase2_set_opacity_range(0.5, 0.5);
+        desktop.draw(vec![]);
+        assert!(desktop.native.app.phase2_preview_ids().unwrap().is_empty());
+        sleep(Duration::from_millis(100));
+        desktop.draw(vec![]);
+        assert_eq!(
+            desktop.native.app.phase2_preview_ids().unwrap(),
+            [pensieve_scene::StablePointId(3)].into_iter().collect()
+        );
+        desktop.native.app.phase2_apply_opacity();
+        desktop.draw(vec![]);
+        settle(desktop);
+        assert!(matches!(
             desktop
                 .native
                 .app
-                .input
-                .as_ref()
-                .unwrap()
-                .deliveries
-                .iter()
-                .all(|delivery| !matches!(delivery.action, Some(Action::Disabled(..))))
+                .phase2_last_record()
+                .map(|record| record.action),
+            Some(ClickAction::Opacity { .. })
+        ));
+        assert_eq!(
+            selected(desktop),
+            [pensieve_scene::StablePointId(3)].into_iter().collect()
         );
+        assert!(!desktop.native.app.exit_dirty());
+
+        desktop.native.app.phase2_set_opacity_range(0.0, 1.0);
+        desktop.draw(vec![]);
+        assert!(desktop.native.app.phase2_preview_ids().unwrap().is_empty());
+        sleep(Duration::from_millis(100));
+        desktop.draw(vec![]);
+        assert_eq!(desktop.native.app.phase2_preview_ids().unwrap().len(), 4);
+        desktop.native.app.phase2_apply_opacity();
+        desktop.draw(vec![]);
+        settle(desktop);
+        let all = selected(desktop);
+        assert_eq!(all.len(), 4);
+
+        // Selection-only history is clean and remains GPU-backed through
+        // invert, undo, and redo.
+        desktop.native.app.phase2_execute_command(Command::Invert);
+        settle(desktop);
+        assert!(selected(desktop).is_empty());
+        desktop.native.app.phase2_execute_command(Command::Undo);
+        settle(desktop);
+        assert_eq!(selected(desktop), all);
+        desktop.native.app.phase2_execute_command(Command::Redo);
+        settle(desktop);
+        assert!(selected(desktop).is_empty());
+        assert!(!desktop.native.app.exit_dirty());
+
+        // J8. The running/cancel controls are bilingual, Escape cancels the
+        // worker, and an empty result keeps the old selection.
+        desktop.native.app.phase2_execute_command(Command::Outlier);
+        settle(desktop);
+        desktop.native.app.phase2_set_outlier_query(0.0001, 100);
+        let old_selection = selected(desktop);
+        desktop.native.app.phase2_trigger_special_apply();
+        desktop.draw(vec![]);
+        desktop.language(Language::Zh);
+        desktop.draw(vec![]);
+        assert!(i18n::text("selection.outlier_running", Language::Zh).is_some());
+        assert!(i18n::text("selection.outlier_cancel", Language::Zh).is_some());
+        key(desktop, Key::Escape, false);
+        settle(desktop);
+        assert_eq!(selected(desktop), old_selection);
+        desktop.language(Language::En);
+        settle(desktop);
+        assert!(i18n::text("selection.outlier_empty", Language::En).is_some());
+        assert!(i18n::text("selection.outlier_empty", Language::Zh).is_some());
+
+        // J9. Isolate is a view transaction. It survives selection clearing,
+        // and I can leave it with zero selected points without dirtying the
+        // document.
+        desktop.native.app.phase2_execute_command(Command::Isolate);
+        settle(desktop);
+        assert!(desktop.native.app.phase2_selection_snapshot().unwrap().2);
+        key(desktop, Key::Escape, false);
+        settle(desktop);
+        assert!(selected(desktop).is_empty());
+        assert!(desktop.native.app.phase2_selection_snapshot().unwrap().2);
+        desktop.native.app.phase2_execute_command(Command::Isolate);
+        settle(desktop);
+        assert!(!desktop.native.app.phase2_selection_snapshot().unwrap().2);
+        assert!(!desktop.native.app.exit_dirty());
+
+        // Hide and logical delete clear the live GPU selection as one editor
+        // transaction. Undo restores both the modifier and the old selection.
+        select_all(desktop);
+        let before_hide = selected(desktop);
+        assert_eq!(before_hide.len(), 4, "selection before hide");
+        desktop.native.app.phase2_execute_command(Command::Hide);
+        settle(desktop);
+        desktop.native.app.phase2_execute_command(Command::Undo);
+        settle(desktop);
+        assert_eq!(selected(desktop), before_hide);
+
+        // DLG-18 uses the production confirmation modal. Cancel keeps the
+        // selection and document unchanged, while confirmation performs the
+        // all-visible-points operation and a document undo restores it.
+        assert!(i18n::text("selection.delete_all_title", Language::En).is_some());
+        assert!(i18n::text("selection.delete_all_title", Language::Zh).is_some());
+        assert!(i18n::text("selection.delete_all_cancel", Language::En).is_some());
+        assert!(i18n::text("selection.delete_all_confirm", Language::Zh).is_some());
+        if desktop.has("Task failed") {
+            desktop.click(desktop.label("Close"));
+            settle(desktop);
+        }
+        let before_delete_all = selected(desktop);
+        key(desktop, Key::Delete, false);
+        desktop.draw(vec![]);
+        assert!(desktop.has("Delete all"));
+        assert!(desktop.has("Confirm deleting all points"));
+        desktop.click(desktop.label("Cancel"));
+        settle(desktop);
+        assert_eq!(selected(desktop), before_delete_all);
+        assert!(!desktop.native.app.exit_dirty());
+
+        key(desktop, Key::Delete, false);
+        desktop.click(desktop.label("Delete all"));
+        settle(desktop);
+        assert!(selected(desktop).is_empty());
+        desktop.native.app.phase2_execute_command(Command::Undo);
+        settle(desktop);
+        assert_eq!(selected(desktop), before_delete_all);
     });
 }

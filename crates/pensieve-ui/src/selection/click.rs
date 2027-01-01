@@ -137,6 +137,21 @@ struct OutlierJob {
     frame: EditFrame,
     camera: Camera,
     viewport: PixelViewport,
+    evaluated_source: Option<pensieve_scene::PointVersion>,
+    evaluated_stack: Option<u64>,
+}
+
+impl Drop for OutlierJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpacityPreviewKey {
+    frame: EditFrame,
+    evaluated_source: Option<pensieve_scene::PointVersion>,
+    evaluated_stack: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -199,8 +214,10 @@ pub struct ClickViewport {
     candidate_points: Vec<Pos2>,
     candidate_cache: Option<CandidateCacheKey>,
     opacity_preview: Option<OpacitySelection>,
+    opacity_preview_key: Option<OpacityPreviewKey>,
     opacity_preview_generation: u64,
     opacity_preview_due: Option<Instant>,
+    clear_after_frame: bool,
     outlier_job: Option<OutlierJob>,
     outlier_preview: Option<OutlierSelection>,
     outlier_reason: Option<String>,
@@ -548,8 +565,10 @@ impl ClickViewport {
             candidate_points: Vec::new(),
             candidate_cache: None,
             opacity_preview: None,
+            opacity_preview_key: None,
             opacity_preview_generation: 0,
             opacity_preview_due: None,
+            clear_after_frame: false,
             outlier_job: None,
             outlier_preview: None,
             outlier_reason: None,
@@ -580,7 +599,7 @@ impl ClickViewport {
             self.run.release(lease).expect("exclusive selection lease");
         }
         if let Some(job) = self.outlier_job.take() {
-            job.cancel.store(true, Ordering::Release);
+            drop(job);
         }
         self.outlier_preview = None;
         if let Some(pending) = self.pending.take() {
@@ -606,11 +625,12 @@ impl ClickViewport {
     pub fn set_tool(&mut self, tool: SelectionTool) {
         self.cancel_gesture();
         if let Some(job) = self.outlier_job.take() {
-            job.cancel.store(true, Ordering::Release);
+            drop(job);
         }
         self.outlier_reason = None;
         self.outlier_preview = None;
         self.opacity_preview = None;
+        self.opacity_preview_key = None;
         self.opacity_preview_due = None;
         self.candidate_cache = None;
         if tool != self.panel.tool {
@@ -642,7 +662,7 @@ impl ClickViewport {
     }
 
     pub fn escapes_to_viewport(&self) -> bool {
-        self.panel.tool.is_world() || self.panel.eyedropper()
+        self.panel.tool.is_world() || self.panel.eyedropper() || self.outlier_job.is_some()
     }
 
     pub fn adjust_radius(&mut self, delta: f32) {
@@ -656,6 +676,30 @@ impl ClickViewport {
 
     pub fn set_outlier_query(&mut self, radius: f32, neighbors: u32) {
         self.panel.set_outlier_query(radius, neighbors);
+    }
+
+    pub fn trigger_special_apply(&mut self) {
+        self.panel.trigger_special_apply();
+    }
+
+    pub fn apply_opacity_for_test(
+        &mut self,
+        gpu: &Gpu,
+        brush: &BrushViewer,
+        node: SceneNodeId,
+    ) -> Result<(), Failure> {
+        let shown = self.shown.as_ref().ok_or(EditError::StaleFrame)?;
+        let record = ClickRecord {
+            viewport: shown.viewport,
+            camera: shown.camera,
+            instance: node,
+            frame: shown.frame.clone(),
+            action: ClickAction::Opacity {
+                query: self.panel.opacity_query(),
+                operation: self.panel.operation(),
+            },
+        };
+        self.replay(gpu, brush, &record)
     }
 
     pub fn radius(&self) -> f32 {
@@ -688,6 +732,57 @@ impl ClickViewport {
 
     pub fn toggle_isolate(&mut self) {
         self.isolated = !self.isolated;
+    }
+
+    pub fn clear_selection(&mut self, gpu: &Gpu, node: SceneNodeId) -> Result<bool, Failure> {
+        self.clear_selection_impl(gpu, node, false)
+    }
+
+    pub fn clear_selection_for_edit(
+        &mut self,
+        gpu: &Gpu,
+        node: SceneNodeId,
+    ) -> Result<bool, Failure> {
+        self.clear_selection_impl(gpu, node, true)
+    }
+
+    pub fn request_clear_selection_for_edit(&mut self) {
+        self.clear_after_frame = true;
+    }
+
+    fn clear_selection_impl(
+        &mut self,
+        gpu: &Gpu,
+        node: SceneNodeId,
+        reset_history: bool,
+    ) -> Result<bool, Failure> {
+        if self.locked {
+            return Ok(false);
+        }
+        let display = self.shown.as_ref().ok_or(EditError::StaleFrame)?;
+        let lease = self.lease.ok_or(EditError::StaleLease)?;
+        let active = self.run.pick_instance(lease, &display.frame, node)?;
+        let before = self.selected_ids(node);
+        if before.is_empty() {
+            return Ok(false);
+        }
+        self.selection.clear(gpu, &active)?;
+        if reset_history {
+            self.selection_history.clear();
+            self.selection_history.push(BTreeSet::new());
+            self.selection_cursor = 0;
+        } else {
+            self.record_selection(before, BTreeSet::new());
+        }
+        self.dirty = true;
+        self.last = None;
+        Ok(true)
+    }
+
+    pub fn cancel_outlier(&mut self) {
+        self.outlier_job.take();
+        self.outlier_preview = None;
+        self.outlier_reason = None;
     }
 
     pub fn invert_selection(&mut self, gpu: &Gpu, node: SceneNodeId) -> Result<bool, Failure> {
@@ -1054,7 +1149,9 @@ impl ClickViewport {
             return;
         }
         if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            if self.panel.eyedropper() {
+            if self.outlier_job.is_some() {
+                self.cancel_outlier();
+            } else if self.panel.eyedropper() {
                 self.panel.eyedropper = false;
                 self.color_preview = None;
                 self.last_sample_pixel = None;
@@ -1354,6 +1451,17 @@ impl ClickViewport {
         if let Some(reason) = &self.outlier_reason {
             ui.colored_label(ui.visuals().error_fg_color, reason);
         }
+        if self.outlier_job.is_some() {
+            ui.horizontal(|ui| {
+                ui.label(i18n::text("selection.outlier_running", self.panel.language).unwrap());
+                if ui
+                    .button(i18n::text("selection.outlier_cancel", self.panel.language).unwrap())
+                    .clicked()
+                {
+                    self.cancel_outlier();
+                }
+            });
+        }
         if let Some(error) = self.panel.sample_error {
             let key = match error {
                 super::ColorSampleError::Transparent => "selection.transparent_sample",
@@ -1450,9 +1558,26 @@ impl ClickViewport {
             self.opacity_preview_generation = self.panel.opacity_generation();
             self.opacity_preview_due = Some(Instant::now() + Duration::from_millis(80));
             self.opacity_preview = None;
+            self.opacity_preview_key = None;
             self.candidate_ids.clear();
             self.candidate_points.clear();
             self.candidate_cache = None;
+        }
+        let opacity_key = OpacityPreviewKey {
+            frame: display.frame.clone(),
+            evaluated_source: display
+                .request
+                .evaluated()
+                .map(|scene| scene.source_version()),
+            evaluated_stack: display
+                .request
+                .evaluated()
+                .map(|scene| scene.stack_version()),
+        };
+        if self.panel.tool == SelectionTool::Opacity
+            && self.opacity_preview_key.as_ref() != Some(&opacity_key)
+        {
+            self.opacity_preview = None;
         }
         let key = CandidateCacheKey {
             tool: self.panel.tool,
@@ -1560,6 +1685,8 @@ impl ClickViewport {
         self.candidate_ids = candidate_ids;
         self.candidate_points = candidate_points;
         self.opacity_preview = opacity_selection;
+        self.opacity_preview_key =
+            (self.panel.tool == SelectionTool::Opacity).then_some(opacity_key);
         self.opacity_preview_due = None;
         self.candidate_cache = Some(key);
         Ok(())
@@ -1624,6 +1751,14 @@ impl ClickViewport {
             frame: display.frame.clone(),
             camera: display.camera,
             viewport: display.viewport,
+            evaluated_source: display
+                .request
+                .evaluated()
+                .map(|scene| scene.source_version()),
+            evaluated_stack: display
+                .request
+                .evaluated()
+                .map(|scene| scene.stack_version()),
         });
         Ok(())
     }
@@ -1665,6 +1800,16 @@ impl ClickViewport {
             || display.frame != job.frame
             || display.camera != job.camera
             || display.viewport != job.viewport
+            || display
+                .request
+                .evaluated()
+                .map(|scene| scene.source_version())
+                != job.evaluated_source
+            || display
+                .request
+                .evaluated()
+                .map(|scene| scene.stack_version())
+                != job.evaluated_stack
         {
             return Ok(());
         }
@@ -1687,7 +1832,7 @@ impl ClickViewport {
             viewport: job.viewport,
             camera: job.camera,
             instance: job.node,
-            frame: job.frame,
+            frame: job.frame.clone(),
         };
         self.replay(gpu, brush, &record)?;
         Ok(())
@@ -1794,8 +1939,17 @@ impl ClickViewport {
                     .apply_color_select(gpu, &active, query, operation)?;
             }
             ClickAction::Opacity { query, operation } => {
+                let opacity_key = OpacityPreviewKey {
+                    frame: shown.frame.clone(),
+                    evaluated_source: shown
+                        .request
+                        .evaluated()
+                        .map(|scene| scene.source_version()),
+                    evaluated_stack: shown.request.evaluated().map(|scene| scene.stack_version()),
+                };
                 let cached = self.opacity_preview.as_ref().filter(|selection| {
-                    selection.replay().min_bits == query.min.to_bits()
+                    self.opacity_preview_key.as_ref() == Some(&opacity_key)
+                        && selection.replay().min_bits == query.min.to_bits()
                         && selection.replay().max_bits == query.max.to_bits()
                         && selection.rows() as usize == active.input().points.parameters().len()
                 });
@@ -2169,6 +2323,16 @@ impl ClickViewport {
         let skip_pointer = std::mem::take(&mut self.skip_pointer);
         let was_ready = self.shown.is_some();
         let mut sample = self.update(gpu, brush, request, node, viewport)?;
+        if self.clear_after_frame && sample.is_some() {
+            let clear_result = self.clear_selection_impl(gpu, node, true);
+            if clear_result.is_ok() {
+                self.clear_after_frame = false;
+            } else {
+                // The evaluator can publish one more frame after an edit. Keep
+                // the request pending and retry against the next stable frame.
+                ui.ctx().request_repaint();
+            }
+        }
         // The caller compares its scene request for navigation freshness.
         // The guide is owned solely by this tool.
         if let Some((_, pose)) = &mut sample {
@@ -2194,11 +2358,22 @@ impl ClickViewport {
         }
         if matches!(
             self.panel.tool,
-            SelectionTool::Sphere | SelectionTool::Box | SelectionTool::Color
+            SelectionTool::Sphere
+                | SelectionTool::Box
+                | SelectionTool::Color
+                | SelectionTool::Opacity
         ) {
             if let Err(error) = self.update_candidate_ids(gpu, &display, node) {
                 self.candidate_ids.clear();
                 self.world_error.get_or_insert_with(|| error.to_string());
+            }
+            if self.panel.tool == SelectionTool::Opacity
+                && let Some(due) = self.opacity_preview_due
+            {
+                let remaining = due.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    ui.ctx().request_repaint_after(remaining);
+                }
             }
         } else {
             self.candidate_ids.clear();

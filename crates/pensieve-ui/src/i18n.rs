@@ -673,6 +673,16 @@ entries![
         "没有命中邻域条件，保留当前选区",
         "No points matched the neighborhood query. The current selection was kept."
     ),
+    (
+        "selection.outlier_running",
+        "正在查询邻域…",
+        "Querying neighborhood…"
+    ),
+    (
+        "selection.outlier_cancel",
+        "取消查询（Esc）",
+        "Cancel query (Esc)"
+    ),
     ("selection.apply", "应用选择", "Apply selection"),
     ("selection.clear", "清除", "Clear"),
     (

@@ -154,6 +154,7 @@ pub struct Context {
     pub read_only: bool,
     pub busy: bool,
     pub selected_points: usize,
+    pub isolated: bool,
     /// Let the active ClickViewport consume Escape for a transient world or
     /// eyedropper gesture before the global clear-selection command runs.
     pub selection_escape_passthrough: bool,
@@ -276,7 +277,7 @@ impl Descriptor {
                             return Err(NoSelection);
                         }
                         Some(Target::Keyframes)
-                    } else if c.selected_points > 0 {
+                    } else if c.selected_points > 0 || (self.command == Isolate && c.isolated) {
                         Some(Target::Gaussians)
                     } else if self.command == Delete
                         && c.focus == Focus::Tree

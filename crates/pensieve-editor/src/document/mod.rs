@@ -695,17 +695,30 @@ impl Document {
     pub fn modify_and_select(
         &mut self,
         adjustment: ModifierAdjustment,
+        before_selected: BTreeSet<StablePointId>,
         selected: BTreeSet<StablePointId>,
     ) -> Result<()> {
         let id = adjustment.target().instance.0;
         let version = self.live.instance(id)?.version;
+        // Clean-mode selection lives in the GPU ClickViewport while the
+        // document may still carry the previous editor snapshot. Reconcile
+        // that live snapshot to the real pre-edit selection before building
+        // the single modifier-plus-selection delta. This keeps forward replay
+        // valid and makes undo restore the actual selection in one step.
+        if self.live.editor(id)?.selected != before_selected {
+            self.live
+                .editors
+                .get_mut(&id)
+                .ok_or("missing editor")?
+                .selected = before_selected.clone();
+        }
         let state = self.live.editor(id)?;
         let (_, mut delta, _) =
             EditCommandHistory::prepare_modifier(state, self.points(version)?, adjustment)
                 .map_err(|_| "modifier adjustment")?;
         delta.before_mode = state.application_mode;
         delta.after_mode = state.application_mode;
-        delta.selection = id_delta(&state.selected, &selected);
+        delta.selection = id_delta(&before_selected, &selected);
         self.execute(Change::Edit {
             version,
             delta: Box::new(delta),
@@ -1009,9 +1022,7 @@ fn validate_delta(
             d.after.as_ref().map(|n| &n.modifier),
             Some(crate::Modifier::Transform(_))
         );
-    if (!transform
-        && (d.after_mode != before.application_mode
-            || (d.operation != Selection && !d.selection.is_empty())))
+    if (!transform && d.after_mode != before.application_mode)
         || (transform
             && d.after_mode != 1
             && (d.after_mode != before.application_mode || !d.selection.is_empty()))

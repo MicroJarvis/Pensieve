@@ -230,6 +230,10 @@ impl SelectionPanel {
         }
     }
 
+    pub fn trigger_special_apply(&mut self) {
+        self.apply_special = true;
+    }
+
     pub fn outlier_query(&self) -> OutlierQuery {
         OutlierQuery::new(self.outlier_radius, self.outlier_neighbors as f32)
     }
