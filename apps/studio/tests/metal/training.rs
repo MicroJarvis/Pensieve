@@ -198,7 +198,8 @@ pub fn run() -> eframe::Result {
     let mut ui = setup_replay();
     let initial = ui.studio.viewer.gpu().ledger().snapshot().active;
     ui.draw(vec![]);
-    ui.click("Train");
+    ui.click("Pensieve");
+    ui.draw(vec![]);
     ui.click("Training");
     ui.click("Start");
     if pensieve_brush::capabilities().training.is_err() {
@@ -213,7 +214,8 @@ pub fn run() -> eframe::Result {
     ui.click("Back to browse / Minimize");
     ui.draw(vec![]);
     thread::sleep(Duration::from_millis(680));
-    ui.click("Train");
+    ui.click("Pensieve");
+    ui.draw(vec![]);
     ui.click("Training");
     let resumed = ui.wait(|request| request.sample().step > first_step);
     assert!(resumed.sample().step > first_step);
@@ -766,6 +768,10 @@ pub fn pipeline_home() -> eframe::Result {
         "default" | "explicit" => None,
         _ => panic!("unknown discovery case"),
     };
+    if error.is_none() {
+        ui.until(|u| u.labels.contains_key("Confirm reconstruction and train"));
+        ui.click("Confirm reconstruction and train");
+    }
     if let Some(message) = error {
         ui.until(|u| {
             u.labels
