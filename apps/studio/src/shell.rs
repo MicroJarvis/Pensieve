@@ -6,12 +6,15 @@ use egui::{Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit,
 use pensieve_application::export::{DestinationIdentity, Failure};
 use pensieve_editor::{ModifierAdjustment, ModifierNode};
 use pensieve_gpu::Budget;
-use pensieve_scene::modifiers::{Modifier, ModifierId, ModifierScope};
+use pensieve_scene::{
+    Mask,
+    modifiers::{Modifier, ModifierId, ModifierScope},
+};
 use pensieve_studio::input::Action;
 use pensieve_ui::export::{self as wizard, Scope};
 use pensieve_ui::{
     chrome::{self, Chrome, Side, tool},
-    commands::{Command, Disabled, Mode},
+    commands::{COMMANDS, Command, Disabled, Mode},
     drawer::Drawer,
     icons::Icon,
     scene::prefixed_highlighted_job,
@@ -146,6 +149,7 @@ enum Dialog {
     Preferences,
     Open,
     SaveAs,
+    ConfirmDeleteAll,
 }
 
 #[derive(Default)]
@@ -178,6 +182,7 @@ pub(super) struct Shell {
     pub(super) budget_recovery_seen: bool,
     pub(super) vram_released_bytes: Option<u64>,
     pub(super) rename: Option<(pensieve_application::viewer::SceneNodeId, String)>,
+    pending_delete_all: Option<pensieve_ui::commands::PointSet>,
 }
 
 impl Shell {
@@ -332,7 +337,7 @@ impl Studio {
         Ok(())
     }
 
-    fn hide_selected_points_in_edit(&mut self) {
+    fn apply_point_modifier_in_edit(&mut self, modifier: Modifier) {
         if self.scene_read_only() {
             self.notice = Some(self.tr("scene.edit_read_only").into());
             return;
@@ -390,17 +395,32 @@ impl Studio {
                 self.error = Some(self.tr("scene.modifier_id_exhausted").into());
                 return;
             };
-            let mut node = ModifierNode::new(ModifierId(next_id), Modifier::Hide);
-            node.scope = ModifierScope::ids(selected);
-            document.document.modify(ModifierAdjustment::Add {
-                target,
-                node,
-                merge_key: None,
-            })
+            let mut node = ModifierNode::new(ModifierId(next_id), modifier);
+            node.scope = ModifierScope::ids(selected.clone());
+            document.document.modify_and_select(
+                ModifierAdjustment::Add {
+                    target,
+                    node,
+                    merge_key: None,
+                },
+                selected.clone(),
+                BTreeSet::new(),
+            )
         };
         if let Err(error) = result {
             self.error = Some(error.to_string());
             return;
+        }
+        if self.shell.mode == Mode::Clean {
+            if let Some(selection) = self.selections.get_mut(&node)
+                && selection
+                    .clear_selection_for_edit(self.viewer.gpu(), node)
+                    .is_err()
+            {
+                selection.request_clear_selection_for_edit();
+            }
+        } else {
+            self.selections.remove(&node);
         }
         if let Some(document) = &mut self.editor_document {
             document.refresh_history_bytes();
@@ -408,6 +428,10 @@ impl Studio {
         if let Err(error) = self.refresh_evaluated_instances([node]) {
             self.error = Some(error);
         }
+    }
+
+    fn hide_selected_points_in_edit(&mut self) {
+        self.apply_point_modifier_in_edit(Modifier::Hide);
     }
 
     fn document_history_edge(&self, undo: bool) -> Option<usize> {
@@ -536,21 +560,60 @@ impl Studio {
             .editor_document
             .as_ref()
             .is_some_and(|document| document.document.can_redo());
-        let selection_undo = self
-            .selections
-            .values()
-            .any(|selection| selection.can_undo());
-        let selection_redo = self
-            .selections
-            .values()
-            .any(|selection| selection.can_redo());
+        let selection_undo = self.shell.mode == Mode::Clean
+            && self
+                .selections
+                .values()
+                .any(|selection| selection.can_undo());
+        let selection_redo = self.shell.mode == Mode::Clean
+            && self
+                .selections
+                .values()
+                .any(|selection| selection.can_redo());
         let can_undo = !read_only
             && (self.scene_bridge.undo_len() > 0 || merge_undo || document_undo || selection_undo);
         let can_redo = !read_only
             && (self.scene_bridge.redo_len() > 0 || merge_redo || document_redo || selection_redo);
+        let point_selection = self
+            .active
+            .or_else(|| self.viewer.preview())
+            .and_then(|node| {
+                let selection = self.selections.get(&node)?;
+                let selected = selection.selected_ids(node);
+                let target = self.viewer.target(node).ok()?;
+                let host = self.viewer.resolve(target.expected).ok()?;
+                let total = host.points();
+                let evaluated = self.evaluated_instances.get(&node);
+                let total = (0..total.parameters().len())
+                    .filter(|&row| {
+                        total.masks().get(Mask::Visibility, row) == Ok(true)
+                            && evaluated.is_none_or(|scene| scene.is_visible(row))
+                    })
+                    .count();
+                Some((
+                    selected.len(),
+                    pensieve_ui::commands::PointSet {
+                        version: target.expected,
+                        total,
+                    },
+                ))
+            });
         let d = self.input.as_mut().unwrap();
         d.context.mode = self.shell.mode;
+        d.context.selected_points = point_selection.map_or(0, |(selected, _)| selected);
+        d.context.point_set = point_selection.map(|(_, set)| set);
+        d.context.isolated = self
+            .active
+            .or_else(|| self.viewer.preview())
+            .and_then(|node| self.selections.get(&node))
+            .is_some_and(|selection| selection.isolated());
         d.selecting = self.selecting;
+        d.context.brush = self.selection_tool == pensieve_ui::selection::SelectionTool::Brush;
+        d.context.selection_escape_passthrough = self
+            .active
+            .or_else(|| self.viewer.preview())
+            .and_then(|node| self.selections.get(&node))
+            .is_some_and(|selection| selection.escapes_to_viewport());
         d.zen = self.shell.chrome.focused();
         let tray = self.shell.chrome.layout.tray;
         d.context.timeline = tray.open && tray.tab == Drawer::Timeline;
@@ -564,17 +627,24 @@ impl Studio {
         }
         let populated = self.populated();
         let mut commands = Vec::new();
+        let mut delete_confirmation = None;
         let mut clear_search = false;
+        let mut clear_selection = false;
         {
             let d = self.input.as_mut().unwrap();
             for delivery in &mut d.deliveries {
                 match &delivery.action {
                     Some(Action::ClearSearch) => clear_search = true,
+                    Some(Action::ClearSelection) => clear_selection = true,
                     Some(Action::Command(intent)) => {
                         if !populated && intent.command == Command::Train {
                             // Phase 1 welcome screen is stricter than TOP-06.
                             delivery.action =
                                 Some(Action::Disabled(Command::Train, Disabled::EmptyScene));
+                        } else if intent.command == Command::Delete
+                            && let Some(frozen) = intent.confirm_all
+                        {
+                            delete_confirmation = Some(frozen);
                         } else {
                             commands.push(intent.command);
                         }
@@ -583,11 +653,22 @@ impl Studio {
                 }
             }
         }
+        if let Some(frozen) = delete_confirmation {
+            self.begin_delete_all_confirmation(frozen);
+        }
         for c in commands {
             self.execute_shell(c);
         }
         if clear_search {
             self.shell.clear_filter();
+        }
+        if clear_selection
+            && self.shell.mode == Mode::Clean
+            && let Some(node) = self.targets.active().or(self.viewer.preview())
+            && let Some(selection) = self.selections.get_mut(&node)
+            && let Err(error) = selection.clear_selection(self.viewer.gpu(), node)
+        {
+            self.error = Some(error.to_string());
         }
         self.sync_shell();
     }
@@ -641,15 +722,199 @@ impl Studio {
     // Buttons and the palette invoke the same registry and availability
     // checks as the raw hook. Never accept an empty-scene Train shortcut.
     fn invoke_shell(&mut self, id: &str) {
+        self.sync_shell();
         let document = self.has_document();
         let d = self.input.as_mut().unwrap();
         d.sync_scene(&self.viewer, self.selecting, self.shell.busy);
         d.context.project = document;
         d.context.busy |= self.document.saving.is_some();
         if let Some(Action::Command(intent)) = d.invoke(id) {
-            self.execute_shell(intent.command);
+            if intent.command == Command::Delete
+                && let Some(frozen) = intent.confirm_all
+            {
+                self.begin_delete_all_confirmation(frozen);
+            } else {
+                self.execute_shell(intent.command);
+            }
         }
         self.sync_shell();
+    }
+
+    fn close_dialog(&mut self) {
+        self.shell.dialog = Dialog::None;
+        self.shell.pending_delete_all = None;
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_execute_command(&mut self, command: Command) {
+        self.execute_shell(command);
+        self.sync_shell();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_active_node(&self) -> Option<pensieve_application::viewer::SceneNodeId> {
+        self.targets.active().or(self.viewer.preview())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_selection_snapshot(
+        &self,
+    ) -> Option<(
+        pensieve_application::viewer::SceneNodeId,
+        BTreeSet<pensieve_scene::StablePointId>,
+        bool,
+        bool,
+        bool,
+    )> {
+        let node = self.phase2_active_node()?;
+        let selection = self.selections.get(&node)?;
+        Some((
+            node,
+            selection.selected_ids(node),
+            selection.isolated(),
+            selection.can_undo(),
+            selection.can_redo(),
+        ))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_set_opacity_range(&mut self, min: f32, max: f32) {
+        if let Some(node) = self.phase2_active_node()
+            && let Some(selection) = self.selections.get_mut(&node)
+        {
+            selection.set_opacity_range(min, max);
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_set_outlier_query(&mut self, radius: f32, neighbors: u32) {
+        if let Some(node) = self.phase2_active_node()
+            && let Some(selection) = self.selections.get_mut(&node)
+        {
+            selection.set_outlier_query(radius, neighbors);
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_trigger_special_apply(&mut self) {
+        if let Some(node) = self.phase2_active_node()
+            && let Some(selection) = self.selections.get_mut(&node)
+        {
+            selection.trigger_special_apply();
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_apply_opacity(&mut self) {
+        if let Some(node) = self.phase2_active_node()
+            && let Some(selection) = self.selections.get_mut(&node)
+            && let Err(error) = selection.apply_opacity(self.viewer.gpu(), &self.brush, node)
+        {
+            self.error = Some(error.to_string());
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_preview_ids(&self) -> Option<BTreeSet<pensieve_scene::StablePointId>> {
+        let node = self.phase2_active_node()?;
+        Some(self.selections.get(&node)?.preview_ids().clone())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_last_record(&self) -> Option<pensieve_ui::selection::ClickRecord> {
+        let node = self.phase2_active_node()?;
+        self.selections.get(&node)?.last_record().cloned()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_warning(&self) -> Option<&'static str> {
+        self.shell.warning
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_restore_selection(
+        &mut self,
+        ids: BTreeSet<pensieve_scene::StablePointId>,
+    ) {
+        if let Some(node) = self.phase2_active_node()
+            && let Some(selection) = self.selections.get_mut(&node)
+            && let Err(error) = selection.restore_ids(self.viewer.gpu(), node, &ids)
+        {
+            self.error = Some(error.to_string());
+        }
+    }
+
+    pub(super) fn begin_delete_all_confirmation(
+        &mut self,
+        frozen: pensieve_ui::commands::PointSet,
+    ) {
+        self.shell.pending_delete_all = Some(frozen);
+        self.shell.dialog = Dialog::ConfirmDeleteAll;
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_begin_stale_delete_confirmation(&mut self) {
+        let Some(mut frozen) = self
+            .input
+            .as_ref()
+            .and_then(|input| input.context.point_set)
+        else {
+            return;
+        };
+        frozen.total = frozen.total.saturating_add(1);
+        self.begin_delete_all_confirmation(frozen);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_reject_stale_delete_confirmation(&mut self) {
+        self.phase2_begin_stale_delete_confirmation();
+        self.finish_delete_all_confirmation(true);
+    }
+
+    fn finish_delete_all_confirmation(&mut self, confirmed: bool) {
+        let Some(frozen) = self.shell.pending_delete_all.take() else {
+            self.close_dialog();
+            return;
+        };
+        self.close_dialog();
+        if !confirmed {
+            return;
+        }
+        if let Some(dispatch) = &mut self.input {
+            dispatch.sync_scene(&self.viewer, self.selecting, self.shell.busy);
+        }
+        self.sync_shell();
+        let valid = self.input.as_ref().and_then(|dispatch| {
+            let descriptor = COMMANDS
+                .iter()
+                .find(|descriptor| descriptor.command == Command::Delete)?;
+            descriptor
+                .confirm_delete_all(frozen, &dispatch.context)
+                .ok()
+                .filter(|_| {
+                    dispatch.context.selected_points == frozen.total
+                        && !dispatch.context.read_only
+                        && !dispatch.context.busy
+                })
+        });
+        if valid.is_some() {
+            self.execute_shell(Command::Delete);
+        } else {
+            self.shell.warning = Some("selection.confirm_stale");
+        }
     }
 
     pub(super) fn execute_shell(&mut self, command: Command) {
@@ -695,6 +960,27 @@ impl Studio {
             self.replace_confirmation = None;
             if self.scene_read_only() {
                 return;
+            }
+            if self.shell.mode == Mode::Clean
+                && let Some(node) = self.targets.active().or(self.viewer.preview())
+            {
+                let changed = if let Some(selection) = self.selections.get_mut(&node) {
+                    if command == Undo {
+                        selection.undo_selection(self.viewer.gpu(), node)
+                    } else {
+                        selection.redo_selection(self.viewer.gpu(), node)
+                    }
+                } else {
+                    Ok(false)
+                };
+                match changed {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        return;
+                    }
+                }
             }
             // The editor document is the most recent authoritative stream for
             // point selections and modifiers. Asset graph transactions are the
@@ -849,29 +1135,6 @@ impl Studio {
                     return;
                 }
             }
-            if let Some(node) = self.targets.active().or(self.viewer.preview()) {
-                let changed = if self.editor_document.is_none() {
-                    if let Some(selection) = self.selections.get_mut(&node) {
-                        if command == Undo {
-                            selection.undo_selection(self.viewer.gpu(), node)
-                        } else {
-                            selection.redo_selection(self.viewer.gpu(), node)
-                        }
-                    } else {
-                        Ok(false)
-                    }
-                } else {
-                    Ok(false)
-                };
-                match changed {
-                    Ok(true) => return,
-                    Ok(false) => {}
-                    Err(error) => {
-                        self.error = Some(error.to_string());
-                        return;
-                    }
-                }
-            }
             let result = if command == Undo {
                 self.scene_bridge.undo(&mut self.viewer)
             } else {
@@ -932,7 +1195,43 @@ impl Studio {
             self.shell.begin_rename(id, name);
             return;
         }
+        if command == Invert {
+            if self.shell.mode == Mode::Clean
+                && let Some(node) = self.targets.active().or(self.viewer.preview())
+                && let Some(selection) = self.selections.get_mut(&node)
+                && let Err(error) = selection.invert_selection(self.viewer.gpu(), node)
+            {
+                self.error = Some(error.to_string());
+            }
+            self.sync_shell();
+            return;
+        }
+        if command == Isolate {
+            if let Some(node) = self.targets.active().or(self.viewer.preview())
+                && let Some(selection) = self.selections.get_mut(&node)
+            {
+                selection.toggle_isolate();
+            }
+            self.sync_shell();
+            return;
+        }
+        if command == Hide {
+            self.apply_point_modifier_in_edit(Modifier::Hide);
+            self.sync_shell();
+            return;
+        }
         if command == Delete {
+            if self
+                .targets
+                .active()
+                .or(self.viewer.preview())
+                .and_then(|node| self.selections.get(&node).map(|s| s.selected_ids(node)))
+                .is_some_and(|ids| !ids.is_empty())
+            {
+                self.apply_point_modifier_in_edit(Modifier::LogicalDelete);
+                self.sync_shell();
+                return;
+            }
             if self.scene_read_only() {
                 return;
             }
@@ -953,9 +1252,47 @@ impl Studio {
             }
             return;
         }
+        if let Some(tool) = match command {
+            Pick => Some(pensieve_ui::selection::SelectionTool::Click),
+            Rectangle => Some(pensieve_ui::selection::SelectionTool::Rectangle),
+            Lasso => Some(pensieve_ui::selection::SelectionTool::Lasso),
+            Brush => Some(pensieve_ui::selection::SelectionTool::Brush),
+            Sphere => Some(pensieve_ui::selection::SelectionTool::Sphere),
+            Box => Some(pensieve_ui::selection::SelectionTool::Box),
+            Color => Some(pensieve_ui::selection::SelectionTool::Color),
+            Opacity => Some(pensieve_ui::selection::SelectionTool::Opacity),
+            Outlier => Some(pensieve_ui::selection::SelectionTool::Outlier),
+            _ => None,
+        } {
+            self.selection_tool = tool;
+            if let Some(node) = self.active.or_else(|| self.viewer.preview())
+                && let Some(selection) = self.selections.get_mut(&node)
+            {
+                selection.set_tool(tool);
+            }
+        }
+        if command == Xray {
+            if let Some(node) = self.active.or_else(|| self.viewer.preview()) {
+                if !self.selections.contains_key(&node)
+                    && let Some(asset) = self.viewer.request([1, 1]).and_then(|r| r.asset())
+                    && let Some(host) = self.assets.get(asset)
+                    && let Ok(mut selection) = pensieve_ui::selection::ClickViewport::new(host)
+                {
+                    selection.set_tool(self.selection_tool);
+                    selection.set_locked(self.shell.mode == Mode::Inspect);
+                    self.selections.insert(node, selection);
+                }
+                if let Some(selection) = self.selections.get_mut(&node) {
+                    selection.toggle_depth_mode();
+                }
+            }
+            return;
+        }
         let next = match command {
             Inspect => Mode::Inspect,
-            Clean | Pick | Rectangle | Lasso | Brush => Mode::Clean,
+            Clean | Pick | Rectangle | Lasso | Brush | Sphere | Box | Color | Opacity | Outlier => {
+                Mode::Clean
+            }
             Edit | Translate | Rotate | Scale => Mode::Edit,
             Train => Mode::Train,
             Animate => Mode::Animate,
@@ -1015,6 +1352,13 @@ impl Studio {
                 _ => tray.open = false,
             }
         }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn execute_shell_for_test(&mut self, command: Command) {
+        self.execute_shell(command);
+        self.sync_shell();
     }
 
     pub(super) fn tr(&self, key: &str) -> &'static str {
@@ -1832,6 +2176,7 @@ impl Studio {
                                 .is_some()
                             && let Some(tool) = self.selections.get_mut(&node)
                         {
+                            tool.set_language(self.preferences.language);
                             tool.controls(ui, node);
                         }
                     }
@@ -2390,7 +2735,7 @@ impl Studio {
             )
         {
             let draft = self.export.take().unwrap().draft;
-            self.shell.dialog = Dialog::None;
+            self.close_dialog();
             if response.inner == Some(wizard::Action::Confirm) {
                 match self.capture_export(&scope, draft.scope) {
                     Ok((version, source)) => {
@@ -2564,6 +2909,20 @@ impl Studio {
                         ui.close();
                     }
                 }
+                Dialog::ConfirmDeleteAll => {
+                    ui.heading(self.tr("selection.delete_all_title"));
+                    ui.label(self.tr("selection.delete_all_message"));
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr("selection.delete_all_confirm")).clicked() {
+                            self.finish_delete_all_confirmation(true);
+                            ui.close();
+                        }
+                        if ui.button(self.tr("selection.delete_all_cancel")).clicked() {
+                            self.finish_delete_all_confirmation(false);
+                            ui.close();
+                        }
+                    });
+                }
                 Dialog::Preferences => {
                     ui.heading(self.tr("menu.preferences"));
                     let mut chosen = None;
@@ -2587,7 +2946,7 @@ impl Studio {
                             };
                             self.dialog_active = true;
                             self.dialog_card = Some(pensieve_ui::WelcomeCard::Model);
-                            self.shell.dialog = Dialog::None;
+                            self.close_dialog();
                             if self.dialogs.pick_file(&mut port).is_none() {
                                 self.dialog_active = false;
                                 self.dialog_card = None;
@@ -2670,7 +3029,7 @@ impl Studio {
             }
         });
         if response.should_close() && self.shell.dialog == dialog {
-            self.shell.dialog = Dialog::None;
+            self.close_dialog();
         }
     }
 

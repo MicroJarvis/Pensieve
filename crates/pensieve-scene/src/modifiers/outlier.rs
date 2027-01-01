@@ -62,6 +62,7 @@ pub enum OutlierError {
     InvalidRadius,
     InvalidMinNeighbors,
     VisibilityLength { expected: usize, actual: usize },
+    Cancelled,
 }
 
 impl std::fmt::Display for OutlierError {
@@ -214,6 +215,20 @@ pub fn select_cpu(
     ids: &[StablePointId],
     query: OutlierQuery,
 ) -> Result<OutlierSelection, Failure> {
+    select_cpu_cancellable(parameters, visible, ids, query, || false)
+}
+
+/// Cancellable CPU reference for large neighborhood queries. The callback is
+/// checked while building the spatial grid and while visiting candidate cells,
+/// so a superseded Studio query releases its worker without waiting for the
+/// full scene to finish.
+pub fn select_cpu_cancellable(
+    parameters: &PackedGaussians,
+    visible: &[bool],
+    ids: &[StablePointId],
+    query: OutlierQuery,
+    cancelled: impl Fn() -> bool,
+) -> Result<OutlierSelection, Failure> {
     if visible.len() != parameters.len() {
         return Err(OutlierError::VisibilityLength {
             expected: parameters.len(),
@@ -225,7 +240,14 @@ pub fn select_cpu(
         return Err("outlier selection ID length mismatch".into());
     }
     let mut stats = Vec::new();
-    let words = outlier_words(parameters, visible, ids, query, |stat| stats.push(stat))?;
+    let words = outlier_words_cancellable(
+        parameters,
+        visible,
+        ids,
+        query,
+        |stat| stats.push(stat),
+        &cancelled,
+    )?;
     stats.sort_unstable_by_key(|stat| stat.id);
     Ok(make_result(query, parameters.len(), words, stats))
 }
@@ -237,7 +259,18 @@ pub(super) fn outlier_words(
     visible: &[bool],
     ids: &[StablePointId],
     query: OutlierQuery,
+    record: impl FnMut(NeighborhoodStat),
+) -> Result<Vec<u32>, OutlierError> {
+    outlier_words_cancellable(parameters, visible, ids, query, record, &|| false)
+}
+
+fn outlier_words_cancellable(
+    parameters: &PackedGaussians,
+    visible: &[bool],
+    ids: &[StablePointId],
+    query: OutlierQuery,
     mut record: impl FnMut(NeighborhoodStat),
+    cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<u32>, OutlierError> {
     let min_neighbors = validate_query(query)?;
     let rows = parameters.len();
@@ -262,6 +295,9 @@ pub(super) fn outlier_words(
     let cell_size = radius.next_up();
     let mut grid: HashMap<Cell, Vec<usize>> = HashMap::new();
     for (row, point) in points.iter().enumerate() {
+        if cancelled() {
+            return Err(OutlierError::Cancelled);
+        }
         if let Some(point) = point {
             grid.entry(cell_for(*point, cell_size))
                 .or_default()
@@ -271,6 +307,9 @@ pub(super) fn outlier_words(
 
     let mut words = vec![0; rows.div_ceil(32)];
     for (row, point) in points.iter().enumerate() {
+        if cancelled() {
+            return Err(OutlierError::Cancelled);
+        }
         let Some(point) = point else {
             continue;
         };
@@ -292,6 +331,9 @@ pub(super) fn outlier_words(
                         continue;
                     };
                     for &other in candidates {
+                        if cancelled() {
+                            return Err(OutlierError::Cancelled);
+                        }
                         if ids[other] != ids[row]
                             && distance_squared(*point, points[other].expect("indexed point"))
                                 <= radius_squared

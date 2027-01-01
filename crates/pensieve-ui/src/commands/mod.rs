@@ -154,6 +154,10 @@ pub struct Context {
     pub read_only: bool,
     pub busy: bool,
     pub selected_points: usize,
+    pub isolated: bool,
+    /// Let the active ClickViewport consume Escape for a transient world or
+    /// eyedropper gesture before the global clear-selection command runs.
+    pub selection_escape_passthrough: bool,
     pub point_set: Option<PointSet>,
     pub selected_nodes: usize,
     pub selected_frames: usize,
@@ -273,7 +277,7 @@ impl Descriptor {
                             return Err(NoSelection);
                         }
                         Some(Target::Keyframes)
-                    } else if c.selected_points > 0 {
+                    } else if c.selected_points > 0 || (self.command == Isolate && c.isolated) {
                         Some(Target::Gaussians)
                     } else if self.command == Delete
                         && c.focus == Focus::Tree
@@ -296,8 +300,8 @@ impl Descriptor {
                 return Err(EmptyScene);
             }
             Clean | Edit | Animate | Export | Translate | Rotate | Scale | Pick | Rectangle
-            | Lasso | Brush | Smaller | Larger | Wipe | Invert | Play | InsertFrame | Previous
-            | Next
+            | Lasso | Brush | Sphere | Box | Color | Opacity | Outlier | Smaller | Larger
+            | Wipe | Invert | Play | InsertFrame | Previous | Next
                 if !c.model =>
             {
                 return Err(NoModel);

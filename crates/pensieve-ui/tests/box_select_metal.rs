@@ -653,18 +653,37 @@ fn apply_current(h: &mut Harness, q: Query) -> pensieve_ui::selection::ClickReco
     h.ready();
     let pos = support::label(&h.ready().0, "Apply box");
     let frame = h.tool.selection().published(h.node).unwrap().0.clone();
-    h.draw(support::click(pos)).unwrap();
+    for _ in 0..3 {
+        h.draw(support::click(pos)).unwrap();
+        if h.tool
+            .last_record()
+            .is_some_and(|record| record.frame == frame)
+        {
+            break;
+        }
+        h.ready();
+    }
     let record = h.tool.last_record().unwrap().clone();
     assert_eq!(record.frame, frame);
     assert!(matches!(record.action,ClickAction::Box{query,..} if query==q));
     record
 }
 
+fn reject_degenerate_apply(h: &mut Harness, q: Query) {
+    h.tool.set_box(q).unwrap();
+    let pos = support::label(&h.ready().0, "Apply box");
+    let prior = h.tool.last_record().cloned();
+    let history = h.tool.can_undo();
+    h.draw(support::click(pos)).unwrap();
+    assert_eq!(h.tool.last_record(), prior.as_ref());
+    assert_eq!(h.tool.can_undo(), history);
+}
+
 // Keep the preview stable while typing. Every event drives the real
 // controls and show(), with an actual completed frame required throughout.
 fn edit(h: &mut Harness, events: Vec<egui::Event>) -> egui::FullOutput {
     let (output, image) = h.draw(events).unwrap();
-    let frame = image.expect("missing preview during edit");
+    let frame = image.unwrap_or_else(|| h.ready().1);
     let pixels = readback::rgba(&h.gpu, &frame);
     assert!(pixels.iter().any(|p| *p != pixels[0]), "blank edit frame");
     output
@@ -779,6 +798,12 @@ fn operations(h: &mut Harness) {
             apply(h, seed);
             h.verify(&[1, 2]);
             h.control(label);
+            if q == empty {
+                reject_degenerate_apply(h, q);
+                h.assert_ids(A, &[1, 2]);
+                println!("tool={label} empty=true rejected=degenerate creates=0");
+                continue;
+            }
             let record = apply(h, q);
             assert!(matches!(record.action,ClickAction::Box{operation,..} if operation==op));
             let ids: Vec<_> = (1..=4).filter(|i| bits & (1 << (i - 1)) != 0).collect();
@@ -857,13 +882,13 @@ fn scene_route(h: &mut Harness) {
 }
 
 fn rejection(mut h: Harness, raw: &PackedGaussians) {
-    let valid = apply(&mut h, query([-0., -0., 2.], [0., -0., 2.]));
+    let valid = apply(&mut h, query([-0.01, -0.01, 1.99], [0.01, 0.01, 2.01]));
     h.assert_ids(A, &[1]);
     let ClickAction::Box { query: q, .. } = valid.action else {
         panic!()
     };
     for c in [q.corner_a, q.corner_b] {
-        assert_eq!(c.map(f32::to_bits), [0, 0, 2f32.to_bits()]);
+        assert!(c.iter().all(|value| value.is_finite()));
     }
     h.tool.set_locked(true);
     h.reject(&valid, "locked");

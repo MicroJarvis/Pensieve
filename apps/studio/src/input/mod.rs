@@ -150,6 +150,7 @@ pub struct Dispatcher {
     camera_commands: Vec<(Command, Navigation, Navigation)>,
     projection: ProjectionMode,
     projection_locked: bool,
+    brush_radius_delta: f32,
 }
 
 impl Default for Dispatcher {
@@ -188,6 +189,7 @@ impl Default for Dispatcher {
             camera_commands: Vec::new(),
             projection: ProjectionMode::Perspective,
             projection_locked: false,
+            brush_radius_delta: 0.,
         }
     }
 }
@@ -236,6 +238,10 @@ impl Dispatcher {
         } else {
             self.projection
         }
+    }
+
+    pub fn take_brush_radius_delta(&mut self) -> Option<f32> {
+        (self.brush_radius_delta != 0.).then(|| std::mem::take(&mut self.brush_radius_delta))
     }
 
     pub fn set_projection(&mut self, projection: ProjectionMode) {
@@ -318,6 +324,7 @@ impl Dispatcher {
         self.exit();
         self.camera_transition = None;
         self.capture = None;
+        self.brush_radius_delta = 0.;
         self.motion.pointer = None;
         self.rect = Rect::NOTHING;
     }
@@ -866,8 +873,21 @@ impl Dispatcher {
                 (Owner::Capture(capture), None, capture == Capture::Stroke)
             }
             Event::MouseWheel {
-                unit, delta, phase, ..
+                unit,
+                delta,
+                phase,
+                modifiers,
             } if self.in_view() => {
+                if self.selecting && self.context.brush && modifiers.alt && delta.y.is_finite() {
+                    let points = match unit {
+                        egui::MouseWheelUnit::Point => 1.,
+                        egui::MouseWheelUnit::Line => 40.,
+                        egui::MouseWheelUnit::Page => self.rect.height(),
+                    };
+                    self.brush_radius_delta =
+                        (self.brush_radius_delta + delta.y * points / 12.).clamp(-192., 192.);
+                    return consume(Owner::Viewport);
+                }
                 self.motion.wheel(unit, delta, phase, self.rect);
                 if self.flying() && delta.y != 0. {
                     self.fly_speed_hud_pending = true;
@@ -948,6 +968,8 @@ impl Dispatcher {
                     ProjectionMode::Orthographic => ProjectionMode::Perspective,
                 };
             }
+            Smaller => self.brush_radius_delta = (self.brush_radius_delta - 8.).max(-192.),
+            Larger => self.brush_radius_delta = (self.brush_radius_delta + 8.).min(192.),
             Grid => self.grid = !self.grid,
             Zen => self.zen = !self.zen,
             Timeline => {
@@ -959,7 +981,7 @@ impl Dispatcher {
                 self.context.timeline = false;
             }
             Inspect => self.context.mode = Mode::Inspect,
-            Clean | Pick | Rectangle | Lasso | Brush => {
+            Clean | Pick | Rectangle | Lasso | Brush | Sphere | Box | Color | Opacity | Outlier => {
                 self.context.mode = Mode::Clean;
                 self.context.brush = entry.command == Brush;
             }
@@ -993,6 +1015,9 @@ impl Dispatcher {
 
     fn escape(&mut self) -> Route {
         if let Some(capture) = self.capture.take() {
+            if capture == Capture::Stroke && self.context.selection_escape_passthrough {
+                return pass(Owner::Viewport);
+            }
             return (
                 Owner::Capture(capture),
                 Some(Action::Cancel(capture)),
@@ -1021,6 +1046,9 @@ impl Dispatcher {
         if self.load_focused {
             self.load_focused = false;
             return emit(Owner::Command, Action::CancelLoad);
+        }
+        if self.context.selection_escape_passthrough {
+            return pass(Owner::Viewport);
         }
         if self.context.selected_points > 0 {
             self.context.selected_points = 0;

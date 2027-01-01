@@ -805,6 +805,7 @@ pub(crate) struct Studio {
     budget_recovery_rect: Option<egui::Rect>,
     budget_recovery: Option<BudgetRecoveryState>,
     selecting: bool,
+    selection_tool: pensieve_ui::selection::SelectionTool,
     selections: std::collections::BTreeMap<
         pensieve_application::viewer::SceneNodeId,
         pensieve_ui::selection::ClickViewport,
@@ -1000,6 +1001,7 @@ impl Studio {
             budget_recovery_rect: None,
             budget_recovery: None,
             selecting: false,
+            selection_tool: pensieve_ui::selection::SelectionTool::Click,
             selections: Default::default(),
             pending_selection_restore: Default::default(),
             shell: Default::default(),
@@ -1237,6 +1239,17 @@ impl Studio {
         node: pensieve_application::viewer::SceneNodeId,
         ids: std::collections::BTreeSet<pensieve_scene::StablePointId>,
     ) {
+        // Clean-mode point selection is a transient viewport state. Keep its
+        // own GPU bitmap and selection history so Cmd+Z does not dirty the
+        // project document or consume the modifier history stream.
+        if self.input.as_ref().is_some_and(|dispatch| {
+            matches!(
+                dispatch.context.mode,
+                pensieve_ui::commands::Mode::Clean | pensieve_ui::commands::Mode::Inspect
+            )
+        }) {
+            return;
+        }
         let Some(bridge) = &mut self.editor_document else {
             return;
         };
@@ -4127,6 +4140,9 @@ impl Studio {
                         && matches!(row.node.kind, NodeKind::Instance(_))
                 })
             });
+            let inspect_mode = self.input.as_ref().is_some_and(|dispatch| {
+                matches!(dispatch.context.mode, pensieve_ui::commands::Mode::Inspect)
+            });
             let editing = self
                 .viewer
                 .request([1, 1])
@@ -4137,8 +4153,26 @@ impl Studio {
                         && self.export.is_none()
                         && (diagnostic || !self.shell.covered())
                 });
-            if editing.is_none() || self.active != Some(node) {
+            if (editing.is_none() && !inspect_mode) || self.active != Some(node) {
                 self.suspend_selection();
+            }
+            // Inspect keeps the native viewport as the layout owner, while a
+            // ClickViewport is injected for the real picking mode used by N.
+            if inspect_mode
+                && !self.selections.contains_key(&node)
+                && let Some(asset) = self.viewer.request([1, 1]).and_then(|r| r.asset())
+                && let Some(host) = self.assets.get(asset)
+            {
+                match pensieve_ui::selection::ClickViewport::new(host) {
+                    Ok(mut tool) => {
+                        tool.set_tool(self.selection_tool);
+                        tool.set_locked(inspect_mode);
+                        self.selections.insert(node, tool);
+                    }
+                    Err(e) => {
+                        self.notice = Some(e.to_string());
+                    }
+                }
             }
             if let Some(asset) = editing {
                 if let std::collections::btree_map::Entry::Vacant(slot) =
@@ -4148,7 +4182,9 @@ impl Studio {
                         return;
                     };
                     match pensieve_ui::selection::ClickViewport::new(host) {
-                        Ok(tool) => {
+                        Ok(mut tool) => {
+                            tool.set_tool(self.selection_tool);
+                            tool.set_locked(inspect_mode);
                             slot.insert(tool);
                         }
                         Err(e) => {
@@ -4160,6 +4196,16 @@ impl Studio {
                 if diagnostic {
                     self.selections.get_mut(&node).unwrap().controls(ui, node);
                 }
+            }
+            if let Some(tool) = self.selections.get_mut(&node) {
+                tool.set_locked(inspect_mode);
+                tool.set_language(self.preferences.language);
+                if let Some(dispatch) = &mut self.input
+                    && let Some(delta) = dispatch.take_brush_radius_delta()
+                {
+                    tool.adjust_radius(delta);
+                }
+                self.selection_tool = tool.tool();
             }
             let ppp = ui.ctx().pixels_per_point();
             let rect = ui.available_rect_before_wrap();
@@ -4316,6 +4362,13 @@ impl Studio {
             } else {
                 request
             };
+            let request = self
+                .selections
+                .iter()
+                .filter(|(_, selection)| selection.isolated())
+                .fold(request, |request, (node, selection)| {
+                    request.with_isolated_ids(*node, selection.selected_ids(*node))
+                });
             let request = request.with_center_overlay(
                 self.preferences.overlays.centers,
                 self.preferences.overlays.centers_opacity(),
@@ -4357,11 +4410,12 @@ impl Studio {
             };
             if editing.is_some() {
                 self.apply_pending_selection_restore(node);
-                if !self.pending_selection_restore.contains(&node)
-                    && let Some(selection) = self.selections.get(&node)
-                {
-                    self.sync_editor_selection(node, selection.selected_ids(node));
-                }
+            }
+            if editing.is_some()
+                && !self.pending_selection_restore.contains(&node)
+                && let Some(selection) = self.selections.get(&node)
+            {
+                self.sync_editor_selection(node, selection.selected_ids(node));
             }
             let (frame, displayed) = match sample {
                 Ok(Some(sample)) => {
@@ -4467,9 +4521,7 @@ impl Studio {
                     }
                 }
             }
-            let inspect = self.input.as_ref().is_some_and(|dispatch| {
-                matches!(dispatch.context.mode, pensieve_ui::commands::Mode::Inspect)
-            });
+            let inspect = inspect_mode;
             let clean = self.input.as_ref().is_some_and(|dispatch| {
                 matches!(dispatch.context.mode, pensieve_ui::commands::Mode::Clean)
             });

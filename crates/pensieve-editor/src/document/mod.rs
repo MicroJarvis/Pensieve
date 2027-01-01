@@ -833,6 +833,30 @@ impl Document {
         })
     }
 
+    /// Commit a visibility modifier and selection clearing as one editor
+    /// history record. Undo therefore restores both the modifier and the
+    /// prior selection atomically.
+    pub fn modify_and_select(
+        &mut self,
+        adjustment: ModifierAdjustment,
+        before_selected: BTreeSet<StablePointId>,
+        selected: BTreeSet<StablePointId>,
+    ) -> Result<()> {
+        let id = adjustment.target().instance.0;
+        let version = self.live.instance(id)?.version;
+        let state = self.live.editor(id)?;
+        let (_, mut delta, _) =
+            EditCommandHistory::prepare_modifier(state, self.points(version)?, adjustment)
+                .map_err(|_| "modifier adjustment")?;
+        delta.before_mode = state.application_mode;
+        delta.after_mode = state.application_mode;
+        delta.selection = id_delta(&before_selected, &selected);
+        self.execute(Change::Edit {
+            version,
+            delta: Box::new(delta),
+        })
+    }
+
     pub fn select(&mut self, id: u64, selected: BTreeSet<StablePointId>) -> Result<()> {
         let state = self.live.editor(id)?;
         let version = self.live.instance(id)?.version;
@@ -1081,8 +1105,31 @@ impl LiveScene {
                 let points = assets.points(*version)?;
                 let state = self.editor(id)?;
                 let mut next = state.clone();
-                replay_spatial_delta(&mut next, delta, true).map_err(|_| "forward delta")?;
-                validate_delta(state, &next, delta, points)?;
+                let rebased_selection =
+                    delta.operation != DeltaOperation::Selection && !delta.selection.is_empty();
+                if rebased_selection {
+                    let mut modifier_delta = delta.as_ref().clone();
+                    modifier_delta.selection = Default::default();
+                    replay_spatial_delta(&mut next, &modifier_delta, true)
+                        .map_err(|_| "forward delta")?;
+                    for id in &delta.selection.removed_ids {
+                        next.selected.remove(id);
+                    }
+                    next.selected
+                        .extend(delta.selection.added_ids.iter().copied());
+                    let mut expected_before = state.clone();
+                    expected_before.selected = next.selected.clone();
+                    for id in &delta.selection.added_ids {
+                        expected_before.selected.remove(id);
+                    }
+                    expected_before
+                        .selected
+                        .extend(delta.selection.removed_ids.iter().copied());
+                    validate_delta(&expected_before, &next, delta, points)?;
+                } else {
+                    replay_spatial_delta(&mut next, delta, true).map_err(|_| "forward delta")?;
+                    validate_delta(state, &next, delta, points)?;
+                }
                 self.editors.insert(id, next);
                 self.sync(id)
             }
@@ -1130,9 +1177,7 @@ fn validate_delta(
             d.after.as_ref().map(|n| &n.modifier),
             Some(crate::Modifier::Transform(_))
         );
-    if (!transform
-        && (d.after_mode != before.application_mode
-            || (d.operation != Selection && !d.selection.is_empty())))
+    if (!transform && d.after_mode != before.application_mode)
         || (transform
             && d.after_mode != 1
             && (d.after_mode != before.application_mode || !d.selection.is_empty()))
@@ -1198,7 +1243,10 @@ pub fn branch_lineage(
 #[cfg(test)]
 mod scene_commands_tests {
     use super::*;
-    use pensieve_scene::AssetId;
+    use pensieve_scene::{
+        AssetId,
+        modifiers::{Modifier, ModifierId, ModifierScope},
+    };
 
     fn shared_points() -> Arc<AssetPoints> {
         let model = pensieve_engine::PackedGaussians::from_parts(
@@ -1270,6 +1318,89 @@ mod scene_commands_tests {
         );
         assert_eq!(document.source_parameter_bytes(3).unwrap(), before);
         assert_eq!(document.source_parameter_identity(3).unwrap(), identity);
+    }
+
+    #[test]
+    fn modify_and_select_replays_from_root_and_restores_selection_atomically() {
+        let points = shared_points();
+        let version = points.version();
+        let mut document = Document::new(
+            Scene {
+                id: 100,
+                nodes: vec![
+                    Node::new(1, None, "Models", Kind::Group),
+                    Node::new(2, Some(1), "model", Kind::Instance(Instance::new(version))),
+                ],
+                ..Default::default()
+            },
+            [points.clone()],
+        )
+        .unwrap();
+        let before = BTreeSet::from([StablePointId(1), StablePointId(2)]);
+        let target = document.target(2).unwrap();
+        let mut hide = ModifierNode::new(ModifierId(1), Modifier::Hide);
+        hide.scope = ModifierScope::ids(before.clone());
+        document
+            .modify_and_select(
+                ModifierAdjustment::Add {
+                    target,
+                    node: hide,
+                    merge_key: None,
+                },
+                before.clone(),
+                BTreeSet::new(),
+            )
+            .unwrap();
+        assert!(document.live().editor(2).unwrap().selected.is_empty());
+        assert_eq!(
+            document.live().editor(2).unwrap().modifiers.nodes().len(),
+            1
+        );
+
+        let history = document.history().clone();
+        let root = document.root().clone();
+        let restored = Document::restore_checked(root, history, [points], |_, _| Ok(())).unwrap();
+        assert_eq!(restored.live().editor(2).unwrap().selected, BTreeSet::new());
+        assert_eq!(
+            restored.live().editor(2).unwrap().modifiers.nodes().len(),
+            1
+        );
+
+        assert!(document.undo().unwrap());
+        assert_eq!(document.live().editor(2).unwrap().selected, before);
+        assert!(
+            document
+                .live()
+                .editor(2)
+                .unwrap()
+                .modifiers
+                .nodes()
+                .is_empty()
+        );
+        assert!(document.redo().unwrap());
+        assert!(document.live().editor(2).unwrap().selected.is_empty());
+        assert_eq!(
+            document.live().editor(2).unwrap().modifiers.nodes().len(),
+            1
+        );
+
+        document.checkout(0, 1).unwrap();
+        assert!(document.live().editor(2).unwrap().selected.is_empty());
+        assert_eq!(
+            document.live().editor(2).unwrap().modifiers.nodes().len(),
+            1
+        );
+        document.checkout(0, 0).unwrap();
+        assert!(document.live().editor(2).unwrap().selected.is_empty());
+        assert!(
+            document
+                .live()
+                .editor(2)
+                .unwrap()
+                .modifiers
+                .nodes()
+                .is_empty()
+        );
     }
 
     fn document() -> Document {

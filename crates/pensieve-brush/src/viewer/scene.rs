@@ -165,6 +165,15 @@ impl BrushViewer {
                         .evaluated
                         .as_ref()
                         .is_some_and(|s| !s.is_visible(row))
+                    || request
+                        .isolated_ids(batch.instance.node)
+                        .is_some_and(|ids| {
+                            batch
+                                .host
+                                .points()
+                                .point_at(batch.host.points().version(), row)
+                                .is_ok_and(|point| !ids.contains(&point.id))
+                        })
                 {
                     continue;
                 }
