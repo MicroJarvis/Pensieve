@@ -87,6 +87,27 @@ impl Inspection {
     pub fn confirmed(&self) -> bool {
         self.confirmed
     }
+
+    pub fn registered_views(&self) -> usize {
+        self.views
+            .iter()
+            .filter(|view| {
+                !view.tracks.is_empty()
+                    && view
+                        .tracks
+                        .iter()
+                        .all(|track| track.residual().is_some_and(|residual| residual <= 12.))
+            })
+            .count()
+    }
+
+    pub fn registration_rate(&self) -> f32 {
+        if self.views.is_empty() {
+            0.
+        } else {
+            self.registered_views() as f32 / self.views.len() as f32
+        }
+    }
 }
 
 pub struct Wizard {

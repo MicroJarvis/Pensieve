@@ -179,7 +179,8 @@ fn setup_replay() -> Replay {
         Default::default(),
     ))
     .unwrap();
-    let studio = Studio::new(owner, state.renderer.clone()).unwrap();
+    let mut studio = Studio::new(owner, state.renderer.clone()).unwrap();
+    studio.input = Some(Default::default());
 
     let mut frame = eframe::Frame::_new_kittest();
     frame.wgpu_render_state = Some(state);
@@ -189,13 +190,16 @@ fn setup_replay() -> Replay {
         ctx: Default::default(),
         labels: Default::default(),
         target: None,
-        size: egui::vec2(320., 240.),
+        size: egui::vec2(960., 640.),
     }
 }
 
 pub fn run() -> eframe::Result {
     let mut ui = setup_replay();
     let initial = ui.studio.viewer.gpu().ledger().snapshot().active;
+    ui.draw(vec![]);
+    ui.click("Pensieve");
+    ui.draw(vec![]);
     ui.click("Training");
     ui.click("Start");
     if pensieve_brush::capabilities().training.is_err() {
@@ -206,6 +210,20 @@ pub fn run() -> eframe::Result {
     }
     let first = ui.wait(|_| true);
     let initial_patch = ui.patch();
+    let first_step = first.sample().step;
+    ui.click("Back to browse / Minimize");
+    ui.draw(vec![]);
+    thread::sleep(Duration::from_millis(680));
+    ui.click("Pensieve");
+    ui.draw(vec![]);
+    ui.click("Training");
+    let resumed = ui.wait(|request| request.sample().step > first_step);
+    assert!(resumed.sample().step > first_step);
+    eprintln!(
+        "PASS training continued while browse mode was visible first_step={} resumed_step={}",
+        first_step,
+        resumed.sample().step
+    );
     let session = first.session();
     for _ in 0..3 {
         let prior = ui.studio.sampled_training.as_ref().unwrap().id();
@@ -432,6 +450,8 @@ pub fn pipeline() -> eframe::Result {
     assert!(ui.labels.contains_key(&config.photos.display().to_string()));
     ui.drop_path(root.join("studio.json"));
     ui.click("Solve and train");
+    ui.until(|u| u.labels.contains_key("Confirm reconstruction and train"));
+    ui.click("Confirm reconstruction and train");
     ui.until(|u| u.studio.result.is_some() && u.studio.sampled_request.is_some());
     let result = ui.studio.result.as_ref().unwrap();
     assert_eq!(result.status, Status::Succeeded);
@@ -748,6 +768,10 @@ pub fn pipeline_home() -> eframe::Result {
         "default" | "explicit" => None,
         _ => panic!("unknown discovery case"),
     };
+    if error.is_none() {
+        ui.until(|u| u.labels.contains_key("Confirm reconstruction and train"));
+        ui.click("Confirm reconstruction and train");
+    }
     if let Some(message) = error {
         ui.until(|u| {
             u.labels

@@ -584,13 +584,34 @@ impl Desktop {
         self.draw(vec![]);
         self.label("Configured");
         self.label("Start");
+        self.label("Pensieve");
+        self.label("Assets");
         assert!(self.native.app.training.is_some());
         assert_eq!(self.shell().mode, Mode::Inspect);
         assert!(self.native.app.sampled_training.is_none());
         self.click(self.label("Close"));
         assert!(self.native.app.training.is_none());
+
+        self.click(self.label("Pensieve"));
+        self.draw(vec![]);
+        self.click(self.label("Train photos / video"));
+        self.draw(vec![]);
+        self.label("Train from photos / video");
+        self.label("Pensieve");
+        self.label("Assets");
+        self.click(self.label("Close"));
+
+        self.click(self.label("Pensieve"));
+        self.draw(vec![]);
+        self.click(self.label("Inspect reconstruction"));
+        self.draw(vec![]);
+        self.label("Reconstruction");
+        self.label("Pensieve");
+        self.label("Assets");
+        self.label("Inspect");
+        self.click(self.label("Cancel"));
         println!(
-            "EMPTY disabled=1,2,3,4,5,Tab commands=5 Train button=disabled menu=Configured start=false mode=Inspect"
+            "EMPTY disabled=1,2,3,4,5,Tab commands=5 work panels=training/photos/inspection preserve top+docks and disabled admission hint"
         );
     }
 

@@ -4,8 +4,9 @@ use super::{AssetId, Handles, Studio, egui, egui_wgpu};
 use pensieve_application::{
     offline_eval::MetricResult,
     pipeline::{
-        Control, DEFAULT_MAX_FRAMES, Error, JobConfig, LocalSolver, MAX_VIDEO_FRAMES,
-        MIN_VIDEO_FRAMES, Observer, Pipeline, Report, Stage, is_video_path, read_config,
+        Control, DEFAULT_MAX_FRAMES, Error, InspectionSummary, JobConfig, LocalSolver, MAX_PHOTOS,
+        MAX_VIDEO_FRAMES, MIN_PHOTOS, MIN_VIDEO_FRAMES, Observer, Pipeline, Report, Stage,
+        is_video_path, read_config,
     },
 };
 use pensieve_core::Cancellation;
@@ -15,6 +16,7 @@ use pensieve_viewport::{
     live::{Completed, Latest, Telemetry},
 };
 use std::{
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::JoinHandle,
@@ -24,7 +26,25 @@ use std::{
 type Image = Arc<TrainingImage>;
 const SIZE: [u32; 2] = [640, 360];
 
-fn stage_label(stage: Stage) -> &'static str {
+fn stage_label(stage: Stage, language: pensieve_ui::i18n::Language) -> String {
+    let key = match stage {
+        Stage::Config => "photos.stage.config",
+        Stage::ExtractingFrames => "photos.stage.extracting",
+        Stage::Preparing => "photos.stage.preparing",
+        Stage::Solving => "photos.stage.solving",
+        Stage::Inspecting => "photos.stage.inspecting",
+        Stage::Training => "photos.stage.training",
+        Stage::Paused => "photos.stage.paused",
+        Stage::Evaluating => "photos.stage.evaluating",
+        Stage::Exporting => "photos.stage.exporting",
+        Stage::Finished => "photos.stage.finished",
+    };
+    pensieve_ui::i18n::text(key, language).unwrap().to_owned()
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn stage_label_english(stage: Stage) -> &'static str {
     match stage {
         Stage::Config => "Config",
         Stage::ExtractingFrames => "Extracting frames",
@@ -68,9 +88,12 @@ struct Mailbox {
     control: Control,
     camera: Navigation,
     frames: Option<Latest<Image>>,
+    inspection: Option<InspectionSummary>,
+    inspection_confirmed: bool,
 }
 struct Preview {
     shared: Arc<Mutex<Mailbox>>,
+    cancel: Cancellation,
     pool: [Image; 3],
     owner: Handles,
 }
@@ -122,6 +145,24 @@ impl Observer for Preview {
         Ok(())
     }
     fn step(&mut self, _: Telemetry) {}
+
+    fn confirm_inspection(&mut self, summary: &InspectionSummary) -> bool {
+        {
+            let mut mailbox = self.shared.lock().unwrap();
+            mailbox.inspection = Some(summary.clone());
+            mailbox.inspection_confirmed = false;
+        }
+        loop {
+            if self.cancel.is_cancelled() {
+                return false;
+            }
+            if self.shared.lock().unwrap().inspection_confirmed {
+                self.shared.lock().unwrap().inspection = None;
+                return true;
+            }
+            std::thread::park_timeout(Duration::from_millis(50));
+        }
+    }
 }
 
 struct Worker {
@@ -148,16 +189,19 @@ impl Worker {
             control: Control::Run,
             camera: Default::default(),
             frames: None,
+            inspection: None,
+            inspection_confirmed: false,
         }));
+        let cancel = Cancellation::default();
         let mut preview = Preview {
             shared: shared.clone(),
+            cancel: cancel.clone(),
             owner: studio.owner.clone(),
             pool: [slot()?, slot()?, slot()?],
         };
         let brush = studio.brush.clone();
         let asset = AssetId(studio.next);
         studio.next += 1;
-        let cancel = Cancellation::default();
         let token = cancel.clone();
         let thread = std::thread::Builder::new()
             .name("photo-training".into())
@@ -200,7 +244,17 @@ pub(super) struct Workspace {
     error: Option<String>,
     worker: Option<Worker>,
     shown: Option<Completed<Image>>,
+    preflight_cache: Option<PhotoScan>,
+    hide_requested: bool,
     pub(super) controls: pensieve_ui::CameraControls,
+}
+
+#[derive(Clone, Debug)]
+struct PhotoScan {
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    valid: usize,
+    invalid: usize,
 }
 
 impl Default for Workspace {
@@ -219,12 +273,23 @@ impl Default for Workspace {
             error: None,
             worker: None,
             shown: None,
+            preflight_cache: None,
+            hide_requested: false,
             controls: Default::default(),
         }
     }
 }
 
 impl Workspace {
+    pub(super) fn is_active(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| {
+            worker
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+        })
+    }
+
     fn is_video_input(&self) -> bool {
         let trimmed = self.photos.trim();
         !trimmed.is_empty() && is_video_path(Path::new(trimmed))
@@ -253,6 +318,7 @@ impl Workspace {
 
     pub(super) fn drop_path(&mut self, path: &Path) {
         self.error = None;
+        self.preflight_cache = None;
         if path.is_dir() {
             self.photos = path.display().to_string();
             self.cancel_file = None;
@@ -330,17 +396,22 @@ impl Workspace {
                 self.drop_path(file.path())
             }
             ui.heading("Train from photos / video");
+            let language = studio.preferences.language;
             ui.label(
-                "Drop a photo folder, video (.mp4, .mov, .m4v, .mkv, .webm, .avi), or job.json",
+                pensieve_ui::i18n::text("photos.drop_hint", language)
+                    .unwrap_or("Drop a photo folder, video, or job.json"),
             );
             let mut photos_changed = false;
             ui.horizontal(|ui| {
-                ui.label("Photos / Video");
+                ui.label(
+                    pensieve_ui::i18n::text("photos.input", language).unwrap_or("Photos / Video"),
+                );
                 photos_changed = ui
                     .add(egui::TextEdit::singleline(&mut self.photos).desired_width(f32::INFINITY))
                     .changed();
             });
             if photos_changed {
+                self.preflight_cache = None;
                 let trimmed = self.photos.trim().to_owned();
                 let path = Path::new(&trimmed);
                 if is_video_path(path) {
@@ -348,9 +419,19 @@ impl Workspace {
                 }
             }
             for (label, field) in [
-                ("Output folder", &mut self.output),
-                ("PLY path", &mut self.export),
-                ("SOG path", &mut self.sog_export),
+                (
+                    pensieve_ui::i18n::text("photos.output_folder", language)
+                        .unwrap_or("Output folder"),
+                    &mut self.output,
+                ),
+                (
+                    pensieve_ui::i18n::text("photos.ply_path", language).unwrap_or("PLY path"),
+                    &mut self.export,
+                ),
+                (
+                    pensieve_ui::i18n::text("photos.sog_path", language).unwrap_or("SOG path"),
+                    &mut self.sog_export,
+                ),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(label);
@@ -359,7 +440,10 @@ impl Workspace {
             }
             if self.is_video_input() || self.max_frames_override.is_some() {
                 ui.horizontal(|ui| {
-                    ui.label("Max video frames (2-64)");
+                    ui.label(
+                        pensieve_ui::i18n::text("photos.max_frames", language)
+                            .unwrap_or("Max video frames (3-64)"),
+                    );
                     let current = clamp_max_frames(self.max_frames);
                     let mut draft = current;
                     let response = ui
@@ -372,17 +456,27 @@ impl Workspace {
                                 })
                                 .speed(0.5),
                         )
-                        .on_hover_text(
-                            "Uniformly sample 2 to 64 frames across the full video duration (default 32).",
-                        );
+                        .on_hover_text(pensieve_ui::i18n::text("photos.max_frames_hint", language)
+                            .unwrap_or("Uniformly sample 3 to 64 frames across the full video duration (default 32)."));
                     if response.changed() {
                         self.apply_max_frames(draft);
                     }
                 });
             }
             ui.horizontal(|ui| {
-                ui.label("Steps");
+                ui.label(pensieve_ui::i18n::text("photos.steps", language).unwrap_or("Steps"));
                 ui.add(egui::DragValue::new(&mut self.steps));
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    pensieve_ui::i18n::text("photos.steps_presets", language)
+                        .unwrap_or("Step presets"),
+                );
+                for steps in [1_000, 10_000, 30_000] {
+                    if ui.button(steps.to_string()).clicked() {
+                        self.steps = steps;
+                    }
+                }
             });
             ui.horizontal(|ui| {
                 ui.label("SOG version");
@@ -393,13 +487,27 @@ impl Workspace {
                 }
                 ui.add(version);
             });
-            ui.label("Relative export paths use the output folder. Existing files are preserved.");
+            ui.label(
+                pensieve_ui::i18n::text("photos.path_hint", language).unwrap_or(
+                    "Relative export paths use the output folder. Existing files are preserved.",
+                ),
+            );
             if let Some(path) = &self.cancel_file {
                 ui.label(format!("Cancel file {}", path.display()));
             }
             let mut close = false;
             ui.horizontal(|ui| {
-                if ui.button("Solve and train").clicked() {
+                let preflight = self.preflight_reason();
+                let solve = ui
+                    .add_enabled(
+                        preflight.is_none(),
+                        egui::Button::new(
+                            pensieve_ui::i18n::text("photos.solve", language)
+                                .unwrap_or("Solve and train"),
+                        ),
+                    )
+                    .on_disabled_hover_text(preflight.as_deref().unwrap_or(""));
+                if solve.clicked() {
                     self.error = None;
                     self.controls.reset_view();
                     match Worker::start(studio, self.config()) {
@@ -408,7 +516,9 @@ impl Workspace {
                     }
                     ui.ctx().request_repaint();
                 }
-                close = ui.button("Close").clicked();
+                close = ui
+                    .button(pensieve_ui::i18n::text("photos.close", language).unwrap_or("Close"))
+                    .clicked();
             });
             if let Some(e) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, e);
@@ -462,29 +572,107 @@ impl Workspace {
             return true;
         }
         let mut mailbox = worker.shared.lock().unwrap();
+        let mut stop_and_close = false;
+        let language = studio.preferences.language;
+        if let Some(summary) = &mailbox.inspection {
+            ui.separator();
+            ui.label(
+                pensieve_ui::i18n::text("photos.inspection_ready", language)
+                    .unwrap_or("Reconstruction is ready for review."),
+            );
+            ui.label(format!(
+                "{}/{} views · {:.0}%",
+                summary.registered_views,
+                summary.views,
+                summary.registration_rate * 100.
+            ));
+            if let Some(warning) = &summary.warning {
+                ui.colored_label(ui.visuals().warn_fg_color, warning);
+            }
+            let confirm = ui
+                .add_enabled(
+                    !worker.cancel.is_cancelled(),
+                    egui::Button::new(
+                        pensieve_ui::i18n::text("photos.confirm_inspection", language)
+                            .unwrap_or("Confirm reconstruction and train"),
+                    ),
+                )
+                .on_disabled_hover_text(
+                    pensieve_ui::i18n::text("photos.confirm_disabled", language).unwrap(),
+                );
+            if confirm.clicked() {
+                mailbox.inspection_confirmed = true;
+                worker.thread.as_ref().unwrap().thread().unpark();
+            }
+        }
         if let Some(frame) = mailbox.frames.as_mut().and_then(Latest::take) {
             self.shown = Some(frame);
         }
         ui.horizontal_wrapped(|ui| {
-            ui.heading(stage_label(mailbox.stage));
+            ui.heading(stage_label(mailbox.stage, language));
             if matches!(mailbox.stage, Stage::Training | Stage::Paused)
                 && mailbox.control != Control::Stop
             {
                 let paused = mailbox.control == Control::Pause;
-                if ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
+                let label = pensieve_ui::i18n::text(
+                    if paused {
+                        "photos.resume"
+                    } else {
+                        "photos.pause"
+                    },
+                    language,
+                )
+                .unwrap();
+                if ui.button(label).clicked() {
                     mailbox.control = if paused { Control::Run } else { Control::Pause }
                 }
-                if ui.button("Stop").clicked() {
+                if ui
+                    .button(pensieve_ui::i18n::text("photos.stop", language).unwrap())
+                    .clicked()
+                {
                     mailbox.control = Control::Stop;
                 }
             }
-            if ui.button("Cancel").clicked() {
+            let cancel = ui
+                .add_enabled(
+                    !worker.cancel.is_cancelled(),
+                    egui::Button::new(pensieve_ui::i18n::text("photos.cancel", language).unwrap()),
+                )
+                .on_disabled_hover_text(
+                    pensieve_ui::i18n::text("photos.cancel_requested", language).unwrap(),
+                );
+            if cancel.clicked() {
                 worker.cancel.cancel();
+                if let Some(thread) = &worker.thread {
+                    thread.thread().unpark();
+                }
             }
             if worker.cancel.is_cancelled() {
-                ui.label("Cancelling…");
+                ui.label(pensieve_ui::i18n::text("photos.cancelling", language).unwrap());
             }
         });
+        ui.horizontal(|ui| {
+            if ui
+                .button(pensieve_ui::i18n::text("photos.browse", language).unwrap())
+                .clicked()
+            {
+                self.hide_requested = true;
+            }
+            if ui
+                .button(pensieve_ui::i18n::text("photos.stop_close", language).unwrap())
+                .clicked()
+            {
+                worker.cancel.cancel();
+                if let Some(thread) = &worker.thread {
+                    thread.thread().unpark();
+                }
+                stop_and_close = true;
+            }
+        });
+        if stop_and_close {
+            drop(mailbox);
+            return false;
+        }
         if let Some(frame) = &self.shown {
             #[cfg(test)]
             {
@@ -524,6 +712,132 @@ impl Workspace {
             }
         }
         true
+    }
+
+    pub(super) fn take_hide_requested(&mut self) -> bool {
+        std::mem::take(&mut self.hide_requested)
+    }
+
+    fn preflight_reason(&mut self) -> Option<String> {
+        let path = Path::new(self.photos.trim());
+        let bilingual = |key: &str| {
+            format!(
+                "{} / {}",
+                pensieve_ui::i18n::text(key, pensieve_ui::i18n::Language::Zh).unwrap_or(key),
+                pensieve_ui::i18n::text(key, pensieve_ui::i18n::Language::En).unwrap_or(key)
+            )
+        };
+        let bilingual_format = |key: &str, values: &[(&str, String)]| {
+            let values = values
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect::<Vec<_>>();
+            format!(
+                "{} / {}",
+                pensieve_ui::i18n::format(key, pensieve_ui::i18n::Language::Zh, &values)
+                    .unwrap_or_else(|| key.into()),
+                pensieve_ui::i18n::format(key, pensieve_ui::i18n::Language::En, &values)
+                    .unwrap_or_else(|| key.into())
+            )
+        };
+        if self.photos.trim().is_empty() {
+            return Some(bilingual("photos.reason_missing_input"));
+        }
+        if self.output.trim().is_empty() {
+            return Some(bilingual("photos.reason_output"));
+        }
+        if self.steps == 0 {
+            return Some(bilingual("photos.reason_steps"));
+        }
+        if !(2..=3).contains(&self.sog_version) {
+            return Some(bilingual("photos.reason_sog_version"));
+        }
+        if let Some(max_frames) = self.max_frames_override
+            && !(MIN_VIDEO_FRAMES..=MAX_VIDEO_FRAMES).contains(&max_frames)
+        {
+            return Some(bilingual("photos.reason_max_frames"));
+        }
+        if self.is_video_input()
+            && !(MIN_VIDEO_FRAMES..=MAX_VIDEO_FRAMES).contains(&self.max_frames)
+        {
+            return Some(bilingual("photos.reason_max_frames"));
+        }
+        if path.is_dir() {
+            let modified = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+            let scan = if self
+                .preflight_cache
+                .as_ref()
+                .is_some_and(|cached| cached.path == path && cached.modified == modified)
+            {
+                self.preflight_cache.as_ref().unwrap().clone()
+            } else {
+                let mut valid = 0;
+                let mut invalid = 0;
+                if let Ok(entries) = fs::read_dir(path) {
+                    for entry in entries.flatten() {
+                        let file = entry.path();
+                        let is_photo = entry.file_type().is_ok_and(|kind| kind.is_file())
+                            && file
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|ext| {
+                                    matches!(
+                                        ext.to_ascii_lowercase().as_str(),
+                                        "jpeg" | "jpg" | "png" | "tif" | "tiff"
+                                    )
+                                });
+                        if !is_photo {
+                            continue;
+                        }
+                        let valid_file = fs::metadata(&file).is_ok_and(|m| m.len() > 0)
+                            && pensieve_io::media::decode(&file).is_ok();
+                        if valid_file {
+                            valid += 1;
+                        } else {
+                            invalid += 1;
+                        }
+                    }
+                }
+                let scan = PhotoScan {
+                    path: path.to_owned(),
+                    modified,
+                    valid,
+                    invalid,
+                };
+                self.preflight_cache = Some(scan.clone());
+                scan
+            };
+            if scan.invalid > 0 {
+                return Some(bilingual_format(
+                    "photos.reason_invalid_images",
+                    &[("count", scan.invalid.to_string())],
+                ));
+            }
+            if scan.valid < MIN_PHOTOS {
+                return Some(bilingual_format(
+                    "photos.reason_min_images",
+                    &[
+                        ("min", MIN_PHOTOS.to_string()),
+                        ("count", scan.valid.to_string()),
+                    ],
+                ));
+            }
+            if scan.valid > MAX_PHOTOS {
+                return Some(bilingual_format(
+                    "photos.reason_max_images",
+                    &[
+                        ("max", MAX_PHOTOS.to_string()),
+                        ("count", scan.valid.to_string()),
+                    ],
+                ));
+            }
+        } else if !is_video_path(path) {
+            return Some(bilingual("photos.reason_input"));
+        }
+        if let Err(reason) = pensieve_application::pipeline::loopmap_preflight() {
+            return Some(reason);
+        }
+        None
     }
 }
 
@@ -646,7 +960,7 @@ mod tests {
         use super::*;
         assert_eq!(clamp_max_frames(0), MIN_VIDEO_FRAMES);
         assert_eq!(clamp_max_frames(1), MIN_VIDEO_FRAMES);
-        assert_eq!(clamp_max_frames(2), 2);
+        assert_eq!(clamp_max_frames(2), MIN_VIDEO_FRAMES);
         assert_eq!(clamp_max_frames(32), 32);
         assert_eq!(clamp_max_frames(64), 64);
         assert_eq!(clamp_max_frames(999), MAX_VIDEO_FRAMES);
@@ -668,10 +982,91 @@ mod tests {
     }
 
     #[test]
+    fn preflight_rejects_fewer_than_three_valid_images_with_bilingual_reason() {
+        use super::*;
+        let root = tempfile::tempdir().unwrap();
+        let valid_png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+            96, 130,
+        ];
+        for name in ["a.png", "b.png"] {
+            std::fs::write(root.path().join(name), valid_png).unwrap();
+        }
+        let mut ws = Workspace {
+            photos: root.path().display().to_string(),
+            output: root.path().join("output").display().to_string(),
+            ..Default::default()
+        };
+        let reason = ws.preflight_reason().unwrap();
+        assert!(reason.contains("至少需要 3 张有效图片"));
+        assert!(reason.contains("At least 3 valid images are required"));
+    }
+
+    #[test]
+    fn preflight_rejects_empty_and_corrupt_image_files() {
+        use super::*;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("empty.png"), []).unwrap();
+        std::fs::write(root.path().join("broken.png"), b"not a png").unwrap();
+        let mut ws = Workspace {
+            photos: root.path().display().to_string(),
+            output: root.path().join("output").display().to_string(),
+            ..Default::default()
+        };
+        let reason = ws.preflight_reason().unwrap();
+        assert!(reason.contains("空文件或损坏图片"));
+        assert!(reason.contains("empty or corrupt image file"));
+    }
+
+    #[test]
+    fn preflight_rejects_invalid_loaded_video_limit_before_starting_worker() {
+        use super::*;
+        let mut ws = Workspace {
+            photos: "/tmp/clips/scene.mp4".into(),
+            output: "/tmp/clips/scene_pensieve".into(),
+            max_frames_override: Some(MAX_VIDEO_FRAMES + 1),
+            ..Default::default()
+        };
+        let reason = ws.preflight_reason().unwrap();
+        assert!(reason.contains("视频帧上限必须在 3 到 64 之间"));
+        assert!(reason.contains("The video frame limit must be between 3 and 64"));
+    }
+
+    #[test]
+    fn step_presets_and_export_paths_are_reproducible() {
+        use super::*;
+        let mut ws = Workspace {
+            photos: "/tmp/photos".into(),
+            output: "/tmp/job-output".into(),
+            ..Default::default()
+        };
+        for (steps, expected) in [(1_000, 1_000), (10_000, 10_000), (30_000, 30_000)] {
+            ws.steps = steps;
+            assert_eq!(ws.config().steps, expected);
+        }
+        ws.export = "nested/model.ply".into();
+        ws.sog_export = "nested/model.sog".into();
+        let config = ws.config();
+        assert_eq!(
+            config.destination(),
+            std::path::PathBuf::from("/tmp/job-output/nested/model.ply")
+        );
+        assert_eq!(
+            config.sog_destination(),
+            Some("/tmp/job-output/nested/model.sog".into())
+        );
+    }
+
+    #[test]
     fn stage_label_renders_extracting_frames_and_preserves_existing_labels() {
         use super::*;
-        assert_eq!(stage_label(Stage::ExtractingFrames), "Extracting frames");
-        assert_eq!(stage_label(Stage::Paused), "Paused");
-        assert_eq!(stage_label(Stage::Preparing), "Preparing");
+        assert_eq!(
+            stage_label_english(Stage::ExtractingFrames),
+            "Extracting frames"
+        );
+        assert_eq!(stage_label_english(Stage::Paused), "Paused");
+        assert_eq!(stage_label_english(Stage::Preparing), "Preparing");
     }
 }

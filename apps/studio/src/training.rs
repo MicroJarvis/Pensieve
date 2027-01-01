@@ -81,7 +81,9 @@ impl Run {
                     self.sample = None;
                 }
             }
-            Action::Start | Action::Close => unreachable!("workspace lifecycle"),
+            Action::Start | Action::Close | Action::BackToBrowse | Action::StopAndClose => {
+                unreachable!("workspace lifecycle")
+            }
         }
         Ok(())
     }
@@ -357,10 +359,20 @@ pub(super) struct Workspace {
     worker: Option<Worker>,
     shown: Option<Completed<Image>>,
     error: Option<String>,
+    hide_requested: bool,
     controls: pensieve_ui::CameraControls,
 }
 
 impl Workspace {
+    pub(super) fn is_active(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| {
+            worker
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn shown_request(&self) -> Option<&Arc<Request>> {
         self.shown.as_ref().map(|frame| &frame.request)
@@ -376,6 +388,7 @@ impl Workspace {
         state: &egui_wgpu::RenderState,
         gpu: &Gpu,
         brush: &BrushViewer,
+        language: pensieve_ui::i18n::Language,
     ) -> Result<Option<(egui::Rect, egui::TextureId, Image)>, ()> {
         let mut status = RunState::Configured;
         let mut session_id = None;
@@ -412,13 +425,34 @@ impl Workspace {
         }
         let blocked = pensieve_brush::capabilities().training.is_err();
         if blocked {
-            error =
-                Some("Training unavailable in this build. Brush requires LPIPS weights.".into());
+            error = Some(
+                pensieve_ui::i18n::text("training.unavailable", language)
+                    .unwrap()
+                    .to_owned(),
+            );
         }
         let sample = self.shown.as_ref().map(|f| f.request.sample());
-        if let Some(action) = panel(ui, status, pending || blocked, sample, error.as_deref()) {
+        if let Some(action) = panel(
+            ui,
+            status,
+            pending || blocked,
+            sample,
+            error.as_deref(),
+            language,
+        ) {
             match action {
                 Action::Close => return Err(()),
+                Action::BackToBrowse => self.hide_requested = true,
+                Action::StopAndClose => {
+                    if let Some(worker) = &self.worker {
+                        let mut run = worker.shared.lock().unwrap();
+                        let _ = run.control(Action::Stop);
+                        if let Some(thread) = &worker.thread {
+                            thread.thread().unpark();
+                        }
+                    }
+                    return Err(());
+                }
                 Action::Start => {
                     self.worker = None;
                     self.shown = None;
@@ -429,7 +463,7 @@ impl Workspace {
                         Err(e) => self.error = Some(e.to_string()),
                     }
                 }
-                _ => {
+                Action::Pause | Action::Resume | Action::Stop | Action::Cancel => {
                     if let Some(worker) = &self.worker {
                         let mut run = worker.shared.lock().unwrap();
                         match run.control(action) {
@@ -477,6 +511,10 @@ impl Workspace {
             );
             (rect, image, frame.image.clone())
         }))
+    }
+
+    pub(super) fn take_hide_requested(&mut self) -> bool {
+        std::mem::take(&mut self.hide_requested)
     }
 }
 

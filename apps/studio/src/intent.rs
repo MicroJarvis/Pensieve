@@ -110,7 +110,12 @@ pub fn classify_drop(path: &Path) -> DropTarget {
     if is_project_path(path) {
         return DropTarget::Project;
     }
-    if path.is_dir() || pensieve_application::pipeline::is_video_path(path) {
+    if path.is_dir()
+        || pensieve_application::pipeline::is_video_path(path)
+        || path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("job.json") && path.is_file())
+    {
         return DropTarget::TrainingWorkspace;
     }
     if path
