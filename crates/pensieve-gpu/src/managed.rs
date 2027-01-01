@@ -52,6 +52,21 @@ impl std::fmt::Display for AllocationError {
 }
 impl std::error::Error for AllocationError {}
 
+impl AllocationError {
+    /// Synthetic device-loss faults retain their explicit recovery branch at
+    /// every caller, while production builds have no injected variant.
+    pub fn is_device_lost(&self) -> bool {
+        #[cfg(any(test, feature = "fault-injection"))]
+        {
+            matches!(self, Self::Injected(AllocationFault::DeviceLost))
+        }
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        {
+            false
+        }
+    }
+}
+
 /// Keep the owner until all uses (including submitted GPU work) have finished.
 /// On retirement, destroy the resource before releasing the charge so even
 /// detached wgpu clones cannot be used to keep the allocation live.

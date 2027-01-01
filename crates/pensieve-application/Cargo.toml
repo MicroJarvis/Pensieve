@@ -31,6 +31,10 @@ wgpu = { workspace = true, features = ["metal"] }
 
 [features]
 internal-training = ["pensieve-brush/internal-training"]
+fault-injection = [
+    "pensieve-gpu/fault-injection",
+    "pensieve-viewport/fault-injection",
+]
 
 [dev-dependencies]
 pensieve-editor = { path = "../pensieve-editor" }

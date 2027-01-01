@@ -28,7 +28,24 @@ fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 fn training_error(error: StepError) -> Error {
+    if error == StepError::DeviceLost {
+        return "GPU device lost, reopen the project or restart the GPU session".into();
+    }
     format!("training state: {error:?}").into()
+}
+
+fn checkpoint_staging_bytes(record: &Record) -> Result<u64, Error> {
+    let body = 37u64
+        .checked_add(
+            6u64.checked_mul(record.sh_count as u64)
+                .ok_or("checkpoint size overflow")?,
+        )
+        .ok_or("checkpoint size overflow")?;
+    (record.points as u64)
+        .checked_mul(body)
+        .and_then(|bytes| bytes.checked_mul(4))
+        .and_then(|bytes| bytes.checked_add(68))
+        .ok_or_else(|| "checkpoint size overflow".into())
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, Error> {
@@ -573,17 +590,15 @@ impl<'a> Run<'a> {
     pub fn save(&self) -> Result<String, Error> {
         let path = self.validated_path()?;
         let state = self.trainer.checkpoint().map_err(training_error)?;
-        let bytes = checkpoint::encode(&self.record, &state)?;
+        let staging_bytes = checkpoint_staging_bytes(&self.record)?;
         let _staging = self
             .store
             .gpu
             .asset_store()
             .cpu_ledger()
-            .reserve_kind(
-                pensieve_gpu::AllocationKind::SaveStaging,
-                bytes.len() as u64,
-            )?
+            .reserve_kind(pensieve_gpu::AllocationKind::SaveStaging, staging_bytes)?
             .commit_checked()?;
+        let bytes = checkpoint::encode(&self.record, &state)?;
         let mut stage = tempfile::NamedTempFile::new_in(&path)?;
         stage.write_all(&bytes)?;
         stage.as_file().sync_all()?;

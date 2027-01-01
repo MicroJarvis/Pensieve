@@ -109,6 +109,7 @@ pub struct OptimizerProgress {
 pub enum Rejection {
     NotReady,
     Budget,
+    DeviceLost,
     InStep,
     Unflushed,
     Synchronization,

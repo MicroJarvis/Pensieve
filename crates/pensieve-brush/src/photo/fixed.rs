@@ -20,6 +20,14 @@ fn error(e: StepError) -> Error {
     format!("fixed training: {e:?}").into()
 }
 
+fn densification_commit(error: pensieve_gpu::AllocationError) -> StepError {
+    if error.is_device_lost() {
+        StepError::DeviceLost
+    } else {
+        StepError::Budget
+    }
+}
+
 impl BrushViewer {
     pub fn fixed_trainer(
         &self,
@@ -262,6 +270,9 @@ impl FixedTrainer {
             step,
             capture.as_ref().map(|_| &mut observed),
         )?;
+        let densification = densification
+            .commit_checked()
+            .map_err(densification_commit)?;
         if let (Some(slot), Some(parameters), Some((gradients, sh_square))) =
             (capture, parameters, observed)
         {
@@ -286,11 +297,7 @@ impl FixedTrainer {
         self.trainer.adam = adam;
         self.stats_step = step;
         self.trainer.step = step;
-        drop(
-            densification
-                .commit_checked()
-                .map_err(|_| StepError::Budget)?,
-        );
+        drop(densification);
         Ok(StepReport {
             step,
             sample,

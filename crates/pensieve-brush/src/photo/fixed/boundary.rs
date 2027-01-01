@@ -221,6 +221,13 @@ impl<'a> StepBoundary<'a> {
         Ok(())
     }
 
+    fn step_error(error: StepError) -> Rejection {
+        match error {
+            StepError::DeviceLost => Rejection::DeviceLost,
+            _ => Rejection::Readback,
+        }
+    }
+
     fn sample_at(&self, step: u32) -> TrainingSample {
         let order = self.contract.epoch_order(step.into());
         TrainingSample(order[step as usize % order.len()])
@@ -282,11 +289,11 @@ impl<'a> StepBoundary<'a> {
                     report
                 } else {
                     f.advance(*id, batch.as_ref(), audit.then_some(&mut input))
-                        .map_err(|_| Rejection::Readback)?
+                        .map_err(Self::step_error)?
                 }
                 #[cfg(not(feature = "internal-training"))]
                 f.advance(*id, batch.as_ref(), audit.then_some(&mut input))
-                    .map_err(|_| Rejection::Readback)?
+                    .map_err(Self::step_error)?
             }
             (Source::Photo(p, _), Phase::View(view)) => {
                 let rates = self

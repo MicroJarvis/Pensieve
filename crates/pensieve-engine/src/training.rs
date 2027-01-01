@@ -36,6 +36,7 @@ pub struct StepReport {
 pub enum StepError {
     Finished,
     Budget,
+    DeviceLost,
     InvalidBatch,
     InvalidModel,
     MissingGradient,
