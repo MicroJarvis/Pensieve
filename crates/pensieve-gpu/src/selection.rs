@@ -36,12 +36,15 @@ pub(crate) fn buffer(
     usage: BufferUsages,
     upload: bool,
 ) -> Result<Storage, Failure> {
-    Ok(Arc::new(gpu.create_buffer(&BufferDescriptor {
-        label: Some(name),
-        size,
-        usage,
-        mapped_at_creation: upload,
-    })?))
+    Ok(Arc::new(gpu.create_buffer_kind(
+        crate::AllocationKind::Editing,
+        &BufferDescriptor {
+            label: Some(name),
+            size,
+            usage,
+            mapped_at_creation: upload,
+        },
+    )?))
 }
 
 pub(crate) fn staging(gpu: &Gpu, size: u64) -> Result<Storage, Failure> {

@@ -18,5 +18,8 @@ pollster.workspace = true
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 wgpu = { workspace = true, features = ["metal"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-metal.workspace = true
+
 [lints]
 workspace = true

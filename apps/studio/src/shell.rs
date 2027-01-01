@@ -110,6 +110,10 @@ impl Shell {
             .filter(|(id, _)| egui::Popup::is_id_open(ctx, *id))
             .map(|(_, r)| r)
     }
+
+    pub(super) fn dismiss_jobs_diagnostic(&mut self) {
+        self.jobs.dismiss_diagnostic();
+    }
 }
 
 const MODES: [(Mode, Icon, &str, &str); 5] = [
@@ -168,6 +172,8 @@ pub(super) struct Shell {
     pub(super) popup_buttons: Vec<egui::PointerButton>,
     pub(super) vram: pensieve_ui::budget::CapsuleState,
     pub(super) budget_request: Option<Budget>,
+    pub(super) budget_recovery_seen: bool,
+    pub(super) vram_released_bytes: Option<u64>,
     pub(super) rename: Option<(pensieve_application::viewer::SceneNodeId, String)>,
 }
 
@@ -1060,7 +1066,38 @@ impl Studio {
             ui.add_space(4.);
             self.shell
                 .vram
+                .set_reclaimable_bytes(self.viewer.gpu().reclaimable_bytes());
+            self.shell
+                .vram
                 .show_with_language(ui, telemetry, compact, self.preferences.language);
+            if self.shell.vram.take_reclaim_request() {
+                let gpu_before = self.viewer.gpu().ledger().snapshot();
+                let host_before = self.viewer.gpu().asset_store().cpu_ledger().snapshot();
+                let released = self.viewer.gpu().collect_reclaimable();
+                let gpu_after = self.viewer.gpu().ledger().snapshot();
+                let host_after = self.viewer.gpu().asset_store().cpu_ledger().snapshot();
+                self.shell.vram_released_bytes = Some(
+                    gpu_before
+                        .active
+                        .saturating_add(gpu_before.reserved)
+                        .saturating_sub(gpu_after.active.saturating_add(gpu_after.reserved))
+                        .saturating_add(
+                            host_before
+                                .active
+                                .saturating_add(host_before.reserved)
+                                .saturating_sub(
+                                    host_after.active.saturating_add(host_after.reserved),
+                                ),
+                        ),
+                );
+                self.telemetry.invalidate();
+                self.shell.warning = Some(if released > 0 {
+                    "top.vram_reclaimed"
+                } else {
+                    "top.vram_reclaim_none"
+                });
+                ui.ctx().request_repaint();
+            }
             if let Some(request) = self.shell.vram.take_budget_request() {
                 self.shell.budget_request = Some(request);
                 ui.ctx().request_repaint();
@@ -1950,11 +1987,11 @@ impl Studio {
         let screen = ui.available_rect_before_wrap();
         let width = screen.width();
         let narrow = width < 960.;
+        self.retain_live_selections();
         self.job_frame(ui);
         if self.preferences.language != initial.language {
             self.set_language(ui.ctx(), self.preferences.language);
         }
-        self.collect_scene();
         let loaded = self.populated();
         let docked = self.has_document() || !self.viewer.versions().is_empty();
         if !docked {
@@ -2039,8 +2076,14 @@ impl Studio {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(self.tr(reason));
+                            if reason == "top.vram_reclaimed"
+                                && let Some(bytes) = self.shell.vram_released_bytes
+                            {
+                                ui.monospace(format!("{bytes} B"));
+                            }
                             if ui.button(self.tr("action.close")).clicked() {
                                 self.shell.warning = None;
+                                self.shell.vram_released_bytes = None;
                             }
                         });
                     });

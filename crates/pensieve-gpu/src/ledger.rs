@@ -126,6 +126,148 @@ pub struct Snapshot {
     pub create_calls: u64,
 }
 
+/// Logical ownership classes used by the Studio memory inspector.  Every
+/// reservation is assigned a class, including allocations whose producer has
+/// not supplied a more specific label yet.  That last class is intentionally
+/// visible as `unknown` instead of silently disappearing from the ledger.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AllocationKind {
+    Parameters,
+    Gradients,
+    Adam,
+    Editing,
+    Sorting,
+    Image,
+    Densification,
+    Textures,
+    Pool,
+    SaveStaging,
+    Platform,
+    Reservation,
+    #[default]
+    Unknown,
+}
+
+impl AllocationKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Parameters => "parameters",
+            Self::Gradients => "gradients",
+            Self::Adam => "adam",
+            Self::Editing => "editing",
+            Self::Sorting => "sorting",
+            Self::Image => "image",
+            Self::Densification => "densification",
+            Self::Textures => "textures",
+            Self::Pool => "pool",
+            Self::SaveStaging => "save_staging",
+            Self::Platform => "platform",
+            Self::Reservation => "reservation",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl std::fmt::Display for AllocationKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AllocationBreakdown {
+    pub parameters: u64,
+    pub gradients: u64,
+    pub adam: u64,
+    pub editing: u64,
+    pub sorting: u64,
+    pub image: u64,
+    pub densification: u64,
+    pub textures: u64,
+    pub pool: u64,
+    pub save_staging: u64,
+    pub platform: u64,
+    pub reservation: u64,
+    pub unknown: u64,
+}
+
+impl AllocationBreakdown {
+    pub const fn total(self) -> u64 {
+        self.parameters
+            .saturating_add(self.gradients)
+            .saturating_add(self.adam)
+            .saturating_add(self.editing)
+            .saturating_add(self.sorting)
+            .saturating_add(self.image)
+            .saturating_add(self.densification)
+            .saturating_add(self.textures)
+            .saturating_add(self.pool)
+            .saturating_add(self.save_staging)
+            .saturating_add(self.platform)
+            .saturating_add(self.reservation)
+            .saturating_add(self.unknown)
+    }
+
+    fn add(&mut self, kind: AllocationKind, bytes: u64) {
+        let slot = match kind {
+            AllocationKind::Parameters => &mut self.parameters,
+            AllocationKind::Gradients => &mut self.gradients,
+            AllocationKind::Adam => &mut self.adam,
+            AllocationKind::Editing => &mut self.editing,
+            AllocationKind::Sorting => &mut self.sorting,
+            AllocationKind::Image => &mut self.image,
+            AllocationKind::Densification => &mut self.densification,
+            AllocationKind::Textures => &mut self.textures,
+            AllocationKind::Pool => &mut self.pool,
+            AllocationKind::SaveStaging => &mut self.save_staging,
+            AllocationKind::Platform => &mut self.platform,
+            AllocationKind::Reservation => &mut self.reservation,
+            AllocationKind::Unknown => &mut self.unknown,
+        };
+        *slot = slot.saturating_add(bytes);
+    }
+
+    fn subtract(&mut self, kind: AllocationKind, bytes: u64) {
+        let slot = match kind {
+            AllocationKind::Parameters => &mut self.parameters,
+            AllocationKind::Gradients => &mut self.gradients,
+            AllocationKind::Adam => &mut self.adam,
+            AllocationKind::Editing => &mut self.editing,
+            AllocationKind::Sorting => &mut self.sorting,
+            AllocationKind::Image => &mut self.image,
+            AllocationKind::Densification => &mut self.densification,
+            AllocationKind::Textures => &mut self.textures,
+            AllocationKind::Pool => &mut self.pool,
+            AllocationKind::SaveStaging => &mut self.save_staging,
+            AllocationKind::Platform => &mut self.platform,
+            AllocationKind::Reservation => &mut self.reservation,
+            AllocationKind::Unknown => &mut self.unknown,
+        };
+        *slot = slot.saturating_sub(bytes);
+    }
+
+    /// Five stable UI buckets. The first four are business buckets and the
+    /// final bucket deliberately keeps platform and unknown observations
+    /// visible instead of treating them as zero.
+    pub const fn business_buckets(self) -> [u64; 5] {
+        [
+            self.parameters,
+            self.gradients
+                .saturating_add(self.adam)
+                .saturating_add(self.densification),
+            self.editing,
+            self.sorting
+                .saturating_add(self.image)
+                .saturating_add(self.textures)
+                .saturating_add(self.pool)
+                .saturating_add(self.save_staging),
+            self.platform
+                .saturating_add(self.reservation)
+                .saturating_add(self.unknown),
+        ]
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverBudget {
     pub requested: u64,
@@ -155,6 +297,8 @@ struct Account {
     budget: Budget,
     snapshot: Snapshot,
     points: u64,
+    breakdown: AllocationBreakdown,
+    observed_platform_bytes: Option<u64>,
 }
 
 impl AllocationLedger {
@@ -185,10 +329,38 @@ impl AllocationLedger {
         (account.budget, account.snapshot, account.points)
     }
 
+    /// Return the category totals for active and reserved charges together.
+    /// The sum is always equal to `snapshot.active + snapshot.reserved`.
+    pub fn breakdown(&self) -> AllocationBreakdown {
+        self.state.lock().unwrap().breakdown
+    }
+
+    /// Record an adapter/Metal allocation sample without pretending it is a
+    /// logical reservation. The signed delta remains visible to telemetry.
+    pub fn record_platform_bytes(&self, observed: u64) {
+        self.state.lock().unwrap().observed_platform_bytes = Some(observed);
+    }
+
+    pub fn platform_delta_bytes(&self) -> Option<i128> {
+        let account = self.state.lock().unwrap();
+        account.observed_platform_bytes.map(|observed| {
+            i128::from(observed)
+                - i128::from(
+                    account
+                        .snapshot
+                        .active
+                        .saturating_add(account.snapshot.reserved),
+                )
+        })
+    }
+
     pub fn change_budget(&self, budget: Budget) -> Result<(), BudgetError> {
         budget.validate()?;
         let mut account = self.state.lock().unwrap();
-        let bytes = account.snapshot.active + account.snapshot.reserved;
+        let bytes = account
+            .snapshot
+            .active
+            .saturating_add(account.snapshot.reserved);
         if bytes > budget.bytes() {
             return Err(BudgetError::InUse { bytes });
         }
@@ -205,24 +377,37 @@ impl AllocationLedger {
     }
 
     pub fn reserve(&self, bytes: u64) -> Result<Reservation, OverBudget> {
-        self.reserve_locked(&mut self.state.lock().unwrap(), bytes, 0)
+        self.reserve_kind(AllocationKind::Unknown, bytes)
     }
 
-    pub(crate) fn reserve_model(
+    pub fn reserve_kind(
         &self,
+        kind: AllocationKind,
+        bytes: u64,
+    ) -> Result<Reservation, OverBudget> {
+        self.reserve_locked(&mut self.state.lock().unwrap(), bytes, 0, kind)
+    }
+
+    pub fn reserve_model(&self, bytes: u64, points: u64) -> Result<Reservation, crate::AssetError> {
+        self.reserve_model_kind(AllocationKind::Parameters, bytes, points)
+    }
+
+    pub fn reserve_model_kind(
+        &self,
+        kind: AllocationKind,
         bytes: u64,
         points: u64,
     ) -> Result<Reservation, crate::AssetError> {
         let mut account = self.state.lock().unwrap();
         let limit = account.budget.point_limit();
-        if points > limit - account.points {
+        if points > limit.saturating_sub(account.points) {
             return Err(crate::AssetError::PointBudget(BudgetError::Points {
                 used: account.points,
                 requested: points,
                 limit,
             }));
         }
-        self.reserve_locked(&mut account, bytes, points)
+        self.reserve_locked(&mut account, bytes, points, kind)
             .map_err(|e| crate::AssetError::Allocation(crate::AllocationError::Budget(e)))
     }
 
@@ -231,10 +416,13 @@ impl AllocationLedger {
         account: &mut Account,
         bytes: u64,
         points: u64,
+        kind: AllocationKind,
     ) -> Result<Reservation, OverBudget> {
         let limit = account.budget.bytes();
         let state = &mut account.snapshot;
-        let available = limit - state.active - state.reserved;
+        let available = limit
+            .saturating_sub(state.active)
+            .saturating_sub(state.reserved);
         if bytes > available {
             return Err(OverBudget {
                 requested: bytes,
@@ -243,6 +431,7 @@ impl AllocationLedger {
             });
         }
         account.points += points;
+        account.breakdown.add(kind, bytes);
         state.reserved += bytes;
         state.peak_reserved = state.peak_reserved.max(state.reserved);
         state.peak_total = state.peak_total.max(state.active + state.reserved);
@@ -250,6 +439,7 @@ impl AllocationLedger {
             ledger: self.clone(),
             bytes,
             points,
+            kind,
             active: false,
         }))
     }
@@ -270,12 +460,14 @@ struct Charge {
     bytes: u64,
     active: bool,
     points: u64,
+    kind: AllocationKind,
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
         let mut account = self.ledger.state.lock().unwrap();
         account.points -= self.points;
+        account.breakdown.subtract(self.kind, self.bytes);
         let state = &mut account.snapshot;
         if self.active {
             state.active -= self.bytes;
@@ -295,12 +487,24 @@ pub struct Reservation(Charge);
 
 impl Reservation {
     /// Partition a single admission without opening a race for the remainder.
-    pub(crate) fn split_off(&mut self, bytes: u64) -> Self {
+    pub fn split_off(&mut self, bytes: u64) -> Self {
+        self.split_off_kind(bytes, self.0.kind)
+    }
+
+    /// Partition bytes into a separate business class without opening a new
+    /// admission window. The default `split_off` keeps the source class.
+    pub fn split_off_kind(&mut self, bytes: u64, kind: AllocationKind) -> Self {
+        {
+            let mut account = self.0.ledger.state.lock().unwrap();
+            account.breakdown.subtract(self.0.kind, bytes);
+            account.breakdown.add(kind, bytes);
+        }
         self.0.bytes -= bytes;
         Self(Charge {
             ledger: self.0.ledger.clone(),
             bytes,
             points: 0, // staging bytes never own model capacity
+            kind,
             active: false,
         })
     }
@@ -474,5 +678,59 @@ mod tests {
         );
         drop(baseline);
         assert_eq!(ledger.snapshot().active, 0);
+    }
+
+    #[test]
+    fn categorized_reservations_reconcile_active_and_reserved() {
+        let ledger = AllocationLedger::new(Budget::Custom(256));
+        let model = ledger.reserve_kind(AllocationKind::Parameters, 64).unwrap();
+        let staging = ledger
+            .reserve_kind(AllocationKind::SaveStaging, 32)
+            .unwrap();
+        let breakdown = ledger.breakdown();
+        assert_eq!(breakdown.parameters, 64);
+        assert_eq!(breakdown.save_staging, 32);
+        assert_eq!(breakdown.total(), 96);
+        assert_eq!(
+            breakdown.total(),
+            ledger.snapshot().active + ledger.snapshot().reserved
+        );
+        let model = model.commit();
+        assert_eq!(ledger.breakdown().total(), 96);
+        drop((model, staging));
+        assert_eq!(ledger.breakdown(), AllocationBreakdown::default());
+    }
+
+    #[test]
+    fn split_keeps_kind_unless_explicitly_reclassified() {
+        let ledger = AllocationLedger::new(Budget::Custom(256));
+        let mut source = ledger.reserve_kind(AllocationKind::Editing, 64).unwrap();
+        let same = source.split_off(16);
+        assert_eq!(ledger.breakdown().editing, 64);
+        drop(same);
+        let staging = source.split_off_kind(8, AllocationKind::SaveStaging);
+        assert_eq!(ledger.breakdown().editing, 40);
+        assert_eq!(ledger.breakdown().save_staging, 8);
+        drop((source, staging));
+        assert_eq!(ledger.breakdown(), AllocationBreakdown::default());
+    }
+
+    #[test]
+    fn business_buckets_include_unknown_and_platform_without_double_counting() {
+        let ledger = AllocationLedger::new(Budget::Custom(256));
+        let charges = [
+            ledger.reserve_kind(AllocationKind::Parameters, 8).unwrap(),
+            ledger.reserve_kind(AllocationKind::Gradients, 4).unwrap(),
+            ledger.reserve_kind(AllocationKind::Editing, 2).unwrap(),
+            ledger.reserve_kind(AllocationKind::Textures, 1).unwrap(),
+            ledger.reserve_kind(AllocationKind::Platform, 3).unwrap(),
+            ledger.reserve_kind(AllocationKind::Unknown, 5).unwrap(),
+        ];
+        let buckets = ledger.breakdown().business_buckets();
+        assert_eq!(buckets, [8, 4, 2, 1, 8]);
+        assert_eq!(buckets.into_iter().sum::<u64>(), ledger.snapshot().reserved);
+        ledger.record_platform_bytes(99);
+        assert_eq!(ledger.platform_delta_bytes(), Some(76));
+        drop(charges);
     }
 }

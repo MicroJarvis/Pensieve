@@ -1,4 +1,4 @@
-use crate::{Allocation, Gpu, OverBudget};
+use crate::{Allocation, AllocationKind, Gpu, OverBudget};
 use wgpu::{Buffer, BufferDescriptor, ErrorFilter, Texture, TextureDescriptor};
 
 #[derive(Debug)]
@@ -52,9 +52,19 @@ impl Gpu {
         destroy: fn(&T),
         create: impl FnOnce(&wgpu::Device) -> T,
     ) -> Result<Managed<T>, AllocationError> {
+        self.create_kind(AllocationKind::Unknown, bytes, destroy, create)
+    }
+
+    fn create_kind<T>(
+        &self,
+        kind: AllocationKind,
+        bytes: u64,
+        destroy: fn(&T),
+        create: impl FnOnce(&wgpu::Device) -> T,
+    ) -> Result<Managed<T>, AllocationError> {
         let pending = self
             .ledger()
-            .reserve(bytes)
+            .reserve_kind(kind, bytes)
             .map_err(AllocationError::Budget)?;
         Self::create_reserved(self.handles(), pending, destroy, create)
     }
@@ -92,6 +102,17 @@ impl Gpu {
         desc: &BufferDescriptor<'_>,
     ) -> Result<Managed<Buffer>, AllocationError> {
         self.create(desc.size, Buffer::destroy, |device| {
+            device.create_buffer(desc)
+        })
+    }
+
+    /// Create a buffer while retaining the producer's ledger class.
+    pub fn create_buffer_kind(
+        &self,
+        kind: AllocationKind,
+        desc: &BufferDescriptor<'_>,
+    ) -> Result<Managed<Buffer>, AllocationError> {
+        self.create_kind(kind, desc.size, Buffer::destroy, |device| {
             device.create_buffer(desc)
         })
     }
@@ -141,8 +162,27 @@ impl Gpu {
             usage,
             view_formats: &[],
         };
-        self.create(bytes, Texture::destroy, |device| {
-            device.create_texture(&desc)
+        self.create_kind(
+            AllocationKind::Textures,
+            bytes,
+            Texture::destroy,
+            |device| device.create_texture(&desc),
+        )
+    }
+
+    /// Create a texture while retaining the producer's ledger class.
+    pub fn create_texture_kind(
+        &self,
+        kind: AllocationKind,
+        desc: &TextureDescriptor<'_>,
+    ) -> Result<Managed<Texture>, AllocationError> {
+        let bytes = (u64::from(desc.size.width)
+            * u64::from(desc.size.height)
+            * u64::from(desc.size.depth_or_array_layers))
+        .checked_mul(4)
+        .ok_or(AllocationError::Overflow)?;
+        self.create_kind(kind, bytes, Texture::destroy, |device| {
+            device.create_texture(desc)
         })
     }
 }

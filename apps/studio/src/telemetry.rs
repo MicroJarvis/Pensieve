@@ -5,12 +5,17 @@ use pensieve_gpu::Gpu;
 pub use pensieve_ui::budget::{
     CapsuleState, ChannelReading, LedgerReading, TelemetryReadout, TelemetrySampler, VramHealth,
 };
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 pub fn sampler_for_gpu(gpu: &Gpu) -> TelemetrySampler {
     let host = gpu.asset_store().cpu_ledger().clone();
     let device = gpu.ledger().clone();
-    TelemetrySampler::from_ledgers(host, device)
+    let handles = gpu.handles().clone();
+    TelemetrySampler::from_ledgers_with_platform(
+        host,
+        device,
+        Arc::new(move || handles.current_allocated_size()),
+    )
 }
 
 #[allow(dead_code)]

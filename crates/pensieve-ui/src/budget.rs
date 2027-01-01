@@ -53,6 +53,14 @@ pub struct LedgerReading {
     pub reserved_bytes: u64,
     pub budget_bytes: u64,
     pub peak_bytes: u64,
+    /// Four business buckets plus Other. Their sum equals active+reserved.
+    pub parameters_bytes: u64,
+    pub training_bytes: u64,
+    pub editing_bytes: u64,
+    pub rendering_bytes: u64,
+    pub other_bytes: u64,
+    /// Signed adapter/Metal currentAllocatedSize minus logical GPU bytes.
+    pub platform_delta_bytes: Option<i128>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,11 +151,18 @@ pub fn reading_from_ledger(ledger: &AllocationLedger) -> ChannelReading {
         return ChannelReading::Unavailable { budget_bytes };
     }
     let snapshot = ledger.snapshot();
+    let buckets = ledger.breakdown().business_buckets();
     ChannelReading::Available(LedgerReading {
         active_bytes: snapshot.active,
         reserved_bytes: snapshot.reserved,
         budget_bytes,
         peak_bytes: snapshot.peak_total,
+        parameters_bytes: buckets[0],
+        training_bytes: buckets[1],
+        editing_bytes: buckets[2],
+        rendering_bytes: buckets[3],
+        other_bytes: buckets[4],
+        platform_delta_bytes: ledger.platform_delta_bytes(),
     })
 }
 
@@ -155,6 +170,7 @@ pub fn reading_from_ledger(ledger: &AllocationLedger) -> ChannelReading {
 /// source below directly invokes AllocationLedger::snapshot for both ledgers.
 pub type SampleSource = Arc<dyn Fn() -> Option<TelemetryReadout> + Send + Sync>;
 pub type ClockSource = Arc<dyn Fn() -> Duration + Send + Sync>;
+pub type PlatformSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 #[derive(Clone)]
 struct CachedReadout {
@@ -171,10 +187,23 @@ pub struct TelemetrySampler {
 
 impl TelemetrySampler {
     pub fn from_ledgers(host: AllocationLedger, gpu: AllocationLedger) -> Self {
+        Self::from_ledgers_with_platform(host, gpu, Arc::new(|| None))
+    }
+
+    /// Build a sampler whose source records a backend-owned allocation report
+    /// before each logical read. Backends without a safe report stay unknown.
+    pub fn from_ledgers_with_platform(
+        host: AllocationLedger,
+        gpu: AllocationLedger,
+        platform: PlatformSource,
+    ) -> Self {
         let start = Instant::now();
         Self::with_sources(
             Arc::new(move || start.elapsed()),
             Arc::new(move || {
+                if let Some(observed) = platform() {
+                    gpu.record_platform_bytes(observed);
+                }
                 Some(TelemetryReadout {
                     host: reading_from_ledger(&host),
                     gpu: reading_from_ledger(&gpu),
@@ -320,6 +349,8 @@ pub struct CapsuleState {
     custom_input: String,
     custom_input_budget: Option<u64>,
     budget_error: Option<&'static str>,
+    reclaim_requested: bool,
+    reclaimable_bytes: u64,
 }
 
 impl CapsuleState {
@@ -420,6 +451,14 @@ impl CapsuleState {
 
     pub fn take_budget_error(&mut self) -> Option<&'static str> {
         self.budget_error.take()
+    }
+
+    pub fn take_reclaim_request(&mut self) -> bool {
+        std::mem::take(&mut self.reclaim_requested)
+    }
+
+    pub fn set_reclaimable_bytes(&mut self, bytes: u64) {
+        self.reclaimable_bytes = bytes;
     }
 
     pub fn restore_budget_input(&mut self, budget: Budget) {
@@ -527,6 +566,28 @@ impl CapsuleState {
                             );
                             ui.separator();
                             ui.strong(
+                                i18n::text("top.vram_breakdown", language)
+                                    .unwrap_or("Allocation breakdown"),
+                            );
+                            show_breakdown(ui, telemetry, language);
+                            let reclaimable = self.reclaimable_bytes;
+                            let reclaim = ui
+                                .add_enabled(
+                                    reclaimable > 0,
+                                    egui::Button::new(
+                                        i18n::text("top.vram_reclaim", language)
+                                            .unwrap_or("Release reclaimable memory"),
+                                    ),
+                                )
+                                .on_disabled_hover_text(
+                                    i18n::text("top.vram_reclaim_disabled", language)
+                                        .unwrap_or("No reclaimable memory"),
+                                );
+                            if reclaim.clicked() {
+                                self.reclaim_requested = true;
+                            }
+                            ui.separator();
+                            ui.strong(
                                 i18n::text("top.vram_budget", language).unwrap_or("VRAM budget"),
                             );
                             ui.horizontal_wrapped(|ui| {
@@ -560,16 +621,21 @@ impl CapsuleState {
                                 );
                                 let budget_bytes = telemetry.gpu.budget_bytes();
                                 let edit_id = ui.make_persistent_id("studio.vram.custom_budget");
-                                let focused = ui.memory(|memory| memory.has_focus(edit_id));
-                                if !focused && self.custom_input_budget != Some(budget_bytes) {
-                                    self.custom_input = budget_bytes.to_string();
-                                    self.custom_input_budget = Some(budget_bytes);
-                                }
                                 let edit = ui.add(
                                     egui::TextEdit::singleline(&mut self.custom_input)
                                         .id(edit_id)
                                         .desired_width(130.),
                                 );
+                                // A focused edit owns its transient text,
+                                // including an intentionally empty value.
+                                // Synchronize only after focus has left or a
+                                // different effective budget was applied.
+                                if !edit.has_focus()
+                                    && self.custom_input_budget != Some(budget_bytes)
+                                {
+                                    self.custom_input = budget_bytes.to_string();
+                                    self.custom_input_budget = Some(budget_bytes);
+                                }
                                 if edit.lost_focus()
                                     && ui.input(|input| input.key_pressed(egui::Key::Enter))
                                 {
@@ -619,6 +685,50 @@ fn show_channel(ui: &mut Ui, label: &str, channel: ChannelReading) {
     }
 }
 
+fn show_breakdown(ui: &mut Ui, telemetry: TelemetryReadout, language: Language) {
+    let labels = [
+        ("top.vram_parameters", "Parameters", 0),
+        ("top.vram_training", "Training", 1),
+        ("top.vram_editing", "Editing", 2),
+        ("top.vram_rendering", "Rendering", 3),
+        ("top.vram_other", "Other", 4),
+    ];
+    let reading = telemetry.gpu.reading();
+    for (key, fallback, index) in labels {
+        let label = i18n::text(key, language).unwrap_or(fallback);
+        ui.monospace(match reading {
+            Some(reading) => {
+                let value = [
+                    reading.parameters_bytes,
+                    reading.training_bytes,
+                    reading.editing_bytes,
+                    reading.rendering_bytes,
+                    reading.other_bytes,
+                ][index];
+                format!("{label} {value} B")
+            }
+            None => format!("{label} --"),
+        });
+    }
+    if let Some(reading) = reading {
+        let platform = match reading.platform_delta_bytes {
+            Some(delta) => format!("Platform delta {delta} B"),
+            None => "Platform delta unknown".to_owned(),
+        };
+        ui.monospace(platform);
+        let buckets = reading
+            .parameters_bytes
+            .saturating_add(reading.training_bytes)
+            .saturating_add(reading.editing_bytes)
+            .saturating_add(reading.rendering_bytes)
+            .saturating_add(reading.other_bytes);
+        debug_assert_eq!(
+            buckets,
+            reading.active_bytes.saturating_add(reading.reserved_bytes)
+        );
+    }
+}
+
 pub fn budget_name(budget: Budget) -> &'static str {
     short_budget(budget.bytes())
 }
@@ -637,7 +747,31 @@ mod tests {
             reserved_bytes: reserved,
             budget_bytes: budget,
             peak_bytes: active.max(reserved),
+            parameters_bytes: 0,
+            training_bytes: 0,
+            editing_bytes: 0,
+            rendering_bytes: 0,
+            other_bytes: active.saturating_add(reserved),
+            platform_delta_bytes: Some(0),
         })
+    }
+
+    #[test]
+    fn unknown_platform_remains_unknown() {
+        let reading = LedgerReading {
+            active_bytes: 7,
+            reserved_bytes: 0,
+            budget_bytes: 1024,
+            peak_bytes: 7,
+            parameters_bytes: 0,
+            training_bytes: 0,
+            editing_bytes: 0,
+            rendering_bytes: 0,
+            other_bytes: 7,
+            platform_delta_bytes: None,
+        };
+        assert_eq!(reading.platform_delta_bytes, None);
+        assert_eq!(reading.other_bytes, reading.active_bytes);
     }
 
     #[test]

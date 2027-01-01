@@ -425,12 +425,16 @@ fn c4_native_scene_transactions() {
                 None
             };
             d.click(d.label("+ Import"));
-            while !d.has("Task failed") {
+            while if upload {
+                !d.has("Import budget recovery")
+            } else {
+                !d.has("Task failed")
+            } {
                 assert!(std::time::Instant::now() < deadline);
                 d.draw(vec![]);
             }
             if upload {
-                d.label(i18n::text("scene.vram_warning", Language::En).unwrap());
+                assert!(!d.has("View reason"), "budget failure belongs to DLG-07");
             }
             drop(reserved);
             d.draw(vec![]);

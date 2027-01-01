@@ -534,6 +534,32 @@ entries![
     ("top.vram_budget_started", "预算已更新", "Budget updated"),
     ("top.vram_budget_current", "当前预算", "Current budget"),
     ("top.vram_custom_bytes", "自定义（字节）", "Custom (bytes)"),
+    ("top.vram_breakdown", "显存分项", "Allocation breakdown"),
+    ("top.vram_parameters", "参数", "Parameters"),
+    ("top.vram_training", "训练", "Training"),
+    ("top.vram_editing", "编辑", "Editing"),
+    ("top.vram_rendering", "呈递", "Rendering"),
+    ("top.vram_other", "其他", "Other"),
+    (
+        "top.vram_reclaim",
+        "释放可回收显存与缓存",
+        "Release reclaimable memory and caches"
+    ),
+    (
+        "top.vram_reclaim_disabled",
+        "当前没有可安全回收的显存",
+        "No memory can be safely reclaimed"
+    ),
+    (
+        "top.vram_reclaimed",
+        "已释放可回收显存与缓存",
+        "Reclaimable memory and caches released"
+    ),
+    (
+        "top.vram_reclaim_none",
+        "没有可安全回收的显存",
+        "No memory could be safely reclaimed"
+    ),
     (
         "top.vram_budget_invalid",
         "预算必须是正整数（字节）",
@@ -781,6 +807,58 @@ entries![
     ("loading.cancelling", "正在安全取消…", "Cancelling safely…"),
     ("loading.cancel", "取消", "Cancel"),
     ("loading.completed", "加载完成", "Import complete"),
+    (
+        "loading.budget_recovery_title",
+        "导入预算恢复",
+        "Import budget recovery"
+    ),
+    (
+        "loading.budget_recovery_body",
+        "当前预算不足。可以释放安全可回收显存、升档，或重试导入。",
+        "The current budget is insufficient. Release safely reclaimable memory, raise the tier, or retry the import."
+    ),
+    ("loading.budget_requested", "请求", "Requested"),
+    ("loading.budget_available", "可用", "Available"),
+    ("loading.budget_limit", "上限", "Limit"),
+    ("loading.budget_resource", "资源", "Resource"),
+    ("loading.budget_stage", "阶段", "Stage"),
+    (
+        "loading.budget_release",
+        "释放可回收显存",
+        "Release reclaimable memory"
+    ),
+    (
+        "loading.budget_release_disabled",
+        "当前没有可安全回收的显存",
+        "No memory can be safely reclaimed"
+    ),
+    ("loading.budget_raise", "升档预算", "Raise budget"),
+    ("loading.budget_retry", "重试导入", "Retry import"),
+    (
+        "loading.budget_retry_disabled",
+        "重试已在进行中",
+        "Retry is already in progress"
+    ),
+    (
+        "loading.budget_retrying",
+        "正在按原替换目标重试…",
+        "Retrying with the original replacement target…"
+    ),
+    (
+        "loading.budget_applying",
+        "正在应用预算…",
+        "Applying budget…"
+    ),
+    (
+        "loading.budget_released",
+        "已释放 {bytes} B，可用额度 {available} B",
+        "Released {bytes} B, available {available} B"
+    ),
+    (
+        "loading.budget_released_bytes",
+        "实际释放",
+        "Actually released"
+    ),
     ("state.no_project", "尚未打开工程", "No project open"),
     ("state.empty_scene", "场景为空", "Scene is empty"),
     (

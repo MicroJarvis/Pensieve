@@ -259,6 +259,7 @@ fn shared_parameters_on_metal() {
     let source = pollster::block_on(Source::request(wgpu::Backends::METAL)).unwrap();
     let handles = pollster::block_on(source.open()).unwrap();
     assert_eq!(handles.adapter().get_info().backend, wgpu::Backend::Metal);
+    assert!(handles.current_allocated_size().is_some());
     let mut gpu = Gpu::register_with_budget(handles.clone(), Budget::Custom(4 * BYTES)).unwrap();
     let shader = handles
         .device()

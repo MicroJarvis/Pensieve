@@ -82,7 +82,10 @@ pub(crate) fn with_scalar<T>(
     // Charge the logical slice before entering CubeCL. Its backing pages can
     // outlive the slice and are reported separately by the pool.
     let allocation;
-    let pending = gpu.ledger().reserve(size_of_val(&values) as u64)?;
+    let pending = gpu.ledger().reserve_kind(
+        pensieve_gpu::AllocationKind::Unknown,
+        size_of_val(&values) as u64,
+    )?;
     let tensor = create_tensor_from_slice(&values, &device, dtype);
     allocation = pending.commit();
     if tensor.client.service_id() != client.service_id() || tensor.device != device {

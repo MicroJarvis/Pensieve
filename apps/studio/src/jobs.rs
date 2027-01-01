@@ -35,6 +35,10 @@ impl Tasks {
         self.exports.details.is_some() || self.panel.covered()
     }
 
+    pub(super) fn dismiss_diagnostic(&mut self) {
+        self.panel.dismiss_diagnostic();
+    }
+
     pub(super) fn floating_rect(&self) -> Option<egui::Rect> {
         self.panel.floating_rect()
     }
@@ -113,6 +117,7 @@ impl Tasks {
             return;
         };
         self.import = None;
+        let budget_failure = matches!(result, Err(LoadError::Budget { .. }));
         let state = match result {
             Ok(v) => match publication(v.asset) {
                 Ok(()) => State::Succeeded(Target::Asset(v.asset)),
@@ -121,7 +126,10 @@ impl Tasks {
             Err(LoadError::Cancelled) => State::Cancelled,
             Err(error) => State::Failed(diagnose(&error, path)),
         };
-        if matches!(state, State::Failed(_)) {
+        // Budget failures are owned by DLG-07. Keeping the jobs diagnostic
+        // closed lets the recovery action retry through the normal pending
+        // import queue without a competing DLG-08 modal.
+        if matches!(state, State::Failed(_)) && !budget_failure {
             self.panel.inspect(id);
         }
         self.queue.finish(id, state, Instant::now());
