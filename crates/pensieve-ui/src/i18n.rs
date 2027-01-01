@@ -1291,6 +1291,7 @@ entries![
     ("state.running", "运行中", "Running"),
     ("state.completed", "已完成", "Completed"),
     ("state.canceled", "已取消", "Canceled"),
+    ("state.stopped", "已停止", "Stopped"),
     ("state.retry", "重试", "Retry"),
     (
         "camera.fly_hint",

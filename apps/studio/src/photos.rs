@@ -150,27 +150,42 @@ impl Observer for Preview {
     }
 
     fn confirm_inspection(&mut self, summary: &InspectionSummary) -> bool {
-        {
-            let mut mailbox = self.shared.lock().unwrap();
-            mailbox.inspection = Some(summary.clone());
-            mailbox.inspection_confirmed = false;
+        wait_for_inspection_confirmation(&self.shared, &self.cancel, summary)
+    }
+}
+
+fn wait_for_inspection_confirmation(
+    shared: &Arc<Mutex<Mailbox>>,
+    cancel: &Cancellation,
+    summary: &InspectionSummary,
+) -> bool {
+    {
+        let mut mailbox = shared.lock().unwrap();
+        if mailbox.control == Control::Stop {
+            return false;
         }
-        loop {
-            if self.cancel.is_cancelled() {
-                return false;
-            }
-            if self.shared.lock().unwrap().inspection_confirmed {
-                self.shared.lock().unwrap().inspection = None;
-                return true;
-            }
-            std::thread::park_timeout(Duration::from_millis(50));
+        mailbox.inspection = Some(summary.clone());
+        mailbox.inspection_confirmed = false;
+    }
+    loop {
+        let mut mailbox = shared.lock().unwrap();
+        if cancel.is_cancelled() || mailbox.control == Control::Stop {
+            mailbox.inspection = None;
+            return false;
         }
+        if mailbox.inspection_confirmed {
+            mailbox.inspection = None;
+            return true;
+        }
+        drop(mailbox);
+        std::thread::park_timeout(Duration::from_millis(50));
     }
 }
 
 struct Worker {
     cancel: Cancellation,
     shared: Arc<Mutex<Mailbox>>,
+    gpu: Arc<pensieve_gpu::Gpu>,
     thread: Option<JoinHandle<Report>>,
 }
 
@@ -180,6 +195,7 @@ impl Worker {
         // This is the same JobConfig contract used by CLI run and batch.
         config.validate()?;
         let gpu = studio.viewer.share_gpu();
+        let worker_gpu = gpu.clone();
         let slot =
             || NativeImage::new(&gpu, SIZE[0], SIZE[1]).map(|i| Arc::new(TrainingImage::new(i)));
         let initial_stage = if !config.photos.is_dir() && is_video_path(&config.photos) {
@@ -220,6 +236,7 @@ impl Worker {
         Ok(Self {
             cancel,
             shared,
+            gpu: worker_gpu,
             thread: Some(thread),
         })
     }
@@ -227,12 +244,20 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
-            let stopping = self.shared.lock().unwrap().control == Control::Stop;
-            if !stopping {
+            let preserve_valid_step = {
+                let mailbox = self.shared.lock().unwrap();
+                matches!(mailbox.stage, Stage::Training | Stage::Paused)
+                    && mailbox.control == Control::Stop
+            };
+            if !preserve_valid_step {
                 self.cancel.cancel();
             }
             thread.thread().unpark();
-            let _ = thread.join();
+            if let Ok(report) = thread.join()
+                && let Some(version) = report.version
+            {
+                let _ = self.gpu.release_asset(version.asset);
+            }
         }
     }
 }
@@ -558,12 +583,14 @@ impl Workspace {
         };
         ui.ctx().request_repaint_after(Duration::from_millis(16));
         if worker.thread.as_ref().unwrap().is_finished() {
-            let report = worker
-                .thread
-                .take()
-                .unwrap()
-                .join()
-                .unwrap_or_else(|_| Report::failed("training worker terminated".into()));
+            let Ok(report) = worker.thread.take().unwrap().join() else {
+                self.last_status = Some(pensieve_application::pipeline::Status::Failed);
+                self.worker = None;
+                self.shown = None;
+                self.error = Some("training worker terminated".into());
+                ui.ctx().request_repaint();
+                return true;
+            };
             self.last_status = Some(report.status);
             self.worker = None;
             self.shown = None;
@@ -1198,5 +1225,40 @@ mod tests {
         );
         assert_eq!(stage_label_english(Stage::Paused), "Paused");
         assert_eq!(stage_label_english(Stage::Preparing), "Preparing");
+    }
+
+    #[test]
+    fn confirm_inspection_with_stop_returns_without_waiting() {
+        use super::*;
+        let shared = Arc::new(Mutex::new(Mailbox {
+            stage: Stage::Inspecting,
+            control: Control::Stop,
+            camera: Navigation::default(),
+            frames: None,
+            curve: TelemetryCurve::default(),
+            inspection: None,
+            inspection_confirmed: false,
+        }));
+        let cancel = Cancellation::default();
+        let summary = InspectionSummary {
+            views: 3,
+            registered_views: 3,
+            registration_rate: 1.,
+            warning: None,
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker_shared = shared.clone();
+        let worker_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            sender
+                .send(wait_for_inspection_confirmation(
+                    &worker_shared,
+                    &worker_cancel,
+                    &summary,
+                ))
+                .unwrap();
+        });
+        assert!(!receiver.recv_timeout(Duration::from_millis(100)).unwrap());
+        assert!(shared.lock().unwrap().inspection.is_none());
     }
 }
