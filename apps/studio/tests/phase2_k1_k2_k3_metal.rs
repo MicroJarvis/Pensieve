@@ -310,6 +310,8 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
         desktop.drop_model(write_model(root));
         for _ in 0..8 {
             desktop.draw(vec![]);
+            assert!(!desktop.has("Task failed"));
+            assert!(desktop.native.app.phase2_error().is_none());
         }
         assert!(desktop.native.app.viewer.preview().is_some());
         desktop.native.app.mark_scene_saved();
@@ -329,5 +331,7 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
         sleep(Duration::from_millis(5));
         desktop.draw(vec![]);
         assert!(!desktop.native.app.exit_dirty());
+        assert!(!desktop.has("Task failed"));
+        assert!(desktop.native.app.phase2_error().is_none());
     });
 }

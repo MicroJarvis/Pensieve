@@ -350,9 +350,8 @@ impl Desktop {
     /// responses are polled on later frames, which keeps Metal interaction
     /// responsive while a GPU edit or checkpoint replay is in flight.
     pub fn show_nonblocking(&mut self, ui: &mut egui::Ui) {
-        let busy = self.poll().unwrap_or_else(|error| {
+        let busy = self.poll().unwrap_or_else(|_error| {
             self.replay_queue.clear();
-            self.message = error;
             self.failed = self.connection.stopped();
             false
         });

@@ -20,6 +20,9 @@ fn finite(text: &str) -> Option<f64> {
         .map(f64::from)
 }
 fn prefix(label: &str) -> String {
+    if label.is_empty() {
+        return String::new();
+    }
     if label.ends_with(' ') {
         label.to_owned()
     } else {

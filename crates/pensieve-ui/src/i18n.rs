@@ -950,6 +950,7 @@ entries![
         "A modifier stack supports at most 32 layers."
     ),
     ("edit.modifier_translation", "平移", "Translation"),
+    ("edit.modifier_rotation", "旋转", "Rotation"),
     ("edit.modifier_scale", "缩放", "Scale"),
     ("edit.modifier_center", "中心", "Center"),
     ("edit.modifier_half_extents", "半尺寸", "Half extents"),
@@ -963,6 +964,7 @@ entries![
     ("edit.modifier_saturation", "饱和度", "Saturation"),
     ("edit.modifier_contrast", "对比度", "Contrast"),
     ("edit.modifier_offset", "偏移", "Offset"),
+    ("edit.modifier_k", "K", "K"),
     ("edit.modifier_new_asset", "新资产", "New asset"),
     ("edit.modifier_bake", "烘焙", "Bake"),
     ("edit.modifier_ply", "PLY", "PLY"),

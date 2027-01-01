@@ -828,6 +828,7 @@ pub(crate) struct Studio {
     pub(crate) overwrite: Option<PendingExport>,
     editor: Option<pensieve_studio::editor::Workspace>,
     editor_document: Option<StudioDocument>,
+    modifier_preview: Option<ModifierPreview>,
     editor_escape: bool,
     evaluated_instances: std::collections::BTreeMap<
         pensieve_application::viewer::SceneNodeId,
@@ -876,6 +877,13 @@ struct StudioDocument {
     document: Document,
     history_bytes_cache: usize,
     history_entry_bytes: std::collections::BTreeMap<usize, usize>,
+}
+
+#[derive(Clone)]
+struct ModifierPreview {
+    node: pensieve_application::viewer::SceneNodeId,
+    modifier: pensieve_scene::modifiers::ModifierId,
+    value: pensieve_scene::modifiers::Modifier,
 }
 
 impl StudioDocument {
@@ -1014,6 +1022,7 @@ impl Studio {
             overwrite: None,
             editor: None,
             editor_document: None,
+            modifier_preview: None,
             editor_escape: false,
             evaluated_instances: Default::default(),
             training: None,
@@ -2784,7 +2793,19 @@ impl eframe::App for Studio {
         let gizmo_preview_active = self.input.as_ref().is_some_and(|dispatch| {
             dispatch.capture == Some(pensieve_studio::input::Capture::Gizmo)
         });
-        if escape && self.editor.is_some() && !gizmo_preview_active {
+        let modifier_preview_active = self.modifier_preview.is_some();
+        if escape && modifier_preview_active {
+            self.cancel_modifier_preview();
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        ..
+                    }
+                )
+            });
+        } else if escape && self.editor.is_some() && !gizmo_preview_active {
             self.editor_escape = true;
             input.events.retain(|event| {
                 !matches!(
@@ -2850,6 +2871,9 @@ impl eframe::App for Studio {
         let read_only = self.scene_read_only();
         let fit_bounds = self.focus_bounds(None);
         let work_panel_active = self.active_work_panel();
+        let gizmo_ready = self.shell.is_edit_mode()
+            && !read_only
+            && (self.has_transform_modifier() || self.has_crop_modifier());
         if let Some(dispatch) = &mut self.input {
             let covered = self.actions.is_some() || self.project.is_some() || work_panel_active;
             let covered = covered
@@ -2902,6 +2926,21 @@ impl eframe::App for Studio {
                         rect: egui::Rect::EVERYTHING,
                         child: None,
                     });
+                }
+                if gizmo_ready
+                    && input.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                ..
+                            } if self.viewport_rect.is_some_and(|rect| rect.contains(*pos))
+                        )
+                    })
+                {
+                    dispatch.begin_gizmo_capture();
                 }
                 dispatch.raw_input_hook(ctx, input);
                 dispatch.layers.retain(|l| l.id != layer);
@@ -3457,6 +3496,162 @@ impl Studio {
             .map_or(live, |dispatch| dispatch.camera())
     }
 
+    fn paint_gizmo_overlay(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        displayed: &ModelRequest,
+        bounds: Option<([f64; 3], [f64; 3])>,
+    ) {
+        if !self.shell.is_edit_mode() || self.scene_read_only() {
+            return;
+        }
+        let Some(node) = self.targets.active().or(self.viewer.preview()) else {
+            return;
+        };
+        let Some(transform) = self
+            .editor_document
+            .as_ref()
+            .and_then(|document| document.document.live().editor(node.0).ok())
+            .and_then(|state| {
+                state
+                    .modifiers
+                    .nodes()
+                    .iter()
+                    .find_map(|entry| match entry.modifier {
+                        pensieve_scene::modifiers::Modifier::Transform(value) => Some(value),
+                        _ => None,
+                    })
+            })
+        else {
+            return;
+        };
+        let Some((lo, hi)) = bounds else {
+            return;
+        };
+        let size = [rect.width().max(1.) as u32, rect.height().max(1.) as u32];
+        let Ok(camera) = displayed.navigation().camera(
+            size,
+            Some((
+                pensieve_scene::DVec3::from_array(lo),
+                pensieve_scene::DVec3::from_array(hi),
+            )),
+        ) else {
+            return;
+        };
+        let frustum = pensieve_viewport::Frustum(camera);
+        let [width, height] = camera.intrinsics.size().to_array();
+        let project = |point: pensieve_scene::DVec3| {
+            frustum.project(point).ok().map(|projection| {
+                rect.left_top()
+                    + egui::vec2(
+                        projection.pixel.x as f32 / width as f32 * rect.width(),
+                        projection.pixel.y as f32 / height as f32 * rect.height(),
+                    )
+            })
+        };
+        let colors = [
+            egui::Color32::from_rgb(220, 70, 70),
+            egui::Color32::from_rgb(80, 205, 110),
+            egui::Color32::from_rgb(80, 145, 235),
+        ];
+        for (axis, color) in [
+            pensieve_viewport::gizmo::Axis::X,
+            pensieve_viewport::gizmo::Axis::Y,
+            pensieve_viewport::gizmo::Axis::Z,
+        ]
+        .into_iter()
+        .zip(colors)
+        {
+            let Ok(pensieve_viewport::gizmo::Geometry::Segment { origin, tip }) =
+                pensieve_viewport::gizmo::Handle::Translate(axis).geometry_in_space(
+                    transform,
+                    1.,
+                    pensieve_viewport::gizmo::GizmoSpace::World,
+                )
+            else {
+                continue;
+            };
+            if let (Some(start), Some(end)) = (project(origin), project(tip)) {
+                painter.line_segment([start, end], (2., color));
+            }
+        }
+    }
+
+    fn paint_crop_handles(
+        &self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        displayed: &ModelRequest,
+        bounds: Option<([f64; 3], [f64; 3])>,
+    ) {
+        if !self.shell.is_edit_mode() || self.scene_read_only() {
+            return;
+        }
+        let Some(node) = self.targets.active().or(self.viewer.preview()) else {
+            return;
+        };
+        let Some((lo, hi)) = bounds else {
+            return;
+        };
+        let size = [rect.width().max(1.) as u32, rect.height().max(1.) as u32];
+        let Ok(camera) = displayed.navigation().camera(
+            size,
+            Some((
+                pensieve_scene::DVec3::from_array(lo),
+                pensieve_scene::DVec3::from_array(hi),
+            )),
+        ) else {
+            return;
+        };
+        let frustum = pensieve_viewport::Frustum(camera);
+        let [width, height] = camera.intrinsics.size().to_array();
+        let project = |point: [f64; 3]| {
+            frustum
+                .project(pensieve_scene::DVec3::from_array(point))
+                .ok()
+                .map(|projection| {
+                    rect.left_top()
+                        + egui::vec2(
+                            projection.pixel.x as f32 / width as f32 * rect.width(),
+                            projection.pixel.y as f32 / height as f32 * rect.height(),
+                        )
+                })
+        };
+        let Some(state) = self
+            .editor_document
+            .as_ref()
+            .and_then(|document| document.document.live().editor(node.0).ok())
+        else {
+            return;
+        };
+        for entry in state.modifiers.nodes() {
+            let pensieve_scene::modifiers::Modifier::Crop(volume) = entry.modifier else {
+                continue;
+            };
+            let Ok(handles) = pensieve_viewport::crop::CropGeometry::handles(volume) else {
+                continue;
+            };
+            for handle in handles {
+                if let Some(position) = project(handle.position) {
+                    let color = match handle.handle {
+                        pensieve_viewport::crop::CropHandle::Corner(_) => {
+                            egui::Color32::from_rgb(245, 195, 70)
+                        }
+                        pensieve_viewport::crop::CropHandle::Face { .. } => {
+                            egui::Color32::from_rgb(235, 150, 55)
+                        }
+                    };
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(position, egui::vec2(8., 8.)),
+                        1.,
+                        color,
+                    );
+                }
+            }
+        }
+    }
+
     fn draw_view(&mut self, ui: &mut egui::Ui, current: &egui_wgpu::RenderState, diagnostic: bool) {
         // The timeline button and queued commands run after the raw hook.
         // Sample again before applying any HUD actions or submitting a frame.
@@ -3812,10 +4007,12 @@ impl Studio {
                 .fold(request, |request, (node, selection)| {
                     request.with_isolated_ids(*node, selection.selected_ids(*node))
                 });
-            let request = request.with_center_overlay(
-                self.preferences.overlays.centers,
-                self.preferences.overlays.centers_opacity(),
-            );
+            let request = request
+                .with_center_overlay(
+                    self.preferences.overlays.centers,
+                    self.preferences.overlays.centers_opacity(),
+                )
+                .with_crop_overlay(self.shell.is_edit_mode());
             let presented_instances = request
                 .instances()
                 .map(|instances| {
@@ -3928,7 +4125,7 @@ impl Studio {
             } else {
                 self.focus_bounds(None)
             };
-            if overlays.grid || overlays.axes {
+            if overlays.grid || overlays.axes || self.shell.is_edit_mode() {
                 let frustum = if editing.is_some() {
                     // Selection owns its own frame queue. Reconstruct from the
                     // displayed navigation, never from a pending gesture.
@@ -3964,6 +4161,8 @@ impl Studio {
                     }
                 }
             }
+            self.paint_gizmo_overlay(&painter, rect, &displayed, bounds.1);
+            self.paint_crop_handles(&painter, rect, &displayed, bounds.1);
             let inspect = inspect_mode;
             let clean = self.input.as_ref().is_some_and(|dispatch| {
                 matches!(dispatch.context.mode, pensieve_ui::commands::Mode::Clean)
@@ -4111,6 +4310,43 @@ impl Studio {
     #[cfg(test)]
     pub(crate) fn scene_draft(&self) -> Option<&str> {
         self.shell.rename.as_ref().map(|(_, name)| name.as_str())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    fn has_transform_modifier(&self) -> bool {
+        let Some(node) = self.targets.active().or(self.viewer.preview()) else {
+            return false;
+        };
+        self.editor_document
+            .as_ref()
+            .and_then(|document| document.document.live().editor(node.0).ok())
+            .is_some_and(|state| {
+                state.modifiers.nodes().iter().any(|entry| {
+                    matches!(
+                        entry.modifier,
+                        pensieve_scene::modifiers::Modifier::Transform(_)
+                    )
+                })
+            })
+    }
+
+    fn has_crop_modifier(&self) -> bool {
+        let Some(node) = self.targets.active().or(self.viewer.preview()) else {
+            return false;
+        };
+        self.editor_document
+            .as_ref()
+            .and_then(|document| document.document.live().editor(node.0).ok())
+            .is_some_and(|state| {
+                state.modifiers.nodes().iter().any(|entry| {
+                    matches!(entry.modifier, pensieve_scene::modifiers::Modifier::Crop(_))
+                })
+            })
     }
 
     fn scene_read_only(&self) -> bool {

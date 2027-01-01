@@ -2,13 +2,15 @@
 //! draw_view. A mode change never reopens an asset or rebuilds a Viewer.
 use super::{Studio, egui, egui_wgpu, photos, training};
 use super::{export, telemetry::TelemetryReadout};
-use egui::{Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui, vec2};
+use egui::{
+    Align2, Button, Event, Key, Label, Rect, Response, ScrollArea, Sense, TextEdit, Ui, vec2,
+};
 use pensieve_application::export::{DestinationIdentity, Failure};
 use pensieve_editor::{ModifierAdjustment, ModifierNode};
 use pensieve_gpu::Budget;
 use pensieve_scene::{
     Mask,
-    modifiers::{Modifier, ModifierId, ModifierScope},
+    modifiers::{CropKeep, CropShape, Modifier, ModifierId, ModifierScope},
 };
 use pensieve_studio::input::Action;
 use pensieve_ui::export::{self as wizard, Scope};
@@ -65,6 +67,16 @@ pub(super) enum Item {
 }
 
 type Entry = (Item, &'static str);
+
+fn modifier_number(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> Response {
+    ui.add(egui::DragValue::new(value).speed(0.01).range(range))
+        .on_hover_text(label)
+}
 const PROJECT: &[Entry] = &[
     (Item::New, "project.new"),
     (Item::Open, "project.open"),
@@ -103,6 +115,10 @@ const DEVELOPER: &[Entry] = &[
     (Item::Diagnostics, "menu.diagnostics"),
 ];
 impl Shell {
+    pub(super) fn is_edit_mode(&self) -> bool {
+        self.mode == Mode::Edit
+    }
+
     pub(super) fn playing(&self) -> bool {
         self.playing
     }
@@ -470,6 +486,80 @@ impl Studio {
         }
     }
 
+    fn preview_modifier_value(
+        &mut self,
+        node: pensieve_application::viewer::SceneNodeId,
+        modifier: ModifierId,
+        value: Modifier,
+    ) {
+        if self.scene_read_only() {
+            return;
+        }
+        let Some(document) = self.editor_document.as_ref() else {
+            return;
+        };
+        let Ok(version) = document.document.instance_version(node.0) else {
+            return;
+        };
+        let Ok(points) = document.document.points(version) else {
+            return;
+        };
+        let Ok(mut evaluator) = document
+            .document
+            .live()
+            .editor(node.0)
+            .map(|state| state.modifiers.clone())
+        else {
+            return;
+        };
+        if evaluator.set_modifier(modifier, value.clone()).is_err() {
+            return;
+        }
+        match evaluator.evaluate(points) {
+            Ok(scene) => {
+                self.evaluated_instances
+                    .insert(node, std::sync::Arc::new(scene));
+                self.modifier_preview = Some(super::ModifierPreview {
+                    node,
+                    modifier,
+                    value,
+                });
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub(super) fn cancel_modifier_preview(&mut self) {
+        let Some(preview) = self.modifier_preview.take() else {
+            return;
+        };
+        if let Err(error) = self.refresh_evaluated_instances([preview.node]) {
+            self.error = Some(error);
+        }
+    }
+
+    fn commit_modifier_preview(&mut self) {
+        let Some(preview) = self.modifier_preview.take() else {
+            return;
+        };
+        self.commit_modifier_adjustment(
+            preview.node,
+            ModifierAdjustment::Update {
+                target: match self
+                    .editor_document
+                    .as_ref()
+                    .and_then(|document| document.document.target(preview.node.0).ok())
+                {
+                    Some(target) => target,
+                    None => return,
+                },
+                modifier: preview.modifier,
+                value: preview.value,
+                merge_key: None,
+            },
+        );
+    }
+
     fn modifier_stack_inspector(&mut self, ui: &mut Ui) {
         let Some(node) = self.targets.active().or(self.viewer.preview()) else {
             ui.label(self.tr("scene.select_instance_before_edit"));
@@ -518,7 +608,7 @@ impl Studio {
             response.on_disabled_hover_text(self.tr("scene.edit_read_only"));
         }
         for (index, node_state) in nodes.iter().enumerate() {
-            ui.group(|ui| {
+            let card = ui.group(|ui| {
                 ui.horizontal_wrapped(|ui| {
                     let mut node_enabled = node_state.enabled;
                     let checkbox = ui.add_enabled(
@@ -561,50 +651,65 @@ impl Studio {
                     if !remove.enabled() {
                         remove.on_disabled_hover_text(self.tr("scene.edit_read_only"));
                     }
-                    if index > 0
-                        && ui
-                            .add_enabled(
-                                !self.scene_read_only(),
-                                egui::Button::new(
-                                    i18n::text("edit.modifier_up", language).unwrap(),
-                                ),
-                            )
-                            .clicked()
-                    {
-                        pending = Some(ModifierAdjustment::Reorder {
-                            target,
-                            modifier: node_state.id,
-                            index: index - 1,
-                            merge_key: None,
-                        });
+                    if index > 0 {
+                        let up = ui.add_enabled(
+                            !self.scene_read_only(),
+                            egui::Button::new(i18n::text("edit.modifier_up", language).unwrap()),
+                        );
+                        if !up.enabled() {
+                            up.clone()
+                                .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+                        }
+                        if up.clicked() {
+                            pending = Some(ModifierAdjustment::Reorder {
+                                target,
+                                modifier: node_state.id,
+                                index: index - 1,
+                                merge_key: None,
+                            });
+                        }
                     }
-                    if index + 1 < nodes.len()
-                        && ui
-                            .add_enabled(
-                                !self.scene_read_only(),
-                                egui::Button::new(
-                                    i18n::text("edit.modifier_down", language).unwrap(),
-                                ),
-                            )
-                            .clicked()
-                    {
-                        pending = Some(ModifierAdjustment::Reorder {
-                            target,
-                            modifier: node_state.id,
-                            index: index + 1,
-                            merge_key: None,
-                        });
+                    if index + 1 < nodes.len() {
+                        let down = ui.add_enabled(
+                            !self.scene_read_only(),
+                            egui::Button::new(i18n::text("edit.modifier_down", language).unwrap()),
+                        );
+                        if !down.enabled() {
+                            down.clone()
+                                .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+                        }
+                        if down.clicked() {
+                            pending = Some(ModifierAdjustment::Reorder {
+                                target,
+                                modifier: node_state.id,
+                                index: index + 1,
+                                merge_key: None,
+                            });
+                        }
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
-                    let all = ui.selectable_label(
-                        node_state.scope == ModifierScope::All,
-                        i18n::text("edit.modifier_scope_all", language).unwrap(),
+                    let all = ui.add_enabled(
+                        !self.scene_read_only(),
+                        Button::selectable(
+                            node_state.scope == ModifierScope::All,
+                            i18n::text("edit.modifier_scope_all", language).unwrap(),
+                        ),
                     );
-                    let selected = ui.selectable_label(
-                        node_state.scope != ModifierScope::All,
-                        i18n::text("edit.modifier_scope_selected", language).unwrap(),
+                    let selected = ui.add_enabled(
+                        !self.scene_read_only(),
+                        Button::selectable(
+                            node_state.scope != ModifierScope::All,
+                            i18n::text("edit.modifier_scope_selected", language).unwrap(),
+                        ),
                     );
+                    if !all.enabled() {
+                        all.clone()
+                            .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+                        selected
+                            .clone()
+                            .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+                    }
                     if all.clicked() {
                         pending = Some(ModifierAdjustment::SetScope {
                             target,
@@ -614,12 +719,20 @@ impl Studio {
                         });
                     }
                     if selected.clicked() {
-                        let scope = self
-                            .editor_document
-                            .as_ref()
-                            .and_then(|document| document.document.live().editor(node.0).ok())
-                            .map(|state| ModifierScope::Ids(state.selected.clone()))
-                            .unwrap_or_else(|| ModifierScope::Ids(BTreeSet::new()));
+                        let ids = self
+                            .selections
+                            .get(&node)
+                            .map(|selection| selection.selected_ids(node))
+                            .or_else(|| {
+                                self.editor_document
+                                    .as_ref()
+                                    .and_then(|document| {
+                                        document.document.live().editor(node.0).ok()
+                                    })
+                                    .map(|state| state.selected.clone())
+                            })
+                            .unwrap_or_default();
+                        let scope = ModifierScope::Ids(ids);
                         pending = Some(ModifierAdjustment::SetScope {
                             target,
                             modifier: node_state.id,
@@ -628,7 +741,234 @@ impl Studio {
                         });
                     }
                 });
+                let mut value = node_state.modifier.clone();
+                let mut changed = false;
+                let mut release = false;
+                let disabled = self.scene_read_only();
+                match &mut value {
+                    Modifier::Transform(transform) => {
+                        ui.label(i18n::text("edit.modifier_translation", language).unwrap());
+                        for component in &mut transform.translation {
+                            let response = ui.add_enabled(
+                                !disabled,
+                                egui::DragValue::new(component)
+                                    .speed(0.01)
+                                    .range(-1_000_000.0..=1_000_000.0),
+                            );
+                            changed |= response.changed();
+                            release |= response.drag_stopped() || response.lost_focus();
+                            if !response.enabled() {
+                                response.on_disabled_hover_text(self.tr("scene.edit_read_only"));
+                            }
+                        }
+                        ui.label(i18n::text("edit.modifier_rotation", language).unwrap());
+                        for component in &mut transform.rotation_xyzw {
+                            let response = ui.add_enabled(
+                                !disabled,
+                                egui::DragValue::new(component)
+                                    .speed(0.01)
+                                    .range(-1.0..=1.0),
+                            );
+                            changed |= response.changed();
+                            release |= response.drag_stopped() || response.lost_focus();
+                        }
+                        ui.label(i18n::text("edit.modifier_scale", language).unwrap());
+                        for component in &mut transform.scale {
+                            let response = ui.add_enabled(
+                                !disabled,
+                                egui::DragValue::new(component)
+                                    .speed(0.01)
+                                    .range(1.0e-6..=1_000_000.0),
+                            );
+                            changed |= response.changed();
+                            release |= response.drag_stopped() || response.lost_focus();
+                        }
+                    }
+                    Modifier::Crop(volume) => {
+                        ui.label(i18n::text("edit.modifier_center", language).unwrap());
+                        for component in &mut volume.transform.translation {
+                            let response = ui.add_enabled(
+                                !disabled,
+                                egui::DragValue::new(component)
+                                    .speed(0.01)
+                                    .range(-1_000_000.0..=1_000_000.0),
+                            );
+                            changed |= response.changed();
+                            release |= response.drag_stopped() || response.lost_focus();
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let box_label = i18n::text("edit.modifier_box", language).unwrap();
+                            let sphere_label =
+                                i18n::text("edit.modifier_sphere", language).unwrap();
+                            if ui
+                                .selectable_label(
+                                    matches!(volume.shape, CropShape::Box { .. }),
+                                    box_label,
+                                )
+                                .clicked()
+                            {
+                                volume.shape = CropShape::Box {
+                                    half_extents: [1.; 3],
+                                };
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_label(
+                                    matches!(volume.shape, CropShape::Sphere { .. }),
+                                    sphere_label,
+                                )
+                                .clicked()
+                            {
+                                volume.shape = CropShape::Sphere { radius: 1. };
+                                changed = true;
+                            }
+                        });
+                        match &mut volume.shape {
+                            CropShape::Box { half_extents } => {
+                                ui.label(
+                                    i18n::text("edit.modifier_half_extents", language).unwrap(),
+                                );
+                                for component in half_extents {
+                                    let response = ui.add_enabled(
+                                        !disabled,
+                                        egui::DragValue::new(component)
+                                            .speed(0.01)
+                                            .range(1.0e-6..=1_000_000.0),
+                                    );
+                                    changed |= response.changed();
+                                    release |= response.drag_stopped() || response.lost_focus();
+                                }
+                            }
+                            CropShape::Sphere { radius } => {
+                                let response = ui.add_enabled(
+                                    !disabled,
+                                    egui::DragValue::new(radius)
+                                        .speed(0.01)
+                                        .range(1.0e-6..=1_000_000.0),
+                                );
+                                changed |= response.changed();
+                                release |= response.drag_stopped() || response.lost_focus();
+                            }
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let inside = ui.selectable_label(
+                                volume.keep == CropKeep::KeepInside,
+                                i18n::text("edit.modifier_inside", language).unwrap(),
+                            );
+                            let outside = ui.selectable_label(
+                                volume.keep == CropKeep::KeepOutside,
+                                i18n::text("edit.modifier_outside", language).unwrap(),
+                            );
+                            if inside.clicked() {
+                                volume.keep = CropKeep::KeepInside;
+                                changed = true;
+                            }
+                            if outside.clicked() {
+                                volume.keep = CropKeep::KeepOutside;
+                                changed = true;
+                            }
+                        });
+                    }
+                    Modifier::NoiseRemoval(query) => {
+                        ui.label(i18n::text("edit.modifier_radius", language).unwrap());
+                        let response = ui.add_enabled(
+                            !disabled,
+                            egui::DragValue::new(&mut query.radius)
+                                .speed(0.01)
+                                .range(1.0e-6..=1_000_000.0),
+                        );
+                        changed |= response.changed();
+                        release |= response.drag_stopped() || response.lost_focus();
+                        ui.label(i18n::text("edit.modifier_k", language).unwrap());
+                        let response = ui.add_enabled(
+                            !disabled,
+                            egui::DragValue::new(&mut query.min_neighbors)
+                                .speed(1.0)
+                                .range(0.0..=u32::MAX as f32),
+                        );
+                        changed |= response.changed();
+                        release |= response.drag_stopped() || response.lost_focus();
+                    }
+                    Modifier::ColorCorrection(color) => {
+                        for (key, values, range) in
+                            [("edit.modifier_gain", &mut color.gain[..], 0.0..=8.0)]
+                        {
+                            ui.label(i18n::text(key, language).unwrap());
+                            for component in values {
+                                let response = ui.add_enabled(
+                                    !disabled,
+                                    egui::DragValue::new(component)
+                                        .speed(0.01)
+                                        .range(range.clone()),
+                                );
+                                changed |= response.changed();
+                                release |= response.drag_stopped() || response.lost_focus();
+                            }
+                        }
+                        for (key, component, range) in [
+                            ("edit.modifier_bias", &mut color.bias, -1.0..=1.0),
+                            ("edit.modifier_saturation", &mut color.saturation, 0.0..=8.0),
+                            ("edit.modifier_contrast", &mut color.contrast, 0.0..=8.0),
+                        ] {
+                            let response = modifier_number(
+                                ui,
+                                i18n::text(key, language).unwrap(),
+                                component,
+                                range,
+                            );
+                            changed |= response.changed();
+                            release |= response.drag_stopped() || response.lost_focus();
+                        }
+                    }
+                    Modifier::OpacityAdjustment(opacity) => {
+                        for (key, component, range) in [
+                            ("edit.modifier_scale", &mut opacity.scale, 0.0..=8.0),
+                            ("edit.modifier_offset", &mut opacity.offset, -1.0..=1.0),
+                        ] {
+                            let response = modifier_number(
+                                ui,
+                                i18n::text(key, language).unwrap(),
+                                component,
+                                range,
+                            );
+                            changed |= response.changed();
+                            release |= response.drag_stopped() || response.lost_focus();
+                        }
+                    }
+                    Modifier::Hide
+                    | Modifier::LogicalDelete
+                    | Modifier::Translate { .. }
+                    | Modifier::Scale { .. } => {}
+                }
+                if changed && !disabled {
+                    self.preview_modifier_value(node, node_state.id, value);
+                    ui.ctx().request_repaint();
+                }
+                if release {
+                    self.commit_modifier_preview();
+                }
             });
+            let drag = card.response.interact(Sense::drag());
+            if drag.drag_stopped() && !self.scene_read_only() {
+                if let Some(pointer) = ui.ctx().pointer_latest_pos() {
+                    let target_index = if pointer.y < card.response.rect.center().y {
+                        index.saturating_sub(1)
+                    } else {
+                        (index + 1).min(nodes.len().saturating_sub(1))
+                    };
+                    pending = Some(ModifierAdjustment::Reorder {
+                        target,
+                        modifier: node_state.id,
+                        index: target_index,
+                        merge_key: None,
+                    });
+                }
+            } else if drag.dragged() {
+                ui.ctx().request_repaint();
+            }
+        }
+        if nodes.len() >= pensieve_editor::MAX_MODIFIER_NODES {
+            ui.label(i18n::text("edit.modifier_limit", language).unwrap());
         }
         ui.horizontal_wrapped(|ui| {
             for (key, modifier) in [
@@ -689,13 +1029,15 @@ impl Studio {
                     });
                 }
             }
-            if ui
-                .add_enabled(
-                    !self.scene_read_only(),
-                    egui::Button::new(i18n::text("edit.modifier_sort", language).unwrap()),
-                )
-                .clicked()
-            {
+            let sort = ui.add_enabled(
+                !self.scene_read_only(),
+                egui::Button::new(i18n::text("edit.modifier_sort", language).unwrap()),
+            );
+            if !sort.enabled() {
+                sort.clone()
+                    .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+            }
+            if sort.clicked() {
                 pending = Some(ModifierAdjustment::SortDefault {
                     target,
                     merge_key: None,

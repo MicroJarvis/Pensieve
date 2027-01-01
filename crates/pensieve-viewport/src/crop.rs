@@ -1,5 +1,6 @@
 //! Lightweight line geometry for the live crop-volume overlay.
 
+use crate::Ray;
 use glam::{DQuat, DVec3};
 use pensieve_scene::modifiers::{CropShape, CropVolume};
 
@@ -21,7 +22,90 @@ pub struct CropHandlePoint {
     pub position: [f64; 3],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CropDragError {
+    AmbiguousRay,
+    InvalidHandle,
+}
+
+impl std::fmt::Display for CropDragError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for CropDragError {}
+
 impl CropGeometry {
+    /// Project two pointer rays onto the selected crop axis. The result is a
+    /// local-space delta suitable for `resize_box`, with parallel rays
+    /// rejected before any preview or document state is changed.
+    pub fn drag_delta(
+        volume: CropVolume,
+        handle: CropHandle,
+        start: Ray,
+        current: Ray,
+    ) -> Result<DVec3, CropDragError> {
+        volume
+            .validate()
+            .map_err(|_| CropDragError::InvalidHandle)?;
+        let CropShape::Box { .. } = volume.shape else {
+            return Err(CropDragError::InvalidHandle);
+        };
+        let (center, rotation, scale) = {
+            let center = DVec3::from_array(volume.transform.translation.map(f64::from));
+            let rotation =
+                DQuat::from_array(volume.transform.rotation_xyzw.map(f64::from)).normalize();
+            let scale = DVec3::from_array(volume.transform.scale.map(f64::from));
+            (center, rotation, scale)
+        };
+        let axes = [
+            rotation * DVec3::X,
+            rotation * DVec3::Y,
+            rotation * DVec3::Z,
+        ];
+        let indices = match handle {
+            CropHandle::Face { axis, side } if axis < 3 && (side == -1 || side == 1) => {
+                vec![axis]
+            }
+            CropHandle::Corner(index) if index < 8 => vec![0, 1, 2],
+            _ => return Err(CropDragError::InvalidHandle),
+        };
+        let project = |ray: Ray, axis: DVec3| -> Result<f64, CropDragError> {
+            let direction = ray
+                .direction
+                .try_normalize()
+                .ok_or(CropDragError::AmbiguousRay)?;
+            let axis = axis.try_normalize().ok_or(CropDragError::AmbiguousRay)?;
+            let dot = axis.dot(direction);
+            let denominator = 1. - dot * dot;
+            if !denominator.is_finite() || denominator <= 1.0e-12 {
+                return Err(CropDragError::AmbiguousRay);
+            }
+            let offset = ray.origin - center;
+            Ok((offset.dot(axis) - offset.dot(direction) * dot) / denominator)
+        };
+        let mut delta = DVec3::ZERO;
+        for axis in indices {
+            let world_delta = project(current, axes[axis])? - project(start, axes[axis])?;
+            let local_delta = world_delta / scale[axis];
+            delta[axis] = local_delta;
+        }
+        Ok(delta)
+    }
+
+    /// Begin a crop drag. The returned draft remains detached from document
+    /// history until the caller submits the final `resize_box` value.
+    pub fn resize_from_rays(
+        volume: CropVolume,
+        handle: CropHandle,
+        start: Ray,
+        current: Ray,
+    ) -> Result<CropVolume, CropDragError> {
+        let delta = Self::drag_delta(volume, handle, start, current)?;
+        Self::resize_box(volume, handle, delta).map_err(|_| CropDragError::InvalidHandle)
+    }
+
     /// Return the eight corners and six face centers for a box crop. This is
     /// display geometry only. It never evaluates points or mutates history.
     pub fn handles(
@@ -267,6 +351,10 @@ mod tests {
     use super::*;
     use pensieve_scene::modifiers::{CropKeep, Transform};
 
+    fn ray(origin: DVec3, direction: DVec3) -> Ray {
+        Ray { origin, direction }
+    }
+
     #[test]
     fn rotated_box_overlay_has_stable_world_edges() {
         let volume = CropVolume::boxed(
@@ -294,5 +382,33 @@ mod tests {
         assert_eq!(geometry.edges[31], [31, 0]);
         assert_eq!(geometry.edges[63], [63, 32]);
         assert_eq!(geometry.edges[95], [95, 64]);
+    }
+
+    #[test]
+    fn face_ray_delta_rejects_parallel_and_preserves_opposite_face() {
+        let volume =
+            CropVolume::boxed(Transform::default(), [1., 1., 1.], CropKeep::KeepInside).unwrap();
+        let start = ray(DVec3::new(0.5, 0., 3.), -DVec3::Z);
+        let current = ray(DVec3::new(1., 0., 3.), -DVec3::Z);
+        let delta = CropGeometry::drag_delta(
+            volume,
+            CropHandle::Face { axis: 0, side: 1 },
+            start,
+            current,
+        )
+        .unwrap();
+        assert_eq!(delta, DVec3::new(0.5, 0., 0.));
+        let resized =
+            CropGeometry::resize_box(volume, CropHandle::Face { axis: 0, side: 1 }, delta).unwrap();
+        assert_eq!(resized.transform.translation, [0.25, 0., 0.]);
+        assert!(matches!(
+            CropGeometry::drag_delta(
+                volume,
+                CropHandle::Face { axis: 0, side: 1 },
+                ray(DVec3::ZERO, DVec3::X),
+                ray(DVec3::new(1., 0., 0.), DVec3::X),
+            ),
+            Err(CropDragError::AmbiguousRay)
+        ));
     }
 }
