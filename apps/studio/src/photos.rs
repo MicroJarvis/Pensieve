@@ -13,7 +13,7 @@ use pensieve_core::Cancellation;
 use pensieve_ui::training::{TelemetryCurve, TrainingImage, telemetry_curve};
 use pensieve_viewport::{
     Navigation,
-    live::{Completed, Latest, Telemetry},
+    live::{Completed, Latest, PreviewPolicy, PreviewQuality, Telemetry},
 };
 use std::{
     fs,
@@ -93,6 +93,8 @@ struct Mailbox {
     inspection_confirmed: bool,
     viewport: [u32; 2],
     camera_changed_at: std::time::Instant,
+    last_pool_request: Option<[u32; 2]>,
+    last_pool_size: Option<[u32; 2]>,
 }
 struct Preview {
     shared: Arc<Mutex<Mailbox>>,
@@ -113,22 +115,44 @@ impl Observer for Preview {
             .has_free()
             .then(|| self.shared.lock().unwrap().camera)
     }
-    fn preview(
+    fn preview_viewport(&self) -> [u32; 2] {
+        self.shared.lock().unwrap().viewport
+    }
+    fn preview_interacting(&self) -> bool {
+        self.shared.lock().unwrap().camera_changed_at.elapsed()
+            < pensieve_viewport::live::FINE_RENDER_DELAY
+    }
+    fn preview_plan(&self, gpu: &pensieve_gpu::Gpu) -> PreviewPolicy {
+        let mailbox = self.shared.lock().unwrap();
+        let mut plan = preview::policy(
+            gpu,
+            mailbox.viewport,
+            mailbox.camera_changed_at.elapsed() < pensieve_viewport::live::FINE_RENDER_DELAY,
+        );
+        if mailbox.last_pool_request == Some(plan.size)
+            && let Some(actual) = mailbox.last_pool_size
+            && actual != plan.size
+        {
+            plan.size = actual;
+            plan.quality = PreviewQuality::Interactive;
+            plan.downgraded = true;
+        }
+        plan
+    }
+    fn preview_with_plan(
         &mut self,
         trainer: &pensieve_brush::PhotoTrainer,
         session: u64,
         camera: Navigation,
         sample: Telemetry,
+        plan: PreviewPolicy,
     ) -> Result<(), Error> {
-        let (viewport, interacting) = {
-            let mailbox = self.shared.lock().unwrap();
-            (
-                mailbox.viewport,
-                mailbox.camera_changed_at.elapsed() < preview::FINE_RENDER_DELAY,
-            )
-        };
-        let plan = preview::policy(&self.gpu, viewport, interacting);
-        self.pool.ensure(&self.gpu, plan.size)?;
+        let actual = self.pool.ensure(&self.gpu, plan.size)?;
+        {
+            let mut mailbox = self.shared.lock().unwrap();
+            mailbox.last_pool_request = Some(plan.size);
+            mailbox.last_pool_size = Some(actual);
+        }
         let slot = self.pool.free().ok_or("no free preview attachment")?;
         let request = self
             .shared
@@ -217,6 +241,8 @@ impl Worker {
             inspection_confirmed: false,
             viewport: SIZE,
             camera_changed_at: std::time::Instant::now(),
+            last_pool_request: None,
+            last_pool_size: None,
         }));
         let cancel = Cancellation::default();
         let mut preview = Preview {
@@ -782,7 +808,7 @@ impl Workspace {
                     rect.width().round().max(1.) as u32,
                     rect.height().round().max(1.) as u32,
                 ];
-                if mailbox.camera != view {
+                if mailbox.camera != view || mailbox.viewport != viewport {
                     mailbox.camera_changed_at = std::time::Instant::now();
                 }
                 mailbox.camera = view;
@@ -1256,6 +1282,8 @@ mod tests {
             inspection_confirmed: false,
             viewport: SIZE,
             camera_changed_at: std::time::Instant::now(),
+            last_pool_request: None,
+            last_pool_size: None,
         }));
         let cancel = Cancellation::default();
         let summary = InspectionSummary {

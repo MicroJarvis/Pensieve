@@ -306,8 +306,11 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
     /// Structural work is consumed only by acquire(). Keep queued training
     /// intact across a pause; cameras can still preempt the pending edit.
     pub fn dispatch_boundary(&mut self) -> Option<ScheduledWork<T>> {
-        if self.phase() != EditPhase::Observing && !self.state().camera {
-            return None;
+        if self.phase() != EditPhase::Observing {
+            // A pause request, paused snapshot, and active lease may still
+            // repaint the camera. They must never consume queued Train, Edit,
+            // Save, or Background work through the ordinary fair scheduler.
+            return self.queue.dispatch_camera_only();
         }
         self.queue.dispatch_boundary()
     }

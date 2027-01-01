@@ -94,7 +94,7 @@ impl Run {
     }
 
     fn set_camera(&mut self, camera: Navigation, viewport: [u32; 2]) {
-        if self.camera != camera {
+        if self.camera != camera || self.viewport != viewport {
             self.camera_changed_at = Instant::now();
         }
         self.camera = camera;
@@ -102,7 +102,7 @@ impl Run {
     }
 
     fn interacting(&self) -> bool {
-        self.camera_changed_at.elapsed() < preview::FINE_RENDER_DELAY
+        self.camera_changed_at.elapsed() < pensieve_viewport::live::FINE_RENDER_DELAY
     }
 
     #[cfg(test)]
@@ -127,7 +127,13 @@ impl Run {
         } else {
             self.scheduler.cancel_pending(Priority::Training);
         }
-        if available && let Some(sample) = self.sample {
+        if !available || self.sample.is_none() {
+            // A camera request without a validated telemetry sample cannot
+            // reach Latest::begin. Drop it here so the worker never dispatches
+            // a render that would need to unwrap a missing sample.
+            self.scheduler.cancel_pending(Priority::Camera);
+            self.requested_plan = None;
+        } else if let Some(sample) = self.sample {
             let dirty = self.rendered != Some((self.camera, sample.step, plan.size, plan.quality));
             if dirty || self.frames.error().is_some() {
                 self.sequence += 1;
@@ -183,20 +189,20 @@ impl Run {
     }
 
     fn complete_frame(&mut self, ticket: &Ticket, request: Request, result: Result<Image, String>) {
-        let Work::Render { sequence, pose } = *ticket.work() else {
+        let Work::Render { pose, .. } = *ticket.work() else {
             return;
         };
-        if sequence != request.id()
-            || pose != request.camera()
-            || request.session() != self.scheduler.session().session_id()
-        {
-            return;
-        }
         let Some(ok) = self.scheduler.complete_checked(ticket, result.is_ok()) else {
             return;
         };
         self.active = None;
         if !self.running() {
+            return;
+        }
+        // Scheduler sequence numbers and Latest request IDs are independent
+        // domains. The ticket proves scheduler ownership, while Latest::finish
+        // proves frame generation and publication order.
+        if pose != request.camera() || request.session() != self.scheduler.session().session_id() {
             return;
         }
         let sample = request.sample();
@@ -206,18 +212,22 @@ impl Run {
             quality: PreviewQuality::Fine,
             downgraded: false,
         });
+        #[cfg(test)]
+        let frame_id = request.id();
         if self.frames.finish(request, result) && ok {
             self.rendered = Some((pose, sample.step, plan.size, plan.quality));
         }
         #[cfg(test)]
-        eprintln!(
-            "produced session={} frame={} step={} pending={} success={ok} error={:?}",
-            self.scheduler.session().session_id(),
-            sequence,
-            sample.step,
-            self.frames.pending(),
-            self.frames.error()
-        );
+        {
+            eprintln!(
+                "produced session={} frame={} step={} pending={} success={ok} error={:?}",
+                self.scheduler.session().session_id(),
+                frame_id,
+                sample.step,
+                self.frames.pending(),
+                self.frames.error()
+            );
+        }
     }
 
     fn fail(&mut self, message: String) {
@@ -269,9 +279,14 @@ fn produce(
         if !run.running() || (run.state() == RunState::Completed && run.sample.is_none()) {
             return Ok(());
         }
-        let plan = preview::policy(&gpu, run.viewport, run.interacting());
+        let mut plan = preview::policy(&gpu, run.viewport, run.interacting());
         if run.sample.is_some() {
-            pool.ensure(&gpu, plan.size)?;
+            let actual = pool.ensure(&gpu, plan.size)?;
+            if actual != plan.size {
+                plan.size = actual;
+                plan.quality = PreviewQuality::Interactive;
+                plan.downgraded = true;
+            }
         }
         // The pool is the sole source of leases. Never overwrite a displayed,
         // ready or still-submitted attachment, even if the UI stalls.
@@ -298,12 +313,24 @@ fn produce(
                     .complete_step(&ticket, result, start.elapsed());
             }
             Work::Render { pose, .. } => {
-                let sample = run.sample.unwrap();
-                let request = run
-                    .frames
-                    .begin(session, pose, sample)
-                    .ok_or("invalid preview request")?;
-                let slot = pool.free().ok_or("no free preview attachment")?;
+                let Some(sample) = run.sample else {
+                    run.scheduler.cancel_pending(Priority::Camera);
+                    run.scheduler.complete_checked(&ticket, false);
+                    run.active = None;
+                    continue;
+                };
+                let Some(request) = run.frames.begin(session, pose, sample) else {
+                    run.scheduler.cancel_pending(Priority::Camera);
+                    run.scheduler.complete_checked(&ticket, false);
+                    run.active = None;
+                    continue;
+                };
+                let Some(slot) = pool.free() else {
+                    run.scheduler.cancel_pending(Priority::Camera);
+                    run.scheduler.complete_checked(&ticket, false);
+                    run.active = None;
+                    continue;
+                };
                 drop(run);
                 let result = render(&*trainer, &owner, &request, slot).map_err(|e| e.to_string());
                 let mut run = shared.lock().unwrap();
@@ -788,6 +815,7 @@ mod tests {
         let mut cameras = 0;
         let mut trains = 0;
         let mut last_sequence = 0;
+        let session = run.scheduler.session().session_id();
         while cameras < 16 {
             for _ in 0..4 {
                 run.camera.orbit(0.01, 0.);
@@ -801,13 +829,12 @@ mod tests {
                     assert_eq!(*pose, run.camera);
                     assert_eq!(run.scheduler.state().in_flight, Some(Priority::Camera));
                     assert!(run.scheduler.state().training);
-                    assert!(run.scheduler.complete(&work, true));
-                    run.rendered = Some((
-                        run.camera,
-                        run.sample.unwrap().step,
-                        run.viewport,
-                        PreviewQuality::Fine,
-                    ));
+                    let request = run
+                        .frames
+                        .begin(session, *pose, run.sample.unwrap())
+                        .expect("validated sample should produce a frame request");
+                    run.complete_frame(&work, request, Err("camera probe".into()));
+                    assert_eq!(run.scheduler.state().in_flight, None);
                 }
                 Work::Train => {
                     trains += 1;

@@ -885,6 +885,16 @@ entries![
         "Select points before hiding them"
     ),
     (
+        "scene.hide_selected_points",
+        "隐藏选中点",
+        "Hide selected points"
+    ),
+    (
+        "scene.edit_read_only",
+        "训练或编辑锁定期间为只读，请先取消等待或解锁快照。",
+        "The darkroom is read-only while training or an edit lock is active. Cancel waiting or unlock the snapshot first."
+    ),
+    (
         "scene.selected_instance_unavailable",
         "选中的实例不可用",
         "Selected instance is unavailable"

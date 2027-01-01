@@ -395,7 +395,8 @@ pub fn scene_tree(
                 ui.add_space((row.depth as f32 * 12.).min(ui.available_width() * 0.35));
                 let mut local = viewer.eye_visible(row.id);
                 let eye = ui
-                    .add(Checkbox::without_text(&mut local))
+                    .add_enabled(!read_only, Checkbox::without_text(&mut local))
+                    .on_disabled_hover_text(text("project.readonly_hint", language))
                     .on_hover_text(format!(
                         "{} · {}",
                         text("dock.local_visibility", language),
@@ -1012,8 +1013,26 @@ pub fn scene_transform_controls(
         .ctx()
         .data(|data| data.get_temp::<bool>(space_id).unwrap_or(false));
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut world, false, text("scene.local_space", language));
-        ui.selectable_value(&mut world, true, text("scene.world_space", language));
+        if ui
+            .add_enabled(
+                !read_only,
+                egui::Button::selectable(!world, text("scene.local_space", language)),
+            )
+            .on_disabled_hover_text(text("scene.transform_readonly", language))
+            .clicked()
+        {
+            world = false;
+        }
+        if ui
+            .add_enabled(
+                !read_only,
+                egui::Button::selectable(world, text("scene.world_space", language)),
+            )
+            .on_disabled_hover_text(text("scene.transform_readonly", language))
+            .clicked()
+        {
+            world = true;
+        }
     });
     ui.ctx().data_mut(|data| data.insert_temp(space_id, world));
     show_current_trs(ui, viewer, selected, world, language);
@@ -1031,7 +1050,8 @@ pub fn scene_transform_controls(
         let value = &mut draft.translation[index];
         ui.horizontal(|ui| {
             ui.label(label);
-            ui.add_enabled(!read_only, egui::DragValue::new(value).speed(0.05));
+            ui.add_enabled(!read_only, egui::DragValue::new(value).speed(0.05))
+                .on_disabled_hover_text(text("scene.transform_readonly", language));
         });
     }
     ui.label(text("scene.rotation_quaternion", language));
@@ -1039,7 +1059,8 @@ pub fn scene_transform_controls(
         let value = &mut draft.rotation_xyzw[index];
         ui.horizontal(|ui| {
             ui.label(label);
-            ui.add_enabled(!read_only, egui::DragValue::new(value).speed(0.01));
+            ui.add_enabled(!read_only, egui::DragValue::new(value).speed(0.01))
+                .on_disabled_hover_text(text("scene.transform_readonly", language));
         });
     }
     ui.label(text("scene.scale_delta", language));
@@ -1052,7 +1073,8 @@ pub fn scene_transform_controls(
                 egui::DragValue::new(value)
                     .speed(0.01)
                     .range(0.001..=1_000_000.0),
-            );
+            )
+            .on_disabled_hover_text(text("scene.transform_readonly", language));
         });
     }
     ui.ctx().data_mut(|data| data.insert_temp(draft_id, draft));

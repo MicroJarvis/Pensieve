@@ -1,6 +1,7 @@
 //! The only desktop entry point owns creation, options and the app creator.
 //! There is no public constructor taking a RenderState or untrusted handles.
 mod app;
+pub mod preview;
 
 pub fn run() -> eframe::Result {
     let source = pollster::block_on(pensieve_gpu::Source::request(

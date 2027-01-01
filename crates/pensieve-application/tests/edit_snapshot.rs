@@ -483,6 +483,58 @@ fn in_flight_camera_blocks_preview_callbacks_and_deletion() {
 }
 
 #[test]
+fn camera_streak_is_observation_only_while_pause_requested_paused_and_locked() {
+    fn four_camera_only(run: &mut Run) {
+        for sequence in 1..=4 {
+            run.request_camera(sequence, sequence as u32);
+            let ticket = run.dispatch_boundary().expect("camera ticket");
+            assert!(matches!(ticket.work(), Work::Render { sequence: id, .. } if *id == sequence));
+            assert_eq!(ticket.training_task(), None);
+            assert_eq!(run.complete_preview_or_io(&ticket, true), Ok(true));
+        }
+    }
+
+    let mut requested = start(21);
+    requested.request_save(101);
+    requested.request_background(102);
+    let pause = requested.request_edit(EditKind::Delete).unwrap();
+    assert_eq!(requested.phase(), EditPhase::PauseRequested);
+    four_camera_only(&mut requested);
+    assert_eq!(requested.phase(), EditPhase::PauseRequested);
+    assert_eq!(requested.state().in_flight, None);
+    assert_eq!(requested.state().saves, 1);
+    assert_eq!(requested.state().background, 1);
+    requested.cancel_request(pause).unwrap();
+
+    let mut paused = start(22);
+    paused.request_save(201);
+    paused.request_background(202);
+    let pause = paused.request_edit(EditKind::Delete).unwrap();
+    paused.confirm_pause(pause).unwrap();
+    assert_eq!(paused.phase(), EditPhase::Paused);
+    four_camera_only(&mut paused);
+    assert_eq!(paused.phase(), EditPhase::Paused);
+    assert_eq!(paused.state().edits, 1);
+    assert_eq!(paused.state().saves, 1);
+    assert_eq!(paused.state().background, 1);
+    paused.cancel_request(pause).unwrap();
+
+    let mut locked = start(23);
+    locked.request_save(301);
+    locked.request_background(302);
+    let pause = locked.request_edit(EditKind::Delete).unwrap();
+    locked.confirm_pause(pause).unwrap();
+    let lease = locked.acquire(pause).unwrap();
+    assert_eq!(locked.phase(), EditPhase::Locked);
+    four_camera_only(&mut locked);
+    assert_eq!(locked.phase(), EditPhase::Locked);
+    assert_eq!(locked.state().saves, 1);
+    assert_eq!(locked.state().background, 1);
+    locked.release(lease).unwrap();
+    assert_eq!(locked.phase(), EditPhase::Observing);
+}
+
+#[test]
 fn failed_camera_blocks_preview_callbacks_and_deletion_until_success() {
     let mut run = start(17);
     run.request_camera(1, 1);

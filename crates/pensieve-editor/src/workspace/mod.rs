@@ -285,6 +285,9 @@ impl Session<'_> {
     }
     fn acquire(&mut self) -> Result<(), Error> {
         let request = self.paused.ok_or("pause training before locking")?;
+        if !self.edit.poll_pause(request)? {
+            return Err("waiting for the active training or camera ticket to finish".into());
+        }
         let (lease, frame) = self.edit.acquire(request)?;
         self.paused = None;
         let scheduler = self.edit.scheduler();

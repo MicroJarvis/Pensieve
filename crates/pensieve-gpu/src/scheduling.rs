@@ -199,6 +199,29 @@ impl<T> Scheduler<T> {
         Some(dispatch)
     }
 
+    /// Admit only the newest camera request, leaving every structural queue
+    /// untouched.  Edit snapshots use this path while they are pausing,
+    /// paused, or locked so observation cannot consume Train, Edit, or Save.
+    pub fn dispatch_camera_ticket(&mut self) -> Option<Dispatch<T>> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        let token = self.next_token?;
+        let (sequence, pose) = self.pending_camera.take()?;
+        self.next_token = token.checked_add(1);
+        self.camera_streak = 0;
+        let dispatch = Dispatch {
+            work: Work::Render { sequence, pose },
+            token: DispatchToken {
+                scheduler_id: self.scheduler_id,
+                priority: Priority::Camera,
+                token,
+            },
+        };
+        self.in_flight = Some(Flight::Ticket(dispatch.token));
+        Some(dispatch)
+    }
+
     fn take_next(&mut self) -> Option<Dispatch<T>> {
         if self.in_flight.is_some() {
             return None;

@@ -12,11 +12,11 @@ use pensieve_viewport::{
 use std::sync::Arc;
 
 type Image = Arc<TrainingImage>;
-type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-pub(crate) use live::{FINE_RENDER_DELAY, PREVIEW_POOL_SLOTS};
+pub(crate) use live::PREVIEW_POOL_SLOTS;
 
-pub(crate) fn policy(gpu: &Gpu, requested: [u32; 2], interacting: bool) -> PreviewPolicy {
+pub fn policy(gpu: &Gpu, requested: [u32; 2], interacting: bool) -> PreviewPolicy {
     let snapshot = gpu.ledger().snapshot();
     live::preview_policy(
         requested,
@@ -30,14 +30,14 @@ pub(crate) fn texture_bytes(size: [u32; 2]) -> Option<u64> {
     live::preview_pool_bytes(size, 1)
 }
 
-pub(crate) struct Pool {
+pub struct Pool {
     current: Vec<Image>,
     retired: Vec<Vec<Image>>,
     size: [u32; 2],
 }
 
 impl Pool {
-    pub(crate) fn new(gpu: &Gpu, requested: [u32; 2]) -> Result<Self, Error> {
+    pub fn new(gpu: &Gpu, requested: [u32; 2]) -> Result<Self, Error> {
         let mut candidates = candidate_sizes(requested);
         while let Some(size) = candidates.next() {
             match allocate(gpu, size) {
@@ -57,10 +57,11 @@ impl Pool {
         Err("preview pool has no legal texture size".into())
     }
 
-    pub(crate) fn has_free(&self) -> bool {
+    pub fn has_free(&self) -> bool {
         self.current.iter().any(|slot| Arc::strong_count(slot) == 1)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn free(&self) -> Option<Image> {
         self.current
             .iter()
@@ -68,17 +69,30 @@ impl Pool {
             .cloned()
     }
 
-    pub(crate) fn ensure(&mut self, gpu: &Gpu, requested: [u32; 2]) -> Result<[u32; 2], Error> {
+    pub fn ensure(&mut self, gpu: &Gpu, requested: [u32; 2]) -> Result<[u32; 2], Error> {
         self.collect_retired();
         let mut candidates = candidate_sizes(requested);
+        let mut held_old = None;
         while let Some(size) = candidates.next() {
             if size == self.size {
                 return Ok(size);
             }
+            if held_old.is_none() && is_downgrade(size, self.size) {
+                // Release every unheld old slot before reserving the smaller
+                // generation. A live UI/GPU reference remains in retired, but
+                // three old free slots can never coexist with three new ones.
+                held_old = Some(self.release_free_current());
+                self.collect_retired();
+            }
             match allocate(gpu, size) {
                 Ok(next) => {
-                    let old = std::mem::replace(&mut self.current, next);
-                    self.retired.push(old);
+                    if let Some(old) = held_old.take() {
+                        self.retired.push(old);
+                        self.current = next;
+                    } else {
+                        let old = std::mem::replace(&mut self.current, next);
+                        self.retired.push(old);
+                    }
                     self.size = size;
                     self.collect_retired();
                     return Ok(size);
@@ -86,15 +100,39 @@ impl Pool {
                 Err(error) if candidates.has_next() => {
                     eprintln!("preview pool resize fallback size={size:?} error={error}");
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if let Some(old) = held_old.take() {
+                        self.current = old;
+                    }
+                    return Err(error);
+                }
             }
         }
+        if let Some(old) = held_old {
+            self.current = old;
+        }
         Err("preview pool resize has no legal texture size".into())
+    }
+
+    fn release_free_current(&mut self) -> Vec<Image> {
+        let current = std::mem::take(&mut self.current);
+        let mut held = Vec::with_capacity(current.len());
+        for slot in current {
+            if Arc::strong_count(&slot) > 1 {
+                held.push(slot);
+            }
+        }
+        held
     }
 
     fn collect_retired(&mut self) {
         self.retired
             .retain(|generation| generation.iter().any(|slot| Arc::strong_count(slot) > 1));
+    }
+
+    #[allow(dead_code)]
+    pub fn size(&self) -> [u32; 2] {
+        self.size
     }
 }
 
@@ -124,6 +162,10 @@ fn allocate(gpu: &Gpu, size: [u32; 2]) -> Result<Vec<Image>, Error> {
         slots.push(Arc::new(TrainingImage::new(image)));
     }
     Ok(slots)
+}
+
+fn is_downgrade(next: [u32; 2], current: [u32; 2]) -> bool {
+    u64::from(next[0]) * u64::from(next[1]) < u64::from(current[0]) * u64::from(current[1])
 }
 
 struct Candidates {

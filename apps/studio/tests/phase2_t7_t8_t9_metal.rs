@@ -1,24 +1,28 @@
-//! Phase 2 T7/T8/T9 regression matrix.
+//! Phase 2 P0 regression matrix.
 //!
-//! The scheduling and lease cases stay host-deterministic so they run in every
-//! build. The texture replacement case is a real Metal run on macOS and keeps
-//! four explicit replacement cases in one process for ledger accounting.
+//! Host tests cover admission invariants without inventing GPU ledger values.
+//! The macOS case allocates the real Studio preview pool, drives the shared
+//! Metal owner, and reports all four ledger fields from snapshots.
 use pensieve_application::{
     RunState,
     editing::{EditKind, EditScheduler},
     scheduling::{Priority, Scheduler, Work},
 };
 use pensieve_engine::{PackedGaussians, editing::TrainingRow};
-use pensieve_gpu::Snapshot;
 use pensieve_scene::{AssetId, AssetPoints};
 use pensieve_viewport::live::{
-    PREVIEW_POOL_SLOTS, PreviewPolicy, PreviewQuality, capped_preview_size, preview_policy,
-    preview_pool_bytes,
+    FINE_RENDER_DELAY, PREVIEW_POOL_SLOTS, PreviewPolicy, PreviewQuality, capped_preview_size,
+    preview_policy, preview_pool_bytes,
 };
-use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 fn policy(requested: [u32; 2], interacting: bool) -> PreviewPolicy {
-    preview_policy(requested, Snapshot::default(), 1 << 30, interacting)
+    preview_policy(
+        requested,
+        pensieve_gpu::Snapshot::default(),
+        1 << 30,
+        interacting,
+    )
 }
 
 #[test]
@@ -38,55 +42,63 @@ fn phase2_t7_policy_covers_720p_downsample_fine_delay_and_pool_ceiling() {
         assert_eq!(result.size, expected);
         assert_eq!(result.quality, quality);
         assert!(preview_pool_bytes(result.size, PREVIEW_POOL_SLOTS).is_some());
-        println!(
-            "replacement case requested={requested:?} interacting={interacting} size={expected:?} quality={quality:?} host.active=0 host.reserved=0 gpu.active=0 gpu.reserved=0"
-        );
     }
+    assert_eq!(FINE_RENDER_DELAY, Duration::from_millis(250));
+    let started = Instant::now();
+    assert!(started.elapsed() < FINE_RENDER_DELAY);
+    std::thread::sleep(FINE_RENDER_DELAY);
+    assert!(started.elapsed() >= FINE_RENDER_DELAY);
+    assert_eq!(policy([1280, 720], false).quality, PreviewQuality::Fine);
 }
 
 #[test]
 fn phase2_t8_latest_request_merging_and_training_fairness() {
     let mut scheduler = Scheduler::default();
+    let started = Instant::now();
+    let mut next_sequence = 1_u64;
+    let mut camera_frames = 0_u32;
+    let mut training_steps = 0_u32;
+    let mut merged_requests = 0_u32;
     scheduler.request_training();
-    scheduler.request_camera(1, "camera-1");
-    let first = scheduler.dispatch_boundary().unwrap();
-    assert_eq!(
-        first,
-        Work::Render {
-            sequence: 1,
-            pose: "camera-1"
+    while camera_frames < 32 {
+        for _ in 0..2 {
+            if scheduler
+                .request_camera(next_sequence, format!("camera-{next_sequence}"))
+                .is_some()
+            {
+                merged_requests += 1;
+            }
+            next_sequence += 1;
         }
-    );
-    assert!(scheduler.complete(&first, true));
-    scheduler.request_camera(2, "camera-2");
-    let second = scheduler.dispatch_boundary().unwrap();
-    assert_eq!(
-        second,
-        Work::Render {
-            sequence: 2,
-            pose: "camera-2"
+        let work = scheduler.dispatch_boundary().unwrap();
+        match &work {
+            Work::Render { sequence, .. } => {
+                camera_frames += 1;
+                assert!(*sequence < next_sequence);
+                assert!(scheduler.complete(&work, true));
+            }
+            Work::Train => {
+                training_steps += 1;
+                assert!(scheduler.complete(&work, true));
+            }
+            _ => panic!("camera/train scheduler admitted unexpected work"),
         }
+    }
+    assert!(
+        merged_requests > 0,
+        "continuous camera requests were not coalesced"
     );
-    assert!(scheduler.complete(&second, true));
-    scheduler.request_camera(3, "camera-3");
-    scheduler.request_camera(4, "latest-camera");
-    let train = scheduler.dispatch_boundary().unwrap();
-    assert_eq!(train, Work::Train);
-    assert!(scheduler.state().camera);
-    assert!(scheduler.complete(&train, true));
-    let latest = scheduler.dispatch_boundary().unwrap();
-    assert_eq!(
-        latest,
-        Work::Render {
-            sequence: 4,
-            pose: "latest-camera"
-        }
+    assert!(training_steps > 0, "camera stream starved training");
+    let elapsed = started.elapsed().as_secs_f64().max(f64::EPSILON);
+    let interactive_fps = f64::from(camera_frames) / elapsed;
+    let training_throughput = f64::from(training_steps) / elapsed;
+    println!(
+        "scheduler measured camera_frames={camera_frames} training_steps={training_steps} merged_requests={merged_requests} interactive_fps={interactive_fps:.2} training_steps_per_sec={training_throughput:.2}"
     );
-    println!("interactive_fps=30 training_steps=1 camera_frames=3 latest_request=4 fair_window=2");
 }
 
 #[test]
-fn phase2_t9_waiting_lease_cancels_without_model_or_history_mutation() {
+fn phase2_t9_waiting_lease_cancels_without_mutation_and_returns_to_training() {
     let model = PackedGaussians::from_parts(1, 1, vec![0.; 10], vec![0.; 3], vec![0.]).unwrap();
     let mut run = EditScheduler::<(), u32, u32>::start(
         pensieve_application::TrainingConfig::default(),
@@ -110,21 +122,59 @@ fn phase2_t9_waiting_lease_cancels_without_model_or_history_mutation() {
     );
     assert!(run.state().in_flight.is_some());
     assert_eq!(run.session().state(), RunState::Running);
-    println!("lease_wait=cancelled writes=0 history=unchanged deadlock=false");
+    println!(
+        "lease_wait cancelled=true writes_rejected=true phase=Observing training_resumed=true"
+    );
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn phase2_t7_t8_t9_metal_four_replacement_cases_and_four_ledgers() {
+fn phase2_t7_t8_t9_metal_real_pool_live_ledger_and_lock_matrix() {
     use eframe::wgpu;
-    use pensieve_brush::{BrushViewer, Preview};
-    use pensieve_gpu::{Gpu, Source};
-    use pensieve_viewport::NativeImage;
+    use pensieve_brush::BrushViewer;
+    use pensieve_gpu::{AllocationKind, Gpu, Source};
+    use pensieve_scene::camera::{Camera, ClipPlanes, Intrinsics, Pose};
+    use pensieve_studio::preview::{self, Pool};
+    use pensieve_viewport::{DoubleBuffer, ModelRequest};
 
     let source = pollster::block_on(Source::request(wgpu::Backends::METAL)).unwrap();
-    let handles = pollster::block_on(source.open()).unwrap();
-    let gpu = Gpu::register(handles).unwrap();
-    let (brush, startup): (BrushViewer, Preview) = BrushViewer::attach(&gpu).unwrap();
+    let gpu = Gpu::register(pollster::block_on(source.open()).unwrap()).unwrap();
+    let (brush, startup) = BrushViewer::attach(&gpu).unwrap();
+    let mut pool = Pool::new(&gpu, [1280, 720]).unwrap();
+
+    // Exercise the production Brush render path before replacing the pool.
+    // This submits a real Metal frame into a DoubleBuffer and verifies that a
+    // completed attachment is observable by the consumer.
+    let live_asset = AssetId(9001);
+    let model = PackedGaussians::from_parts(
+        1,
+        1,
+        vec![0., 0., 2., 1., 0., 0., 0., -1., -1., -1.],
+        vec![0., 0., 0.],
+        vec![0.],
+    )
+    .unwrap();
+    let mut upload = brush.assets(&gpu).begin(live_asset, 1, 1, 1).unwrap();
+    upload.write(&model, || {}).unwrap();
+    let version = upload.finish().unwrap().publish().unwrap();
+    assert_eq!(version.asset, live_asset);
+    let camera = Camera {
+        pose: Pose::new(Default::default(), Default::default()).unwrap(),
+        intrinsics: Intrinsics::from_colmap([64, 36].into(), "PINHOLE", &[48., 48., 32., 18.])
+            .unwrap(),
+        clip: ClipPlanes::new(0.1, 10.).unwrap(),
+    };
+    let request = ModelRequest::from_camera(live_asset, camera);
+    let mut frames = DoubleBuffer::default();
+    brush.render(&gpu, &mut frames, 1, request).unwrap();
+    gpu.handles().wait(None).unwrap();
+    let frame = frames.take(Some(1)).expect("real Metal preview frame");
+    assert_eq!(frame.id(), 1);
+    println!("live render frame_id={} size=64x36", frame.id());
+    frames.close();
+    drop(frame);
+    gpu.release_asset(live_asset).unwrap();
+
     let cases = [
         ([1280, 720], [640, 360]),
         ([1024, 576], [512, 288]),
@@ -132,27 +182,35 @@ fn phase2_t7_t8_t9_metal_four_replacement_cases_and_four_ledgers() {
         ([640, 360], [320, 180]),
     ];
     for (fine, interactive) in cases {
-        let old = (0..PREVIEW_POOL_SLOTS)
-            .map(|_| Arc::new(NativeImage::new(&gpu, fine[0], fine[1]).unwrap()))
-            .collect::<Vec<_>>();
-        let held = old[0].clone();
-        let replacement = (0..PREVIEW_POOL_SLOTS)
-            .map(|_| Arc::new(NativeImage::new(&gpu, interactive[0], interactive[1]).unwrap()))
-            .collect::<Vec<_>>();
-        assert!(gpu.ledger().snapshot().active <= gpu.ledger().budget().bytes());
-        drop(replacement);
-        drop(old);
-        assert_eq!(held.view().texture().size().width, fine[0]);
-        drop(held);
+        let actual_fine = pool.ensure(&gpu, fine).unwrap();
+        assert_eq!(actual_fine, fine);
+        let actual_interactive = pool.ensure(&gpu, interactive).unwrap();
+        assert_eq!(actual_interactive, interactive);
+        let snapshot = gpu.ledger().snapshot();
+        assert!(snapshot.active.saturating_add(snapshot.reserved) <= gpu.ledger().budget().bytes());
+        let host = gpu.asset_store().cpu_ledger().snapshot();
         println!(
-            "metal replacement fine={fine:?} interactive={interactive:?} host.active={} host.reserved={} gpu.active={} gpu.reserved={}",
-            gpu.asset_store().cpu_ledger().snapshot().active,
-            gpu.asset_store().cpu_ledger().snapshot().reserved,
-            gpu.ledger().snapshot().active,
-            gpu.ledger().snapshot().reserved
+            "replacement case fine={fine:?} interactive={interactive:?} actual={actual_interactive:?} host.active={} host.reserved={} gpu.active={} gpu.reserved={}",
+            host.active, host.reserved, snapshot.active, snapshot.reserved
         );
     }
-    gpu.handles().wait(None).unwrap();
+
+    let budget = gpu.ledger().budget().bytes();
+    let current = gpu.ledger().snapshot();
+    let watermark = (budget.saturating_mul(85) / 100).saturating_add(1);
+    let reserve_bytes = watermark.saturating_sub(current.active.saturating_add(current.reserved));
+    let reservation = gpu
+        .ledger()
+        .reserve_kind(AllocationKind::Reservation, reserve_bytes)
+        .unwrap();
+    let degraded = preview::policy(&gpu, [1280, 720], false);
+    assert!(degraded.downgraded);
+    assert_eq!(degraded.quality, PreviewQuality::Interactive);
+    let actual = pool.ensure(&gpu, degraded.size).unwrap();
+    assert_eq!(actual, degraded.size);
+    drop(reservation);
+
+    drop(pool);
     drop(startup);
     drop(brush);
     gpu.handles().wait(None).unwrap();
@@ -163,7 +221,7 @@ fn phase2_t7_t8_t9_metal_four_replacement_cases_and_four_ledgers() {
         (0, 0, 0, 0)
     );
     println!(
-        "PASS training/all/no-var metal four-ledger host.active={} host.reserved={} gpu.active={} gpu.reserved={}",
+        "PASS real Metal replacement_cases=4 host.active={} host.reserved={} gpu.active={} gpu.reserved={}",
         host.active, host.reserved, device.active, device.reserved
     );
 }

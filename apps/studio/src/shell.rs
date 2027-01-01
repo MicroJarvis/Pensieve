@@ -281,6 +281,9 @@ impl Shell {
 
 impl Studio {
     fn checkout_document_history(&mut self, branch: usize, cursor: usize) -> Result<(), String> {
+        if self.scene_read_only() {
+            return Err(self.tr("dock.history_read_only").to_owned());
+        }
         let (old_branch, old_cursor) = self
             .editor_document
             .as_ref()
@@ -330,6 +333,10 @@ impl Studio {
     }
 
     fn hide_selected_points_in_edit(&mut self) {
+        if self.scene_read_only() {
+            self.notice = Some(self.tr("scene.edit_read_only").into());
+            return;
+        }
         let Some(node) = self.targets.active().or(self.viewer.preview()) else {
             self.notice = Some(self.tr("scene.select_instance_before_edit").into());
             return;
@@ -630,6 +637,10 @@ impl Studio {
 
     pub(super) fn execute_shell(&mut self, command: Command) {
         use Command::*;
+        if matches!(command, Edit | Translate | Rotate | Scale) && self.scene_read_only() {
+            self.shell.warning = Some("scene.edit_read_only");
+            return;
+        }
         if matches!(command, Save | SaveAs) {
             if self
                 .disabled(if command == Save {
@@ -1267,15 +1278,18 @@ impl Studio {
                 ui.label(self.tr("project.readonly_hint"));
             }
             for item in [Item::Save, Item::SaveAs] {
-                if self.disabled(item).is_none()
-                    && ui
-                        .button(self.tr(if item == Item::Save {
+                let disabled = self.disabled(item);
+                let response = ui
+                    .add_enabled(
+                        disabled.is_none(),
+                        Button::new(self.tr(if item == Item::Save {
                             "project.save"
                         } else {
                             "project.save_as"
-                        }))
-                        .clicked()
-                {
+                        })),
+                    )
+                    .on_disabled_hover_text(disabled.map(|key| self.tr(key)).unwrap_or_default());
+                if response.clicked() {
                     self.activate_top(item, ui.ctx());
                     ui.close();
                 }
@@ -1302,8 +1316,10 @@ impl Studio {
                 } else {
                     self.tr(id)
                 };
-                let enabled = *mode != Mode::Edit || self.viewer.visible() == Some(true);
-                ui.add_enabled_ui(enabled, |ui| {
+                let hidden = *mode == Mode::Edit && self.viewer.visible() != Some(true);
+                let locked = *mode == Mode::Edit && self.scene_read_only();
+                let enabled = !hidden && !locked;
+                let response = ui.add_enabled_ui(enabled, |ui| {
                     if tool(
                         ui,
                         *icon,
@@ -1318,6 +1334,13 @@ impl Studio {
                         self.invoke_shell(id);
                     }
                 });
+                if !enabled {
+                    response.response.on_disabled_hover_text(self.tr(if locked {
+                        "scene.edit_read_only"
+                    } else {
+                        "menu.load_first"
+                    }));
+                }
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1641,20 +1664,26 @@ impl Studio {
                                     })
                             })
                             .unwrap_or_default();
+                        let hide_enabled = selected_count > 0 && !self.scene_read_only();
                         if ui
                             .add_enabled(
-                                selected_count > 0 && !self.scene_read_only(),
-                                egui::Button::new("Hide selected points"),
+                                hide_enabled,
+                                egui::Button::new(self.tr("scene.hide_selected_points")),
                             )
-                            .on_hover_text(
-                                "Add a reversible Hide modifier to the selected instance",
-                            )
+                            .on_disabled_hover_text(self.tr("scene.edit_read_only"))
                             .clicked()
                         {
                             self.hide_selected_points_in_edit();
                             ui.ctx().request_repaint();
                         }
-                        if ui.button(self.tr("dock.edit_run")).clicked() {
+                        if ui
+                            .add_enabled(
+                                !self.scene_read_only(),
+                                egui::Button::new(self.tr("dock.edit_run")),
+                            )
+                            .on_disabled_hover_text(self.tr("scene.edit_read_only"))
+                            .clicked()
+                        {
                             self.open_editor();
                         }
                     }

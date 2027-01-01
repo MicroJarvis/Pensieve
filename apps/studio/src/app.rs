@@ -35,6 +35,7 @@ mod macos;
 #[path = "photos.rs"]
 mod photos;
 #[path = "preview.rs"]
+#[allow(clippy::duplicate_mod)]
 mod preview;
 #[path = "scene_bridge.rs"]
 pub(crate) mod scene_bridge;
@@ -4060,6 +4061,7 @@ impl Studio {
     fn scene_read_only(&self) -> bool {
         self.document.mounted.as_ref().is_some_and(|m| m.reader)
             || self.input.as_ref().is_some_and(|d| d.context.read_only)
+            || self.viewer.training_unlocked()
             || self
                 .project
                 .as_ref()
