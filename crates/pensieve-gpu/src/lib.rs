@@ -32,7 +32,8 @@ pub use color_select::{
 };
 pub use layout::GaussianLayout;
 pub use ledger::{
-    Allocation, AllocationLedger, Budget, BudgetError, OverBudget, Reservation, Snapshot,
+    Allocation, AllocationBreakdown, AllocationKind, AllocationLedger, Budget, BudgetError,
+    OverBudget, Reservation, Snapshot,
 };
 pub use managed::{AllocationError, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
 pub use opacity_select::{OpacityReplay, OpacitySelectError, OpacitySelectQuery, OpacitySelection};

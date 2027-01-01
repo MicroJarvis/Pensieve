@@ -62,7 +62,11 @@ fn counts() -> [usize; 3] {
 fn small_limit() {
     // GPU and CubeCL registration are singletons. Never reset either for a test.
     let Ok(value) = std::env::var("PENSIEVE_TEST_LIMIT") else {
-        for limit in [63, 64, 65] {
+        // 63 bytes is rejected before device construction because the fixed
+        // startup charge is 64 bytes. Probe the two admissible boundaries in
+        // a fresh child process.
+        assert!(Budget::Custom(63).validate().is_err());
+        for limit in [64, 65] {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "allocation::small_limit", "--nocapture"])
                 .env("PENSIEVE_TEST_LIMIT", limit.to_string())

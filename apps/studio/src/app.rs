@@ -1223,6 +1223,9 @@ impl Studio {
                 }
                 Some(Err(e)) => {
                     self.loading_reimport = None;
+                    if matches!(e, pensieve_application::loading::LoadError::Budget { .. }) {
+                        self.shell.warning = Some("loading.budget_recovery");
+                    }
                     Err(e.to_string())
                 }
             };

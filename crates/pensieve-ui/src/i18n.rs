@@ -495,6 +495,32 @@ entries![
     ("top.vram_budget_started", "预算已更新", "Budget updated"),
     ("top.vram_budget_current", "当前预算", "Current budget"),
     ("top.vram_custom_bytes", "自定义（字节）", "Custom (bytes)"),
+    ("top.vram_breakdown", "显存分项", "Allocation breakdown"),
+    ("top.vram_gpu_active", "GPU 活跃", "GPU active"),
+    ("top.vram_gpu_reserved", "GPU 预留", "GPU reserved"),
+    ("top.vram_host_active", "主机活跃", "Host active"),
+    ("top.vram_host_reserved", "主机预留", "Host reserved"),
+    ("top.vram_other", "其他 / 总计", "Other / total"),
+    (
+        "top.vram_reclaim",
+        "释放可回收显存与缓存",
+        "Release reclaimable memory and caches"
+    ),
+    (
+        "top.vram_reclaim_disabled",
+        "当前没有可安全回收的显存",
+        "No memory can be safely reclaimed"
+    ),
+    (
+        "top.vram_reclaimed",
+        "已释放可回收显存与缓存",
+        "Reclaimable memory and caches released"
+    ),
+    (
+        "top.vram_reclaim_none",
+        "没有可安全回收的显存",
+        "No memory could be safely reclaimed"
+    ),
     (
         "top.vram_budget_invalid",
         "预算必须是正整数（字节）",
@@ -640,6 +666,11 @@ entries![
     ("loading.cancelling", "正在安全取消…", "Cancelling safely…"),
     ("loading.cancel", "取消", "Cancel"),
     ("loading.completed", "加载完成", "Import complete"),
+    (
+        "loading.budget_recovery",
+        "预算不足：先释放可回收显存或升档，再点击重新打开重试。CPU 阶段拒绝不会增加显存占用。",
+        "Budget is insufficient. Release reclaimable memory or raise the tier, then use Reopen to retry. A CPU-stage rejection does not increase VRAM usage."
+    ),
     ("state.no_project", "尚未打开工程", "No project open"),
     ("state.empty_scene", "场景为空", "Scene is empty"),
     (

@@ -1,4 +1,4 @@
-use crate::{Allocation, Gpu, OverBudget};
+use crate::{Allocation, AllocationKind, Gpu, OverBudget};
 use wgpu::{Buffer, BufferDescriptor, ErrorFilter, Texture, TextureDescriptor};
 
 #[derive(Debug)]
@@ -52,9 +52,19 @@ impl Gpu {
         destroy: fn(&T),
         create: impl FnOnce(&wgpu::Device) -> T,
     ) -> Result<Managed<T>, AllocationError> {
+        self.create_kind(AllocationKind::Unknown, bytes, destroy, create)
+    }
+
+    fn create_kind<T>(
+        &self,
+        kind: AllocationKind,
+        bytes: u64,
+        destroy: fn(&T),
+        create: impl FnOnce(&wgpu::Device) -> T,
+    ) -> Result<Managed<T>, AllocationError> {
         let pending = self
             .ledger()
-            .reserve(bytes)
+            .reserve_kind(kind, bytes)
             .map_err(AllocationError::Budget)?;
         Self::create_reserved(self.handles(), pending, destroy, create)
     }
@@ -141,8 +151,11 @@ impl Gpu {
             usage,
             view_formats: &[],
         };
-        self.create(bytes, Texture::destroy, |device| {
-            device.create_texture(&desc)
-        })
+        self.create_kind(
+            AllocationKind::Textures,
+            bytes,
+            Texture::destroy,
+            |device| device.create_texture(&desc),
+        )
     }
 }

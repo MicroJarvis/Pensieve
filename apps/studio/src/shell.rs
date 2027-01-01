@@ -167,6 +167,7 @@ pub(super) struct Shell {
     pub(super) popup_buttons: Vec<egui::PointerButton>,
     pub(super) vram: pensieve_ui::budget::CapsuleState,
     pub(super) budget_request: Option<Budget>,
+    pub(super) vram_released_bytes: Option<u64>,
     pub(super) rename: Option<(pensieve_application::viewer::SceneNodeId, String)>,
 }
 
@@ -1002,6 +1003,65 @@ impl Studio {
             self.shell
                 .vram
                 .show_with_language(ui, telemetry, compact, self.preferences.language);
+            if self.shell.vram.take_reclaim_request() {
+                let before = self
+                    .viewer
+                    .gpu()
+                    .ledger()
+                    .snapshot()
+                    .active
+                    .saturating_add(self.viewer.gpu().ledger().snapshot().reserved);
+                let host_before = self
+                    .viewer
+                    .gpu()
+                    .asset_store()
+                    .cpu_ledger()
+                    .snapshot()
+                    .active
+                    .saturating_add(
+                        self.viewer
+                            .gpu()
+                            .asset_store()
+                            .cpu_ledger()
+                            .snapshot()
+                            .reserved,
+                    );
+                let released = self.viewer.gpu().collect_reclaimable();
+                let after = self
+                    .viewer
+                    .gpu()
+                    .ledger()
+                    .snapshot()
+                    .active
+                    .saturating_add(self.viewer.gpu().ledger().snapshot().reserved);
+                let host_after = self
+                    .viewer
+                    .gpu()
+                    .asset_store()
+                    .cpu_ledger()
+                    .snapshot()
+                    .active
+                    .saturating_add(
+                        self.viewer
+                            .gpu()
+                            .asset_store()
+                            .cpu_ledger()
+                            .snapshot()
+                            .reserved,
+                    );
+                self.shell.vram_released_bytes = Some(
+                    before
+                        .saturating_sub(after)
+                        .saturating_add(host_before.saturating_sub(host_after)),
+                );
+                self.telemetry.invalidate();
+                self.shell.warning = Some(if released > 0 {
+                    "top.vram_reclaimed"
+                } else {
+                    "top.vram_reclaim_none"
+                });
+                ui.ctx().request_repaint();
+            }
             if let Some(request) = self.shell.vram.take_budget_request() {
                 self.shell.budget_request = Some(request);
                 ui.ctx().request_repaint();
@@ -1817,8 +1877,14 @@ impl Studio {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(self.tr(reason));
+                            if reason == "top.vram_reclaimed"
+                                && let Some(bytes) = self.shell.vram_released_bytes
+                            {
+                                ui.monospace(format!("{bytes} B"));
+                            }
                             if ui.button(self.tr("action.close")).clicked() {
                                 self.shell.warning = None;
+                                self.shell.vram_released_bytes = None;
                             }
                         });
                     });

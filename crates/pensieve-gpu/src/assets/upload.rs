@@ -4,7 +4,7 @@ use super::{
     Storage, Table,
 };
 use super::{AssetPin, Holder};
-use crate::{Allocation, AllocationError, Handles, Reservation};
+use crate::{Allocation, AllocationError, AllocationKind, Handles, Reservation};
 use pensieve_engine::PackedGaussians;
 use pensieve_scene::{AssetPoints, EditMasks, MergeMap, PointError};
 use std::sync::{
@@ -121,7 +121,10 @@ impl AssetStore {
         let order_bytes = if self.factory.is_some() { n * 4 } else { 0 };
         let host = self
             .host
-            .reserve(size + 64 * n + 8 * n.div_ceil(32) + order_bytes)
+            .reserve_kind(
+                AllocationKind::Parameters,
+                size + 64 * n + 8 * n.div_ceil(32) + order_bytes,
+            )
             .map_err(AssetError::HostBudget)?;
         let mut reservation = Gpu::global_ledger()
             .unwrap()

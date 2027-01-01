@@ -320,6 +320,7 @@ pub struct CapsuleState {
     custom_input: String,
     custom_input_budget: Option<u64>,
     budget_error: Option<&'static str>,
+    reclaim_requested: bool,
 }
 
 impl CapsuleState {
@@ -420,6 +421,10 @@ impl CapsuleState {
 
     pub fn take_budget_error(&mut self) -> Option<&'static str> {
         self.budget_error.take()
+    }
+
+    pub fn take_reclaim_request(&mut self) -> bool {
+        std::mem::take(&mut self.reclaim_requested)
     }
 
     pub fn restore_budget_input(&mut self, budget: Budget) {
@@ -527,6 +532,30 @@ impl CapsuleState {
                             );
                             ui.separator();
                             ui.strong(
+                                i18n::text("top.vram_breakdown", language)
+                                    .unwrap_or("Allocation breakdown"),
+                            );
+                            show_breakdown(ui, telemetry, language);
+                            let reclaimable = used_bytes(telemetry.host)
+                                .unwrap_or_default()
+                                .saturating_add(used_bytes(telemetry.gpu).unwrap_or_default());
+                            let reclaim = ui
+                                .add_enabled(
+                                    reclaimable > 0,
+                                    egui::Button::new(
+                                        i18n::text("top.vram_reclaim", language)
+                                            .unwrap_or("Release reclaimable memory"),
+                                    ),
+                                )
+                                .on_disabled_hover_text(
+                                    i18n::text("top.vram_reclaim_disabled", language)
+                                        .unwrap_or("No reclaimable memory"),
+                                );
+                            if reclaim.clicked() {
+                                self.reclaim_requested = true;
+                            }
+                            ui.separator();
+                            ui.strong(
                                 i18n::text("top.vram_budget", language).unwrap_or("VRAM budget"),
                             );
                             ui.horizontal_wrapped(|ui| {
@@ -617,6 +646,45 @@ fn show_channel(ui: &mut Ui, label: &str, channel: ChannelReading) {
             ui.colored_label(theme::MUTED, format!("-- / {}", format_quota(budget_bytes)));
         }
     }
+}
+
+fn show_breakdown(ui: &mut Ui, telemetry: TelemetryReadout, language: Language) {
+    let labels = [
+        (
+            i18n::text("top.vram_gpu_active", language).unwrap_or("GPU active"),
+            telemetry.gpu.reading().map(|r| r.active_bytes),
+        ),
+        (
+            i18n::text("top.vram_gpu_reserved", language).unwrap_or("GPU reserved"),
+            telemetry.gpu.reading().map(|r| r.reserved_bytes),
+        ),
+        (
+            i18n::text("top.vram_host_active", language).unwrap_or("Host active"),
+            telemetry.host.reading().map(|r| r.active_bytes),
+        ),
+        (
+            i18n::text("top.vram_host_reserved", language).unwrap_or("Host reserved"),
+            telemetry.host.reading().map(|r| r.reserved_bytes),
+        ),
+    ];
+    for (label, value) in labels {
+        match value {
+            Some(value) => ui.monospace(format!("{label} {value} B")),
+            None => ui.monospace(format!("{label} --")),
+        };
+    }
+    let total = used_bytes(telemetry.gpu).zip(used_bytes(telemetry.host));
+    match total {
+        Some((gpu, host)) => ui.monospace(format!(
+            "{} {} B",
+            i18n::text("top.vram_other", language).unwrap_or("Other / total"),
+            gpu.saturating_add(host)
+        )),
+        None => ui.monospace(format!(
+            "{} --",
+            i18n::text("top.vram_other", language).unwrap_or("Other / total")
+        )),
+    };
 }
 
 pub fn budget_name(budget: Budget) -> &'static str {

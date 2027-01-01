@@ -389,6 +389,22 @@ impl Gpu {
         before - table.len()
     }
 
+    /// Shared-owner variant used by the Studio action bar.  It only retires
+    /// assets that have no scene edge, history/lineage pin, or in-flight GPU
+    /// submission.  The method deliberately takes `&self` so the UI can call
+    /// it through the viewer's shared GPU capability.
+    pub fn collect_reclaimable(&self) -> usize {
+        let mut table = self.assets.parameters.lock().unwrap();
+        let before = table.len();
+        table.retain(|&id, p| {
+            if !p.retiring && p.holders().total() == 0 && self.assets.references(id) == 0 {
+                p.retiring = true;
+            }
+            !p.retiring || p.pending() != 0
+        });
+        before - table.len()
+    }
+
     /// Admit a complete project atomically, including existing runs and instances.
     pub fn add_scene(&mut self, project: Project) -> Result<(), AssetError> {
         let id = project.scene_id();
