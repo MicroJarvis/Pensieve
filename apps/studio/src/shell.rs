@@ -1004,6 +1004,7 @@ impl Studio {
                 .show_with_language(ui, telemetry, compact, self.preferences.language);
             if let Some(request) = self.shell.vram.take_budget_request() {
                 self.shell.budget_request = Some(request);
+                ui.ctx().request_repaint();
             }
             if self.path.is_some()
                 && !self.scene_read_only()
@@ -1913,6 +1914,8 @@ mod r2_vram_tests {
         let mut native = Native::new(owner, state.renderer.clone(), studio);
         native.app.input.as_mut().unwrap().set_fly(true);
         native.app.shell.vram.open = true;
+        // Match the real foreground Area geometry so dispatcher hit testing
+        // sees the same popup rectangle that egui owns.
         native.app.shell.vram.capsule_rect =
             Some(Rect::from_min_size(Pos2::new(700., 16.), vec2(168., 28.)));
         native.app.shell.vram.popup_rect =

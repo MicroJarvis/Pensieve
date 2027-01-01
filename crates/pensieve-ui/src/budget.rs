@@ -318,6 +318,7 @@ pub struct CapsuleState {
     toggle_requested: bool,
     budget_requested: Option<Budget>,
     custom_input: String,
+    custom_input_budget: Option<u64>,
     budget_error: Option<&'static str>,
 }
 
@@ -423,6 +424,7 @@ impl CapsuleState {
 
     pub fn restore_budget_input(&mut self, budget: Budget) {
         self.custom_input = budget.bytes().to_string();
+        self.custom_input_budget = Some(budget.bytes());
     }
 
     pub fn show(&mut self, ui: &mut Ui, telemetry: TelemetryReadout, compact: bool) -> Response {
@@ -556,11 +558,16 @@ impl CapsuleState {
                                     i18n::text("top.vram_custom_bytes", language)
                                         .unwrap_or("Custom (bytes)"),
                                 );
-                                if self.custom_input.is_empty() {
-                                    self.custom_input = telemetry.gpu.budget_bytes().to_string();
+                                let budget_bytes = telemetry.gpu.budget_bytes();
+                                let edit_id = ui.make_persistent_id("studio.vram.custom_budget");
+                                let focused = ui.memory(|memory| memory.has_focus(edit_id));
+                                if !focused && self.custom_input_budget != Some(budget_bytes) {
+                                    self.custom_input = budget_bytes.to_string();
+                                    self.custom_input_budget = Some(budget_bytes);
                                 }
                                 let edit = ui.add(
                                     egui::TextEdit::singleline(&mut self.custom_input)
+                                        .id(edit_id)
                                         .desired_width(130.),
                                 );
                                 if edit.lost_focus()

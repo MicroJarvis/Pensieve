@@ -894,10 +894,10 @@ impl Hud {
             let badge = [
                 badge,
                 self.telemetry_rect
-                    .map(|rect| rect.translate(Vec2::new(rect.width() + 8., 0.)))
+                    .map(|rect| badge.translate(Vec2::new(rect.right() + 8. - badge.left(), 0.)))
                     .unwrap_or(badge),
                 self.telemetry_rect
-                    .map(|rect| rect.translate(Vec2::new(0., -32.)))
+                    .map(|rect| badge.translate(Vec2::new(0., rect.top() - 8. - badge.bottom())))
                     .unwrap_or(badge),
             ]
             .into_iter()

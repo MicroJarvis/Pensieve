@@ -1817,6 +1817,7 @@ impl eframe::App for Studio {
         let floating_events = take_floating_events(input, self.loading_card);
         let scene_events = take_floating_events(input, self.shell.scene_rect);
         self.guard_docks(ctx, input);
+        let vram_events = take_floating_events(input, self.shell.vram.popup_rect);
         let hud_events = if allow_hud {
             take_hud_events(input, &self.hud)
         } else {
@@ -1948,6 +1949,7 @@ impl eframe::App for Studio {
                     });
                 }
                 dispatch.raw_input_hook(ctx, input);
+                restore_floating_events(input, vram_events);
                 dispatch.layers.retain(|l| l.id != layer);
                 let camera_commands = dispatch.take_camera_commands();
                 for (command, from, target) in camera_commands {
@@ -1996,6 +1998,7 @@ impl eframe::App for Studio {
         } else {
             self.controls.capture(input);
         }
+        restore_floating_events(input, vram_events);
         restore_floating_events(input, scene_events);
         restore_floating_events(input, popup_events);
         restore_floating_events(input, floating_events);
