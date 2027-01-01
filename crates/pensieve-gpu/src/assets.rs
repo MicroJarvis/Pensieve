@@ -22,6 +22,7 @@ pub enum AssetError {
     Map(wgpu::MapRangeError),
     Upload(String),
     HostBudget(crate::OverBudget),
+    PointBudget(crate::BudgetError),
     Points(pensieve_scene::PointError),
     DuplicateScene(SceneId),
     MissingScene(SceneId),

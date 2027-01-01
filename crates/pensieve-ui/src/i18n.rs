@@ -481,10 +481,29 @@ entries![
     ("top.vram_unavailable", "不可用", "Unavailable"),
     ("top.vram_gpu", "GPU", "GPU"),
     ("top.vram_host", "主机", "Host"),
+    ("top.vram_budget", "显存预算", "VRAM budget"),
     (
-        "top.vram_reserved_b5b6",
-        "B5/B6 数据位预留",
-        "B5/B6 data slots reserved"
+        "top.vram_budget_failed",
+        "无法应用显存预算",
+        "Could not apply VRAM budget"
+    ),
+    (
+        "top.vram_budget_in_use",
+        "当前占用高于目标预算",
+        "Current usage exceeds the target budget"
+    ),
+    ("top.vram_budget_started", "预算已更新", "Budget updated"),
+    ("top.vram_budget_current", "当前预算", "Current budget"),
+    ("top.vram_custom_bytes", "自定义（字节）", "Custom (bytes)"),
+    (
+        "top.vram_budget_invalid",
+        "预算必须是正整数（字节）",
+        "Budget must be a positive integer in bytes"
+    ),
+    (
+        "top.vram_budget_startup",
+        "预算低于启动固定开销",
+        "Budget is below fixed startup overhead"
     ),
     (
         "export.contract_notice",
@@ -756,6 +775,14 @@ entries![
     ("numeric.copy_current", "复制当前值", "Copy current value"),
     ("numeric.copy_xyz", "复制 XYZ", "Copy XYZ"),
     ("numeric.paste_triple", "粘贴三元组", "Paste XYZ tuple"),
+    ("hud.overlays", "叠层 ▾", "Overlays ▾"),
+    ("hud.grid", "地平面网格", "Ground grid"),
+    ("hud.backdrop", "底色", "Backdrop"),
+    ("hud.charcoal", "炭黑", "Charcoal"),
+    ("hud.dark", "极暗", "Dark"),
+    ("hud.gray", "中灰", "Gray"),
+    ("hud.checker", "棋盘格", "Checker"),
+    ("hud.inspect_view", "浏览视图", "Inspect view"),
     ("hud.focus", "聚焦  F", "Focus  F"),
     ("hud.reset", "复位  Home", "Reset  Home"),
     ("hud.front", "前视", "Front"),

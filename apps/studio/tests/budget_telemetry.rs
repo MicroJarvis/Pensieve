@@ -220,7 +220,7 @@ fn closed_popup_does_not_consume_escape() {
 }
 
 #[test]
-fn popup_internal_pointer_is_consumed_and_capsule_toggle_is_queued() {
+fn popup_internal_pointer_is_forwarded_and_capsule_toggle_is_queued() {
     let mut state = CapsuleState::default();
     state.open = true;
     state.capsule_rect = Some(Rect::from_min_size(
@@ -249,7 +249,7 @@ fn popup_internal_pointer_is_consumed_and_capsule_toggle_is_queued() {
     ];
     state.consume_dismissals(&mut popup_events);
     assert!(state.open);
-    assert!(popup_events.is_empty());
+    assert_eq!(popup_events.len(), 3);
 
     let capsule_pos = Pos2::new(80., 30.);
     let mut capsule_events = vec![

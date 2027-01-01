@@ -3,6 +3,7 @@
 use super::{Studio, egui, egui_wgpu, photos};
 use super::{export, telemetry::TelemetryReadout};
 use egui::{Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui, vec2};
+use pensieve_gpu::Budget;
 use pensieve_studio::input::Action;
 use pensieve_ui::export::{self as wizard, Scope};
 use pensieve_ui::{
@@ -164,7 +165,8 @@ pub(super) struct Shell {
     overlay: Option<Rect>,
     pub(super) scene_rect: Option<Rect>,
     pub(super) popup_buttons: Vec<egui::PointerButton>,
-    vram: pensieve_ui::budget::CapsuleState,
+    pub(super) vram: pensieve_ui::budget::CapsuleState,
+    pub(super) budget_request: Option<Budget>,
     pub(super) rename: Option<(pensieve_application::viewer::SceneNodeId, String)>,
 }
 
@@ -531,7 +533,10 @@ impl Studio {
                     Play if self.shell.mode == Mode::Animate => {
                         self.shell.playing = !self.shell.playing
                     }
-                    Grid => self.guides = !self.guides,
+                    Grid => self.update_overlays(pensieve_ui::hud::Overlays {
+                        grid: !self.preferences.overlays.grid,
+                        ..self.preferences.overlays
+                    }),
                     _ => {}
                 }
                 return;
@@ -1002,7 +1007,13 @@ impl Studio {
             }
             ui.add_enabled_ui(loaded, |ui| self.side_toggle(ui, Side::Right, compact));
             ui.add_space(4.);
-            self.shell.vram.show(ui, telemetry, compact);
+            self.shell
+                .vram
+                .show_with_language(ui, telemetry, compact, self.preferences.language);
+            if let Some(request) = self.shell.vram.take_budget_request() {
+                self.shell.budget_request = Some(request);
+                ui.ctx().request_repaint();
+            }
             if self.path.is_some()
                 && !self.scene_read_only()
                 && !self.shell.busy
@@ -1140,8 +1151,6 @@ impl Studio {
                 {
                     self.scene_error(error);
                 }
-                let axes = self.tr("menu.axes");
-                ui.checkbox(&mut self.guides, axes);
                 if let Some(asset) = self.viewer.selected_asset() {
                     ui.strong(asset.name);
                     for (key, arg, value) in [
@@ -1751,6 +1760,7 @@ impl Studio {
         {
             self.invoke_shell(id);
         }
+        self.apply_budget_request(ui.ctx());
         let telemetry = self.telemetry.sample();
         chrome::bar(ui, true, |ui| self.top(ui, width, telemetry));
         chrome::bar(ui, false, |ui| self.bottom(ui, width));
@@ -1909,6 +1919,8 @@ mod r2_vram_tests {
         let mut native = Native::new(owner, state.renderer.clone(), studio);
         native.app.input.as_mut().unwrap().set_fly(true);
         native.app.shell.vram.open = true;
+        // Match the real foreground Area geometry so dispatcher hit testing
+        // sees the same popup rectangle that egui owns.
         native.app.shell.vram.capsule_rect =
             Some(Rect::from_min_size(Pos2::new(700., 16.), vec2(168., 28.)));
         native.app.shell.vram.popup_rect =
@@ -1936,7 +1948,7 @@ mod r2_vram_tests {
             ..Default::default()
         };
         native.raw_input_hook(&ctx, &mut raw);
-        assert!(raw.events.is_empty());
+        assert_eq!(raw.events.len(), 3);
         assert!(native.app.input.as_ref().unwrap().flying());
         assert!(native.app.shell.vram.open);
 
