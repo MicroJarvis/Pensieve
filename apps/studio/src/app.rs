@@ -479,7 +479,6 @@ impl Studio {
                     model.enabled = editor.modifiers.stack_enabled();
                     model.stack_version = editor.modifiers.stack_version();
                     model.modifiers = editor.modifiers.nodes().to_vec();
-                    model.selected = editor.selected.clone();
                     model.mode = editor.application_mode;
                 }
                 node.kind = Kind::Instance(model);
@@ -767,6 +766,8 @@ pub(crate) struct Studio {
         pensieve_application::viewer::SceneNodeId,
         pensieve_ui::selection::ClickViewport,
     >,
+    pending_selection_restore:
+        std::collections::BTreeSet<pensieve_application::viewer::SceneNodeId>,
     shell: shell::Shell,
     targets: targets::Targets,
     telemetry: telemetry::TelemetrySampler,
@@ -910,6 +911,7 @@ impl Studio {
             budget_recovery: None,
             selecting: false,
             selections: Default::default(),
+            pending_selection_restore: Default::default(),
             shell: Default::default(),
             targets: Default::default(),
             telemetry,
@@ -1084,6 +1086,34 @@ impl Studio {
             .unwrap_or_default();
         if current != ids {
             let _ = bridge.document.select(node.0, ids);
+        }
+    }
+
+    fn apply_pending_selection_restore(&mut self, node: pensieve_application::viewer::SceneNodeId) {
+        if !self.pending_selection_restore.contains(&node) {
+            return;
+        }
+        let Some(ids) = self
+            .editor_document
+            .as_ref()
+            .and_then(|document| document.document.live().editor(node.0).ok())
+            .map(|state| state.selected.clone())
+        else {
+            self.pending_selection_restore.remove(&node);
+            return;
+        };
+        let Some(selection) = self.selections.get_mut(&node) else {
+            return;
+        };
+        match selection.restore_ids_if_ready(self.viewer.gpu(), node, &ids) {
+            Ok(true) => {
+                self.pending_selection_restore.remove(&node);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.pending_selection_restore.remove(&node);
+                self.error = Some(error.to_string());
+            }
         }
     }
 
@@ -3382,13 +3412,56 @@ impl Studio {
                         .then_some(row.id)
                 })
                 .collect::<Vec<_>>();
-            let request_result = self
-                .refresh_evaluated_instances(nodes.iter().copied())
-                .and_then(|()| {
-                    self.viewer
-                        .scene_request_with_evaluated_map_strict(size, &self.evaluated_instances)
-                        .map_err(|error| error.to_string())
-                });
+            let local_tool = editing.is_some_and(|_| {
+                let tool = &self.selections[&node];
+                !(tool.uses_scene_click()
+                    || (tool.uses_scene_area()
+                        && self.input.as_ref().is_some_and(|dispatch| {
+                            dispatch.projection() == pensieve_viewport::ProjectionMode::Orthographic
+                        })))
+            });
+            let request_result =
+                if local_tool {
+                    Ok(self.viewer.request(size))
+                } else {
+                    self.refresh_evaluated_instances(nodes.iter().copied())
+                        .and_then(|()| {
+                            if editing.is_some() && nodes.len() <= 1 {
+                                Ok(self.viewer.viewport_request(size))
+                            } else if nodes.len() > 1 {
+                                self.viewer
+                                    .scene_request_with_evaluated_map_strict(
+                                        size,
+                                        &self.evaluated_instances,
+                                    )
+                                    .map_err(|error| error.to_string())
+                            } else if let Some(only) = nodes.first().copied() {
+                                let target = self
+                                    .viewer
+                                    .target(only)
+                                    .map_err(|error| error.to_string())?;
+                                let evaluated =
+                                    self.evaluated_instances.get(&only).cloned().ok_or_else(
+                                        || format!("missing evaluated scene for node {}", only.0),
+                                    )?;
+                                self.viewer
+                                    .request_with_evaluated_for_version(
+                                        size,
+                                        only,
+                                        target.expected,
+                                        evaluated,
+                                    )
+                                    .map_err(|error| error.to_string())
+                            } else {
+                                self.viewer
+                                    .scene_request_with_evaluated_map_strict(
+                                        size,
+                                        &self.evaluated_instances,
+                                    )
+                                    .map_err(|error| error.to_string())
+                            }
+                        })
+                };
             let request = match request_result {
                 Ok(Some(request)) => request,
                 Ok(None) => {
@@ -3504,10 +3577,11 @@ impl Studio {
                 self.viewport
                     .update(&self.viewer, &self.brush, request.clone())
             };
-            if editing.is_some()
-                && let Some(selection) = self.selections.get(&node)
-            {
-                self.sync_editor_selection(node, selection.selected_ids(node));
+            if editing.is_some() {
+                self.apply_pending_selection_restore(node);
+                if let Some(selection) = self.selections.get(&node) {
+                    self.sync_editor_selection(node, selection.selected_ids(node));
+                }
             }
             let (frame, displayed) = match sample {
                 Ok(Some(sample)) => {

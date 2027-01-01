@@ -268,6 +268,8 @@ fn editor_viewport_bridge_studio_metal_edit_history() {
             desktop.draw(vec![]);
         }
 
+        desktop.native.app.mark_scene_saved();
+        assert!(!desktop.native.app.exit_dirty());
         let clean_dirty = desktop.native.app.exit_dirty();
         desktop.press(Key::Q, false);
         for _ in 0..30 {
@@ -305,7 +307,7 @@ fn editor_viewport_bridge_studio_metal_edit_history() {
         }
         let preview = desktop.native.app.viewer.preview().unwrap();
         assert_eq!(desktop.native.app.editor_selection_count(preview), 1);
-        assert_eq!(desktop.native.app.exit_dirty(), clean_dirty);
+        assert!(!desktop.native.app.exit_dirty());
         desktop.press(Key::E, false);
         for _ in 0..4 {
             desktop.draw(vec![]);

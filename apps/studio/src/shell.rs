@@ -542,10 +542,20 @@ impl Studio {
             };
             if !current {
                 selection.suspend();
+                self.pending_selection_restore.remove(&node);
                 continue;
             }
-            if let Err(error) = selection.restore_ids_if_ready(self.viewer.gpu(), node, &ids) {
-                self.error = Some(error.to_string());
+            match selection.restore_ids_if_ready(self.viewer.gpu(), node, &ids) {
+                Ok(true) => {
+                    self.pending_selection_restore.remove(&node);
+                }
+                Ok(false) => {
+                    self.pending_selection_restore.insert(node);
+                }
+                Err(error) => {
+                    self.pending_selection_restore.remove(&node);
+                    self.error = Some(error.to_string());
+                }
             }
         }
     }
