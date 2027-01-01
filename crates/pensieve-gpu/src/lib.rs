@@ -32,8 +32,8 @@ pub use color_select::{
 };
 pub use layout::GaussianLayout;
 pub use ledger::{
-    Allocation, AllocationBreakdown, AllocationKind, AllocationLedger, Budget, BudgetError,
-    OverBudget, Reservation, Snapshot,
+    Allocation, AllocationBreakdown, AllocationFault, AllocationKind, AllocationLedger, Budget,
+    BudgetError, OverBudget, Reservation, ReservationError, Snapshot,
 };
 pub use managed::{AllocationError, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
 pub use opacity_select::{OpacityReplay, OpacitySelectError, OpacitySelectQuery, OpacitySelection};
@@ -304,6 +304,13 @@ impl Gpu {
 
     pub fn ledger(&self) -> &AllocationLedger {
         Self::global_ledger().expect("registered GPU")
+    }
+
+    /// Queue one synthetic allocation or device-lost error for a release
+    /// regression. The next matching managed creation still reserves first,
+    /// then drops the pending charge atomically when the fault is observed.
+    pub fn inject_next_fault(&self, kind: AllocationKind, fault: AllocationFault) {
+        self.ledger().inject_next_fault(kind, fault);
     }
 
     pub fn global_ledger() -> Option<&'static AllocationLedger> {

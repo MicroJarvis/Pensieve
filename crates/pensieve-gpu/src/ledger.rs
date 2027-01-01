@@ -148,6 +148,15 @@ pub enum AllocationKind {
     Unknown,
 }
 
+/// Synthetic failures used by the release regression matrix. Production
+/// callers can leave the queue empty, while tests can exercise the same
+/// reservation boundary as a real allocation or device error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AllocationFault {
+    Allocation,
+    DeviceLost,
+}
+
 impl AllocationKind {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -299,6 +308,7 @@ struct Account {
     points: u64,
     breakdown: AllocationBreakdown,
     observed_platform_bytes: Option<u64>,
+    faults: Vec<(AllocationKind, AllocationFault)>,
 }
 
 impl AllocationLedger {
@@ -354,13 +364,30 @@ impl AllocationLedger {
         })
     }
 
+    /// Queue one synthetic failure for a specific allocation class. The
+    /// reservation is still taken first and is rolled back when the managed
+    /// creation observes the failure. This hook is intentionally one-shot.
+    pub fn inject_next_fault(&self, kind: AllocationKind, fault: AllocationFault) {
+        self.state.lock().unwrap().faults.push((kind, fault));
+    }
+
+    pub(crate) fn take_fault(&self, kind: AllocationKind) -> Option<AllocationFault> {
+        let mut account = self.state.lock().unwrap();
+        let index = account
+            .faults
+            .iter()
+            .position(|(candidate, _)| *candidate == kind)?;
+        Some(account.faults.remove(index).1)
+    }
+
     pub fn change_budget(&self, budget: Budget) -> Result<(), BudgetError> {
         budget.validate()?;
         let mut account = self.state.lock().unwrap();
         let bytes = account
             .snapshot
             .active
-            .saturating_add(account.snapshot.reserved);
+            .checked_add(account.snapshot.reserved)
+            .ok_or(BudgetError::InUse { bytes: u64::MAX })?;
         if bytes > budget.bytes() {
             return Err(BudgetError::InUse { bytes });
         }
@@ -420,9 +447,17 @@ impl AllocationLedger {
     ) -> Result<Reservation, OverBudget> {
         let limit = account.budget.bytes();
         let state = &mut account.snapshot;
-        let available = limit
-            .saturating_sub(state.active)
-            .saturating_sub(state.reserved);
+        // The ledger is the admission boundary. Treat an already-corrupt
+        // counter as exhausted instead of allowing saturating arithmetic to
+        // turn it into a second admission window.
+        let Some(used) = state.active.checked_add(state.reserved) else {
+            return Err(OverBudget {
+                requested: bytes,
+                available: 0,
+                limit,
+            });
+        };
+        let available = limit.saturating_sub(used);
         if bytes > available {
             return Err(OverBudget {
                 requested: bytes,
@@ -430,11 +465,27 @@ impl AllocationLedger {
                 limit,
             });
         }
-        account.points += points;
+        let Some(new_points) = account.points.checked_add(points) else {
+            return Err(OverBudget {
+                requested: bytes,
+                available: 0,
+                limit,
+            });
+        };
+        let Some(reserved) = state.reserved.checked_add(bytes) else {
+            return Err(OverBudget {
+                requested: bytes,
+                available: 0,
+                limit,
+            });
+        };
+        account.points = new_points;
         account.breakdown.add(kind, bytes);
-        state.reserved += bytes;
+        state.reserved = reserved;
         state.peak_reserved = state.peak_reserved.max(state.reserved);
-        state.peak_total = state.peak_total.max(state.active + state.reserved);
+        state.peak_total = state
+            .peak_total
+            .max(state.active.saturating_add(state.reserved));
         Ok(Reservation(Charge {
             ledger: self.clone(),
             bytes,
@@ -466,13 +517,22 @@ struct Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         let mut account = self.ledger.state.lock().unwrap();
-        account.points -= self.points;
+        account.points = account
+            .points
+            .checked_sub(self.points)
+            .expect("allocation point charge was released twice");
         account.breakdown.subtract(self.kind, self.bytes);
         let state = &mut account.snapshot;
         if self.active {
-            state.active -= self.bytes;
+            state.active = state
+                .active
+                .checked_sub(self.bytes)
+                .expect("active allocation was released twice");
         } else {
-            state.reserved -= self.bytes;
+            state.reserved = state
+                .reserved
+                .checked_sub(self.bytes)
+                .expect("reservation was released twice");
         }
     }
 }
@@ -488,39 +548,100 @@ pub struct Reservation(Charge);
 impl Reservation {
     /// Partition a single admission without opening a race for the remainder.
     pub fn split_off(&mut self, bytes: u64) -> Self {
-        self.split_off_kind(bytes, self.0.kind)
+        self.try_split_off(bytes)
+            .expect("reservation split exceeds the admitted bytes")
+    }
+
+    /// Fallible form of [`Self::split_off`]. It keeps the original reservation
+    /// untouched when the requested partition is larger than its remaining
+    /// bytes, so callers can recover without changing either ledger balance.
+    pub fn try_split_off(&mut self, bytes: u64) -> Result<Self, ReservationError> {
+        self.try_split_off_kind(bytes, self.0.kind)
     }
 
     /// Partition bytes into a separate business class without opening a new
     /// admission window. The default `split_off` keeps the source class.
     pub fn split_off_kind(&mut self, bytes: u64, kind: AllocationKind) -> Self {
+        self.try_split_off_kind(bytes, kind)
+            .expect("reservation split exceeds the admitted bytes")
+    }
+
+    /// Fallible form of [`Self::split_off_kind`].
+    pub fn try_split_off_kind(
+        &mut self,
+        bytes: u64,
+        kind: AllocationKind,
+    ) -> Result<Self, ReservationError> {
+        if bytes > self.0.bytes {
+            return Err(ReservationError::Exceeds {
+                requested: bytes,
+                available: self.0.bytes,
+            });
+        }
         {
             let mut account = self.0.ledger.state.lock().unwrap();
             account.breakdown.subtract(self.0.kind, bytes);
             account.breakdown.add(kind, bytes);
         }
         self.0.bytes -= bytes;
-        Self(Charge {
+        Ok(Self(Charge {
             ledger: self.0.ledger.clone(),
             bytes,
             points: 0, // staging bytes never own model capacity
             kind,
             active: false,
-        })
+        }))
+    }
+
+    pub(crate) fn kind(&self) -> AllocationKind {
+        self.0.kind
     }
 
     pub fn commit(self) -> Allocation {
         let mut charge = self.0;
         {
-            let state = &mut charge.ledger.state.lock().unwrap().snapshot;
-            state.reserved -= charge.bytes;
-            state.active += charge.bytes;
+            let mut account = charge.ledger.state.lock().unwrap();
+            let state = &mut account.snapshot;
+            let reserved = state
+                .reserved
+                .checked_sub(charge.bytes)
+                .expect("reservation was committed or released twice");
+            let active = state
+                .active
+                .checked_add(charge.bytes)
+                .expect("committed allocation exceeds ledger capacity");
+            state.reserved = reserved;
+            state.active = active;
             state.peak_active = state.peak_active.max(state.active);
+            state.peak_total = state
+                .peak_total
+                .max(state.active.saturating_add(state.reserved));
             charge.active = true;
         }
         Allocation { charge }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReservationError {
+    Exceeds { requested: u64, available: u64 },
+}
+
+impl std::fmt::Display for ReservationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exceeds {
+                requested,
+                available,
+            } => write!(
+                f,
+                "reservation split requested {requested} bytes, {available} remain"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReservationError {}
 
 /// Hold through the last use of the allocation. Drop releases it exactly once.
 /// ```compile_fail,E0382
@@ -542,7 +663,10 @@ impl Allocation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::Barrier, thread};
+    use std::{
+        sync::{Arc, Barrier, mpsc},
+        thread,
+    };
 
     #[test]
     fn quota_boundaries_and_shared_hot_switch() {
@@ -732,5 +856,120 @@ mod tests {
         ledger.record_platform_bytes(99);
         assert_eq!(ledger.platform_delta_bytes(), Some(76));
         drop(charges);
+    }
+
+    #[test]
+    fn last_capacity_is_single_winner_for_every_budget_tier() {
+        let budgets = [
+            Budget::Lite,
+            Budget::Standard,
+            Budget::Pro,
+            Budget::Custom(Budget::STARTUP_BYTES + 4096),
+        ];
+        for budget in budgets {
+            let ledger = AllocationLedger::new(budget);
+            let barrier = Arc::new(Barrier::new(32));
+            let winners = thread::scope(|scope| {
+                let workers: Vec<_> = (0..32)
+                    .map(|_| {
+                        let barrier = barrier.clone();
+                        let ledger = ledger.clone();
+                        scope.spawn(move || {
+                            barrier.wait();
+                            ledger
+                                .reserve_kind(AllocationKind::Reservation, budget.bytes())
+                                .ok()
+                        })
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .filter_map(|worker| worker.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(winners.len(), 1, "tier {budget} admitted more than once");
+            assert_eq!(ledger.snapshot().reserved, budget.bytes());
+            drop(winners);
+            assert_eq!(ledger.snapshot().reserved, 0);
+            assert_eq!(ledger.snapshot().active, 0);
+            assert_eq!(ledger.breakdown(), AllocationBreakdown::default());
+        }
+    }
+
+    #[test]
+    fn fault_cancel_and_delayed_release_leave_four_path_ledgers_clean() {
+        let kinds = [
+            AllocationKind::Sorting,
+            AllocationKind::Densification,
+            AllocationKind::SaveStaging,
+            AllocationKind::Textures,
+        ];
+        for budget in [
+            Budget::Lite,
+            Budget::Standard,
+            Budget::Pro,
+            Budget::Custom(Budget::STARTUP_BYTES + 4096),
+        ] {
+            for kind in kinds {
+                let ledger = AllocationLedger::new(budget);
+                ledger.inject_next_fault(kind, AllocationFault::Allocation);
+                let pending = ledger.reserve_kind(kind, 128).unwrap();
+                // The injected operation fails after admission. Dropping the
+                // pending transaction is the same rollback used by create.
+                assert_eq!(ledger.take_fault(kind), Some(AllocationFault::Allocation));
+                drop(pending);
+                assert_eq!(ledger.snapshot().reserved, 0);
+                assert_eq!(ledger.snapshot().active, 0);
+                assert_eq!(ledger.breakdown(), AllocationBreakdown::default());
+
+                let pending = ledger.reserve_kind(kind, 128).unwrap();
+                drop(pending); // cancellation before publication
+                assert_eq!(ledger.snapshot().reserved, 0);
+
+                let pending = ledger.reserve_kind(kind, 128).unwrap();
+                let live = pending.commit();
+                let gate = Arc::new(Barrier::new(2));
+                let (released, receive) = mpsc::channel();
+                thread::scope(|scope| {
+                    let gate_for_worker = gate.clone();
+                    scope.spawn(move || {
+                        // Keep the committed allocation alive across the
+                        // observation to model delayed GPU completion.
+                        released.send(()).unwrap();
+                        gate_for_worker.wait();
+                        drop(live);
+                    });
+                    receive.recv().unwrap();
+                    assert_eq!(ledger.snapshot().active, 128);
+                    gate.wait();
+                });
+                assert_eq!(ledger.snapshot().active, 0);
+                assert_eq!(ledger.snapshot().reserved, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_split_preserves_the_original_reservation() {
+        let ledger = AllocationLedger::new(Budget::Custom(512));
+        let mut source = ledger.reserve_kind(AllocationKind::Sorting, 128).unwrap();
+        assert!(matches!(
+            source.try_split_off_kind(129, AllocationKind::SaveStaging),
+            Err(ReservationError::Exceeds {
+                requested: 129,
+                available: 128,
+            })
+        ));
+        assert_eq!(ledger.snapshot().reserved, 128);
+        assert_eq!(ledger.breakdown().sorting, 128);
+        assert_eq!(ledger.breakdown().save_staging, 0);
+        let staging = source
+            .try_split_off_kind(32, AllocationKind::SaveStaging)
+            .unwrap();
+        assert_eq!(ledger.breakdown().sorting, 96);
+        assert_eq!(ledger.breakdown().save_staging, 32);
+        drop((source, staging));
+        assert_eq!(ledger.snapshot().reserved, 0);
+        assert_eq!(ledger.breakdown(), AllocationBreakdown::default());
     }
 }

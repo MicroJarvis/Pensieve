@@ -153,6 +153,12 @@ impl AssetStore {
         let order = host.split_off_kind(order_bytes, AllocationKind::Parameters);
         let scratch = Arc::new(reservation.split_off_kind(staging, AllocationKind::SaveStaging));
         let buffer = if let Some(factory) = &self.factory {
+            if let Some(fault) = Gpu::global_ledger()
+                .expect("registered GPU")
+                .take_fault(AllocationKind::Parameters)
+            {
+                return Err(AssetError::Allocation(AllocationError::Injected(fault)));
+            }
             Storage::Adapter {
                 data: factory(count, k)?,
                 bytes: size,

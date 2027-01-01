@@ -1,10 +1,11 @@
-use crate::{Allocation, AllocationKind, Gpu, OverBudget};
+use crate::{Allocation, AllocationFault, AllocationKind, Gpu, OverBudget};
 use wgpu::{Buffer, BufferDescriptor, ErrorFilter, Texture, TextureDescriptor};
 
 #[derive(Debug)]
 pub enum AllocationError {
     Budget(OverBudget),
     Overflow,
+    Injected(AllocationFault),
     Device(wgpu::Error),
 }
 
@@ -13,6 +14,7 @@ impl std::fmt::Display for AllocationError {
         match self {
             Self::Budget(e) => e.fmt(f),
             Self::Overflow => f.write_str("GPU size or allocation counter overflow"),
+            Self::Injected(fault) => write!(f, "injected GPU fault: {fault:?}"),
             Self::Device(e) => e.fmt(f),
         }
     }
@@ -75,6 +77,13 @@ impl Gpu {
         destroy: fn(&T),
         create: impl FnOnce(&wgpu::Device) -> T,
     ) -> Result<Managed<T>, AllocationError> {
+        let kind = pending.kind();
+        if let Some(fault) = Gpu::global_ledger()
+            .expect("registered GPU")
+            .take_fault(kind)
+        {
+            return Err(AllocationError::Injected(fault));
+        }
         let device = handles.device();
         // Native wgpu scopes are per thread. Invalid placeholder handles must
         // never escape or be committed as live allocations.

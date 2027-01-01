@@ -1,6 +1,6 @@
 //! One registered device per process. The fixture is one synthetic SH0 point.
 use super::*;
-use crate::{Budget, Source, label};
+use crate::{AllocationFault, AllocationKind, Budget, Source, label};
 use pensieve_scene::{LocalTransform, ObjectId};
 use std::{sync::mpsc, time::Duration};
 
@@ -261,6 +261,34 @@ fn shared_parameters_on_metal() {
     assert_eq!(handles.adapter().get_info().backend, wgpu::Backend::Metal);
     assert!(handles.current_allocated_size().is_some());
     let mut gpu = Gpu::register_with_budget(handles.clone(), Budget::Custom(4 * BYTES)).unwrap();
+    for (kind, fault) in [
+        (AllocationKind::Sorting, AllocationFault::Allocation),
+        (AllocationKind::Densification, AllocationFault::DeviceLost),
+        (AllocationKind::SaveStaging, AllocationFault::Allocation),
+        (AllocationKind::Textures, AllocationFault::DeviceLost),
+    ] {
+        gpu.inject_next_fault(kind, fault);
+        let result = gpu.create_buffer_kind(
+            kind,
+            &BufferDescriptor {
+                label: Some("fault matrix allocation"),
+                size: 4,
+                usage: BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(AllocationError::Injected(observed)) if observed == fault
+        ));
+        assert_eq!(
+            (
+                gpu.ledger().snapshot().reserved,
+                gpu.ledger().snapshot().active
+            ),
+            (0, 0)
+        );
+    }
     let shader = handles
         .device()
         .create_shader_module(wgpu::ShaderModuleDescriptor {
