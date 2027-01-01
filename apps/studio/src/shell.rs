@@ -522,18 +522,29 @@ impl Studio {
             .selections
             .keys()
             .filter_map(|node| {
-                document
-                    .document
-                    .live()
-                    .editor(node.0)
-                    .ok()
-                    .map(|state| (*node, state.selected.clone()))
+                document.document.live().editor(node.0).ok().map(|state| {
+                    let document_version = document.document.instance_version(node.0).ok();
+                    let selection_version = self
+                        .selections
+                        .get(node)
+                        .and_then(|selection| selection.source_version());
+                    (
+                        *node,
+                        state.selected.clone(),
+                        document_version == selection_version,
+                    )
+                })
             })
             .collect::<Vec<_>>();
-        for (node, ids) in ids {
-            if let Some(selection) = self.selections.get_mut(&node)
-                && let Err(error) = selection.restore_ids_if_ready(self.viewer.gpu(), node, &ids)
-            {
+        for (node, ids, current) in ids {
+            let Some(selection) = self.selections.get_mut(&node) else {
+                continue;
+            };
+            if !current {
+                selection.suspend();
+                continue;
+            }
+            if let Err(error) = selection.restore_ids_if_ready(self.viewer.gpu(), node, &ids) {
                 self.error = Some(error.to_string());
             }
         }
@@ -592,33 +603,33 @@ impl Studio {
             if self.scene_read_only() {
                 return;
             }
-            // Asset graph transactions remain on the single SceneBridge
-            // stream. Document edits and temporary point selections use the
-            // same dispatch boundary before the scene graph fallback.
+            // The editor document is the most recent authoritative stream for
+            // point selections and modifiers. Asset graph transactions are the
+            // fallback after editor and temporary selection history are empty.
             let asset_edit = self.scene_bridge.asset_history(command == Undo);
-            if !asset_edit {
-                let changed = if let Some(document) = &mut self.editor_document {
-                    if command == Undo {
-                        document.document.undo().map_err(|error| error.to_string())
-                    } else {
-                        document.document.redo().map_err(|error| error.to_string())
-                    }
+            let changed = if let Some(document) = &mut self.editor_document {
+                if command == Undo {
+                    document.document.undo().map_err(|error| error.to_string())
                 } else {
-                    Ok(false)
-                };
-                match changed {
-                    Ok(true) => {
-                        self.restore_document_selections();
-                        return;
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        self.error = Some(error);
-                        return;
-                    }
+                    document.document.redo().map_err(|error| error.to_string())
                 }
-                if let Some(node) = self.targets.active().or(self.viewer.preview()) {
-                    let changed = if let Some(selection) = self.selections.get_mut(&node) {
+            } else {
+                Ok(false)
+            };
+            match changed {
+                Ok(true) => {
+                    self.restore_document_selections();
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
+            if let Some(node) = self.targets.active().or(self.viewer.preview()) {
+                let changed = if self.editor_document.is_none() {
+                    if let Some(selection) = self.selections.get_mut(&node) {
                         if command == Undo {
                             selection.undo_selection(self.viewer.gpu(), node)
                         } else {
@@ -626,14 +637,16 @@ impl Studio {
                         }
                     } else {
                         Ok(false)
-                    };
-                    match changed {
-                        Ok(true) => return,
-                        Ok(false) => {}
-                        Err(error) => {
-                            self.error = Some(error.to_string());
-                            return;
-                        }
+                    }
+                } else {
+                    Ok(false)
+                };
+                match changed {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        return;
                     }
                 }
             }
@@ -647,6 +660,8 @@ impl Studio {
                     self.clear_asset_feedback();
                     self.targets = Default::default();
                     self.targets.adopt_viewer_selection(&self.viewer);
+                    self.clear_stale_point_selections();
+                    self.restore_document_selections();
                 }
                 Ok(false) => {}
                 Err(error) if asset_edit => {
@@ -724,6 +739,10 @@ impl Studio {
         };
         if next == self.shell.mode {
             return;
+        }
+        if self.shell.mode == Mode::Edit && next != Mode::Edit {
+            self.editor = None;
+            self.viewport.suspend();
         }
         self.suspend_selection();
         self.input.as_mut().unwrap().suspend();

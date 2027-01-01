@@ -220,3 +220,174 @@ fn editor_viewport_bridge_g3_modify_persists_and_rejects_old_point_version() {
         0
     );
 }
+
+#[cfg(target_os = "macos")]
+#[path = "../src/app.rs"]
+#[allow(dead_code)]
+mod app;
+
+#[cfg(target_os = "macos")]
+#[test]
+fn editor_viewport_bridge_studio_metal_edit_history() {
+    use app::top_metal_frames;
+    use eframe::egui::{Event, Key, Modifiers};
+
+    fn redo_events() -> Vec<Event> {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key: Key::Z,
+                physical_key: Some(Key::Z),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::COMMAND | Modifiers::SHIFT,
+            })
+            .to_vec()
+    }
+
+    top_metal_frames(|desktop, root| {
+        desktop.scene_fixture(root);
+        let version = desktop.native.app.viewer.selected_asset().unwrap().version;
+        let sibling = desktop
+            .native
+            .app
+            .scene_bridge
+            .instantiate(&mut desktop.native.app.viewer, version)
+            .unwrap();
+        desktop.native.app.viewer.select(sibling).unwrap();
+        desktop.draw(vec![]);
+        desktop.click(desktop.label("#4  shell.ply"));
+        desktop
+            .native
+            .app
+            .input
+            .as_mut()
+            .unwrap()
+            .set_projection(pensieve_viewport::ProjectionMode::Orthographic);
+        desktop.draw(vec![]);
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
+
+        let clean_dirty = desktop.native.app.exit_dirty();
+        desktop.press(Key::Q, false);
+        for _ in 0..30 {
+            desktop.draw(vec![]);
+        }
+        desktop.draw(vec![
+            Event::PointerMoved(eframe::egui::pos2(1200., 400.)),
+            Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0., -1200.),
+                modifiers: Modifiers::NONE,
+                phase: eframe::egui::TouchPhase::Move,
+            },
+        ]);
+        desktop.draw(vec![]);
+        desktop.click(desktop.label("Sphere"));
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
+        if !desktop.has("Apply sphere") {
+            desktop.draw(vec![
+                Event::PointerMoved(eframe::egui::pos2(1200., 400.)),
+                Event::MouseWheel {
+                    unit: eframe::egui::MouseWheelUnit::Point,
+                    delta: eframe::egui::vec2(0., -1200.),
+                    modifiers: Modifiers::NONE,
+                    phase: eframe::egui::TouchPhase::Move,
+                },
+            ]);
+            desktop.draw(vec![]);
+        }
+        desktop.click(desktop.label("Apply sphere"));
+        for _ in 0..8 {
+            desktop.draw(vec![]);
+        }
+        let preview = desktop.native.app.viewer.preview().unwrap();
+        assert_eq!(desktop.native.app.editor_selection_count(preview), 1);
+        assert_eq!(desktop.native.app.exit_dirty(), clean_dirty);
+        desktop.press(Key::E, false);
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
+        assert!(desktop.has("Hide selected points"));
+
+        desktop.click(desktop.label("Hide selected points"));
+        for _ in 0..30 {
+            desktop.draw(vec![]);
+        }
+        assert!(desktop.native.app.exit_dirty());
+        let hidden = desktop.native.app.sampled_request.as_ref().unwrap();
+        assert!(hidden.evaluated().is_some_and(|scene| !scene.is_visible(0)));
+        assert!(
+            desktop
+                .native
+                .app
+                .viewer
+                .project()
+                .unwrap()
+                .nodes()
+                .contains_key(&sibling)
+        );
+
+        desktop.press(Key::Q, false);
+        desktop.draw(vec![]);
+        desktop.press(Key::Z, true);
+        desktop.draw(vec![]);
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
+        assert_eq!(desktop.native.app.exit_dirty(), clean_dirty);
+        assert!(
+            desktop
+                .native
+                .app
+                .viewer
+                .project()
+                .unwrap()
+                .nodes()
+                .contains_key(&sibling)
+        );
+        assert!(
+            desktop
+                .native
+                .app
+                .sampled_request
+                .as_ref()
+                .and_then(|request| request.evaluated())
+                .is_some_and(|scene| scene.is_visible(0))
+        );
+
+        desktop.draw(redo_events());
+        for _ in 0..6 {
+            desktop.draw(vec![]);
+        }
+        assert!(desktop.native.app.exit_dirty());
+        assert!(
+            desktop
+                .native
+                .app
+                .viewer
+                .project()
+                .unwrap()
+                .nodes()
+                .contains_key(&sibling)
+        );
+        assert!(
+            desktop
+                .native
+                .app
+                .sampled_request
+                .as_ref()
+                .and_then(|request| request.evaluated())
+                .is_some_and(|scene| !scene.is_visible(0))
+        );
+
+        desktop.native.app.open_editor();
+        assert!(desktop.native.app.editor_open());
+        desktop.press(Key::Escape, false);
+        desktop.draw(vec![]);
+        assert!(!desktop.native.app.editor_open());
+        assert_eq!(desktop.native.app.viewer.preview(), Some(sibling));
+    });
+}

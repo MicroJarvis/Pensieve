@@ -1,5 +1,7 @@
 //! Private native assembly. No RenderState, app creator or paint jobs escape.
 use eframe::{egui, egui_wgpu, wgpu};
+#[cfg(test)]
+use pensieve_application::viewer::SceneNodeId;
 use pensieve_application::{
     loading::Load,
     scheduling::{Scheduler, Work},
@@ -471,6 +473,15 @@ impl Studio {
                 let mut model = Instance::new(self.viewer.versions()[&asset].version);
                 model.tint = state.tint;
                 model.opacity = state.opacity;
+                if let Some(document) = &self.editor_document
+                    && let Ok(editor) = document.document.live().editor(row.id.0)
+                {
+                    model.enabled = editor.modifiers.stack_enabled();
+                    model.stack_version = editor.modifiers.stack_version();
+                    model.modifiers = editor.modifiers.nodes().to_vec();
+                    model.selected = editor.selected.clone();
+                    model.mode = editor.application_mode;
+                }
                 node.kind = Kind::Instance(model);
             }
             let (scale, rotation, position) = local.matrix().to_scale_rotation_translation();
@@ -987,6 +998,21 @@ impl Studio {
             self.editor_document = Some(document);
         }
         self.editor = Some(Default::default());
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn editor_open(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn editor_selection_count(&self, node: SceneNodeId) -> usize {
+        self.selections
+            .get(&node)
+            .map(|selection| selection.selected_ids(node).len())
+            .unwrap_or_default()
     }
 
     /// Publish the current per-instance evaluation view once per PointVersion.
@@ -3297,14 +3323,24 @@ impl Studio {
                 self.viewport.suspend();
                 return;
             };
+            let preview_effective = self.viewer.preview().is_some_and(|preview| {
+                self.viewer.rows().into_iter().any(|row| {
+                    row.id == preview
+                        && row.effective
+                        && matches!(row.node.kind, NodeKind::Instance(_))
+                })
+            });
             let editing = self
                 .viewer
                 .request([1, 1])
                 .and_then(|r| r.asset())
                 .filter(|_| {
-                    self.selecting && self.export.is_none() && (diagnostic || !self.shell.covered())
+                    preview_effective
+                        && self.selecting
+                        && self.export.is_none()
+                        && (diagnostic || !self.shell.covered())
                 });
-            if editing.is_some() && self.active != Some(node) {
+            if editing.is_none() || self.active != Some(node) {
                 self.suspend_selection();
             }
             if let Some(asset) = editing {
@@ -3337,14 +3373,6 @@ impl Studio {
                 self.hud.clear();
                 return;
             }
-            let local_tool = editing.is_some_and(|_| {
-                let tool = &self.selections[&node];
-                !(tool.uses_scene_click()
-                    || (tool.uses_scene_area()
-                        && self.input.as_ref().is_some_and(|dispatch| {
-                            dispatch.projection() == pensieve_viewport::ProjectionMode::Orthographic
-                        })))
-            });
             let nodes = self
                 .viewer
                 .rows()
@@ -3354,48 +3382,13 @@ impl Studio {
                         .then_some(row.id)
                 })
                 .collect::<Vec<_>>();
-            let request_result =
-                if local_tool {
-                    Ok(self.viewer.request(size))
-                } else {
-                    self.refresh_evaluated_instances(nodes.iter().copied())
-                        .and_then(|()| {
-                            if editing.is_some() && nodes.len() <= 1 {
-                                Ok(self.viewer.viewport_request(size))
-                            } else if nodes.len() > 1 {
-                                self.viewer
-                                    .scene_request_with_evaluated_map_strict(
-                                        size,
-                                        &self.evaluated_instances,
-                                    )
-                                    .map_err(|error| error.to_string())
-                            } else if let Some(only) = nodes.first().copied() {
-                                let target = self
-                                    .viewer
-                                    .target(only)
-                                    .map_err(|error| error.to_string())?;
-                                let evaluated =
-                                    self.evaluated_instances.get(&only).cloned().ok_or_else(
-                                        || format!("missing evaluated scene for node {}", only.0),
-                                    )?;
-                                self.viewer
-                                    .request_with_evaluated_for_version(
-                                        size,
-                                        only,
-                                        target.expected,
-                                        evaluated,
-                                    )
-                                    .map_err(|error| error.to_string())
-                            } else {
-                                self.viewer
-                                    .scene_request_with_evaluated_map_strict(
-                                        size,
-                                        &self.evaluated_instances,
-                                    )
-                                    .map_err(|error| error.to_string())
-                            }
-                        })
-                };
+            let request_result = self
+                .refresh_evaluated_instances(nodes.iter().copied())
+                .and_then(|()| {
+                    self.viewer
+                        .scene_request_with_evaluated_map_strict(size, &self.evaluated_instances)
+                        .map_err(|error| error.to_string())
+                });
             let request = match request_result {
                 Ok(Some(request)) => request,
                 Ok(None) => {
