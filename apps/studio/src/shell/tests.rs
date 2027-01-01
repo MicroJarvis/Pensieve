@@ -298,14 +298,17 @@ impl Desktop {
         let Some(root) = std::env::var_os("PENSIEVE_SHELL_CAPTURE") else {
             return;
         };
+        std::fs::write(
+            PathBuf::from(root).join(format!("{}-{}x-{name}.ppm", self.size.x, self.dpi)),
+            self.composite_ppm(),
+        )
+        .unwrap();
+    }
+    pub(crate) fn composite_ppm(&self) -> Vec<u8> {
         let target = self.target.as_ref().unwrap();
         let mut ppm = format!("P6\n{} {}\n255\n", target.width(), target.height()).into_bytes();
         ppm.extend(self.composite_rgb());
-        std::fs::write(
-            PathBuf::from(root).join(format!("{}-{}x-{name}.ppm", self.size.x, self.dpi)),
-            ppm,
-        )
-        .unwrap();
+        ppm
     }
 
     pub(crate) fn composite_rgb(&self) -> Vec<u8> {

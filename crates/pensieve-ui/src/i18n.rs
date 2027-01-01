@@ -297,6 +297,73 @@ entries![
     ("mode.train", "训练", "Train"),
     ("mode.animate", "运镜", "Animate"),
     ("dock.scene", "场景", "Scene"),
+    (
+        "asset.empty",
+        "拖入模型或完成训练后资产将在此建立血缘库",
+        "Drop a model or finish training to start an asset library with version history."
+    ),
+    ("asset.in_use", "当前使用", "In use"),
+    ("asset.training", "训练中", "Training"),
+    ("asset.run", "源 Run", "Source run"),
+    ("asset.metadata", "仅元数据", "Metadata only"),
+    ("asset.available", "可用", "Available"),
+    ("asset.sh", "SH 阶数 {count}", "SH degree {count}"),
+    ("asset.instances", "实例 {count}", "Instances {count}"),
+    (
+        "asset.scene_refs",
+        "场景中引用该版本的实例数为 {count}",
+        "Instances using this version in the scene · {count}"
+    ),
+    ("asset.instantiate", "实例化", "Instantiate"),
+    ("asset.replace", "替换选中", "Replace selected"),
+    ("asset.reimport", "重导入", "Reimport"),
+    ("asset.reload", "重载至 GPU", "Reload to GPU"),
+    ("asset.lineage", "血缘", "Lineage"),
+    (
+        "asset.lineage_hint",
+        "血缘树将在 G6 开放",
+        "The lineage tree will be available in G6."
+    ),
+    (
+        "asset.metadata_hint",
+        "仅保留元数据，P7 开放后可重新挂载高斯缓冲",
+        "Only metadata is available. GPU remounting requires P7."
+    ),
+    (
+        "asset.lock",
+        "请先暂停并锁定快照",
+        "Pause training and lock the snapshot first."
+    ),
+    (
+        "asset.need_instance",
+        "请先在场景中选中一个高斯实例",
+        "Select one Gaussian instance in the scene first."
+    ),
+    (
+        "asset.same",
+        "选中实例已使用此版本",
+        "The selected instance already uses this version."
+    ),
+    (
+        "asset.shared",
+        "已实例化 {name}（共享显存，0 MB 增量）",
+        "Instantiated {name} · shared GPU memory, 0 MB added"
+    ),
+    (
+        "asset.stale",
+        "目标实例或绑定已变更，请重新选择。",
+        "The target or its binding changed. Select the instance again."
+    ),
+    (
+        "asset.failed",
+        "无法更新 GPU 绑定，场景保持不变。",
+        "Could not update the GPU binding. The scene is unchanged."
+    ),
+    (
+        "asset.catalog_failed",
+        "部分工程版本无法验证，请检查资产文件。",
+        "Some project versions could not be verified. Check the asset files."
+    ),
     ("dock.assets", "资产", "Assets"),
     ("dock.history", "历史", "History"),
     ("dock.search_placeholder", "筛选场景", "Filter scene"),

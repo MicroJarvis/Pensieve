@@ -5,9 +5,13 @@
 //! mutable Viewer and owns one before/after history entry per accepted edit.
 use pensieve_application::viewer::{
     AssetId, IMPORTS_ROOT, NodeKind, PointVersion, Project, SCENE_ROOT, SceneNode, SceneNodeId,
-    SceneState, Viewer,
+    SceneState, Target, Viewer,
 };
 use pensieve_gpu::{AssetError, AssetPin, Holder};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SceneBridgeError {
@@ -18,6 +22,9 @@ pub enum SceneBridgeError {
     MissingNode(SceneNodeId),
     ProtectedNode(SceneNodeId),
     InjectedFailure,
+    StaleTarget,
+    Unlocked,
+    Unavailable,
     Graph(String),
     Gpu(String),
 }
@@ -25,6 +32,9 @@ pub enum SceneBridgeError {
 impl std::fmt::Display for SceneBridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::StaleTarget => f.write_str("the selected instance changed"),
+            Self::Unlocked => f.write_str("pause training and lock the snapshot first"),
+            Self::Unavailable => f.write_str("asset data is no longer resident"),
             Self::NoScene => f.write_str("scene is not mounted"),
             Self::ReadOnly => f.write_str("scene is read-only"),
             Self::NoOp => f.write_str("scene edit has no effect"),
@@ -45,16 +55,15 @@ struct Transaction {
     label: &'static str,
     before: SceneState,
     after: SceneState,
-    /// Pins belong to the history entry that needs them.  Keeping them on the
-    /// entry lets truncating a redo branch release exactly the discarded
-    /// resources instead of growing one process-wide pin ledger forever.
-    pins: Vec<AssetPin>,
 }
 
 /// One undoable command stream for all scene-tree edits.
 #[derive(Default)]
 pub struct SceneBridge {
     history: Vec<Transaction>,
+    // One pin per detached version needed by any reachable history state.
+    // Reattaching from a different card or branch must release it as well.
+    pins: BTreeMap<AssetId, AssetPin>,
     cursor: usize,
     read_only: bool,
     fail_next_publish: bool,
@@ -132,8 +141,8 @@ impl SceneBridge {
         viewer: &Viewer,
         before: &SceneState,
         after: &SceneState,
-    ) -> Result<Vec<AssetPin>, SceneBridgeError> {
-        let mut pins = Vec::new();
+    ) -> Result<BTreeMap<AssetId, AssetPin>, SceneBridgeError> {
+        let mut pins = BTreeMap::new();
         // Only the last detached edge needs a history pin.
         let live = after
             .project
@@ -151,20 +160,79 @@ impl SceneBridge {
             let host = viewer
                 .resolve(version.version)
                 .map_err(SceneBridgeError::from)?;
-            pins.push(host.pin(Holder::History).map_err(SceneBridgeError::from)?);
+            pins.insert(
+                asset,
+                host.pin(Holder::History).map_err(SceneBridgeError::from)?,
+            );
         }
         Ok(pins)
     }
 
-    fn commit<F, T>(
+    fn reconcile(
+        held: &mut BTreeMap<AssetId, AssetPin>,
+        state: &SceneState,
+        pins: BTreeMap<AssetId, AssetPin>,
+    ) {
+        held.extend(pins);
+        for asset in state.project.referenced_assets() {
+            held.remove(&asset);
+        }
+    }
+
+    pub fn asset_history(&self, undo: bool) -> bool {
+        let index = if undo {
+            self.cursor.checked_sub(1)
+        } else {
+            Some(self.cursor)
+        };
+        index
+            .and_then(|i| self.history.get(i))
+            .is_some_and(|tx| matches!(tx.label, "instantiate" | "replace" | "reimport"))
+    }
+
+    fn record(
+        &mut self,
+        label: &'static str,
+        before: SceneState,
+        after: SceneState,
+        pins: BTreeMap<AssetId, AssetPin>,
+    ) {
+        Self::reconcile(&mut self.pins, &after, pins);
+        if self.cursor < self.history.len() {
+            self.history.truncate(self.cursor);
+            let needed: BTreeSet<_> = self
+                .history
+                .iter()
+                .flat_map(|tx| [&tx.before, &tx.after])
+                .chain([&before])
+                .flat_map(|state| state.project.referenced_assets())
+                .collect();
+            self.pins.retain(|asset, _| needed.contains(asset));
+        }
+        self.history.push(Transaction {
+            label,
+            before,
+            after,
+        });
+        self.cursor += 1;
+    }
+
+    fn commit<T>(
         &mut self,
         viewer: &mut Viewer,
         label: &'static str,
-        mutate: F,
-    ) -> Result<T, SceneBridgeError>
-    where
-        F: FnOnce(&mut SceneState) -> Result<T, SceneBridgeError>,
-    {
+        mutate: impl FnOnce(&mut SceneState) -> Result<T, SceneBridgeError>,
+    ) -> Result<T, SceneBridgeError> {
+        self.commit_with(viewer, label, mutate, Viewer::apply_scene_state)
+    }
+
+    fn commit_with<T>(
+        &mut self,
+        viewer: &mut Viewer,
+        label: &'static str,
+        mutate: impl FnOnce(&mut SceneState) -> Result<T, SceneBridgeError>,
+        apply: impl FnOnce(&mut Viewer, &SceneState) -> Result<(), AssetError>,
+    ) -> Result<T, SceneBridgeError> {
         self.ensure_writable()?;
         let before = Self::current(viewer)?;
         let mut after = before.clone();
@@ -174,17 +242,99 @@ impl SceneBridge {
         }
         let pins = Self::pin_detached(viewer, &before, &after)?;
         Self::publish(viewer, &mut self.fail_next_publish, |viewer| {
-            viewer.apply_scene_state(&after)
+            apply(viewer, &after)
         })?;
-        self.history.truncate(self.cursor);
-        self.history.push(Transaction {
-            label,
-            before,
-            after,
-            pins,
-        });
-        self.cursor += 1;
+        self.record(label, before, after, pins);
         Ok(result)
+    }
+
+    fn available(&self, viewer: &Viewer, version: PointVersion) -> Result<(), SceneBridgeError> {
+        self.ensure_writable()?;
+        if viewer.training_unlocked() {
+            return Err(SceneBridgeError::Unlocked);
+        }
+        viewer
+            .resolve(version)
+            .map_err(|_| SceneBridgeError::Unavailable)?;
+        Ok(())
+    }
+
+    pub fn validate_target(&self, viewer: &Viewer, target: Target) -> Result<(), SceneBridgeError> {
+        self.ensure_writable()?;
+        if viewer.selected() != Some(target.node) || viewer.target(target.node).ok() != Some(target)
+        {
+            return Err(SceneBridgeError::StaleTarget);
+        }
+        self.available(viewer, target.expected)
+    }
+
+    pub fn instantiate(
+        &mut self,
+        viewer: &mut Viewer,
+        version: PointVersion,
+    ) -> Result<SceneNodeId, SceneBridgeError> {
+        self.available(viewer, version)?;
+        let name = viewer
+            .project()
+            .and_then(|p| p.assets().get(&version.asset))
+            .ok_or(SceneBridgeError::Unavailable)?
+            .name
+            .clone();
+        self.attach(viewer, version.asset, name, IMPORTS_ROOT, "instantiate")
+    }
+
+    pub fn replace(
+        &mut self,
+        viewer: &mut Viewer,
+        target: Target,
+        version: PointVersion,
+    ) -> Result<(), SceneBridgeError> {
+        self.validate_target(viewer, target)?;
+        self.available(viewer, version)?;
+        if version == target.expected {
+            return Err(SceneBridgeError::NoOp);
+        }
+        self.commit(viewer, "replace", |state| {
+            let name = state
+                .project
+                .assets()
+                .get(&version.asset)
+                .ok_or(SceneBridgeError::Unavailable)?
+                .name
+                .clone();
+            state
+                .project
+                .replace_instance(target.node, target.expected.asset, version.asset, name)
+                .map_err(|_| SceneBridgeError::StaleTarget)
+        })
+    }
+
+    /// A loader result belongs to this command only. The caller releases the
+    /// unbound upload on rejection, just as for a first import.
+    pub fn reimport(
+        &mut self,
+        viewer: &mut Viewer,
+        target: Target,
+        version: PointVersion,
+        path: PathBuf,
+    ) -> Result<(), SceneBridgeError> {
+        self.validate_target(viewer, target)?;
+        let name = path
+            .file_name()
+            .ok_or(SceneBridgeError::InvalidName)?
+            .to_string_lossy()
+            .into_owned();
+        self.commit_with(
+            viewer,
+            "reimport",
+            |state| {
+                state
+                    .project
+                    .replace_instance(target.node, target.expected.asset, version.asset, name)
+                    .map_err(|_| SceneBridgeError::StaleTarget)
+            },
+            |viewer, state| viewer.apply_reimport(target, version, path, state),
+        )
     }
 
     /// Publish a loader result and record its scene attachment as one history
@@ -216,15 +366,7 @@ impl SceneBridge {
             empty.preview = None;
             empty
         });
-        let pins = Vec::new();
-        self.history.truncate(self.cursor);
-        self.history.push(Transaction {
-            label: "import-attach",
-            before,
-            after,
-            pins,
-        });
-        self.cursor += 1;
+        self.record("import-attach", before, after, BTreeMap::new());
         Ok(())
     }
 
@@ -264,7 +406,10 @@ impl SceneBridge {
         self.commit(viewer, "new-group", |state| {
             let parent = Self::insertion_parent(state)?;
             let id = SceneNodeId(state.next_node);
-            state.next_node = state.next_node.saturating_add(1);
+            state.next_node = state
+                .next_node
+                .checked_add(1)
+                .ok_or(SceneBridgeError::NoOp)?;
             state
                 .project
                 .add_node(
@@ -467,20 +612,33 @@ impl SceneBridge {
         name: impl Into<String>,
         parent: SceneNodeId,
     ) -> Result<SceneNodeId, SceneBridgeError> {
+        self.attach(viewer, asset, name.into(), parent, "import-attach")
+    }
+
+    fn attach(
+        &mut self,
+        viewer: &mut Viewer,
+        asset: AssetId,
+        name: String,
+        parent: SceneNodeId,
+        label: &'static str,
+    ) -> Result<SceneNodeId, SceneBridgeError> {
         if !viewer.versions().contains_key(&asset) {
             return Err(SceneBridgeError::Gpu(format!(
                 "asset {} is not published",
                 asset.0
             )));
         }
-        self.commit(viewer, "import-attach", |state| {
+        self.commit(viewer, label, |state| {
             Self::node(&state.project, parent)?;
-            let name = name.into();
             if name.trim().is_empty() || name.chars().count() > 128 {
                 return Err(SceneBridgeError::InvalidName);
             }
             let id = SceneNodeId(state.next_node);
-            state.next_node = state.next_node.saturating_add(1);
+            state.next_node = state
+                .next_node
+                .checked_add(1)
+                .ok_or(SceneBridgeError::NoOp)?;
             if !state.project.assets().contains_key(&asset) {
                 state
                     .project
@@ -505,33 +663,36 @@ impl SceneBridge {
     }
 
     pub fn undo(&mut self, viewer: &mut Viewer) -> Result<bool, SceneBridgeError> {
-        self.ensure_writable()?;
-        let Some(index) = self.cursor.checked_sub(1) else {
-            return Ok(false);
-        };
-        let Some(transaction) = self.history.get_mut(index) else {
-            return Ok(false);
-        };
-        let pins = Self::pin_detached(viewer, &transaction.after, &transaction.before)?;
-        Self::publish(viewer, &mut self.fail_next_publish, |viewer| {
-            viewer.apply_scene_state(&transaction.before)
-        })?;
-        transaction.pins = pins;
-        self.cursor -= 1;
-        Ok(true)
+        self.replay(viewer, true)
     }
 
     pub fn redo(&mut self, viewer: &mut Viewer) -> Result<bool, SceneBridgeError> {
+        self.replay(viewer, false)
+    }
+
+    fn replay(&mut self, viewer: &mut Viewer, undo: bool) -> Result<bool, SceneBridgeError> {
         self.ensure_writable()?;
-        let Some(transaction) = self.history.get_mut(self.cursor) else {
-            return Ok(false);
+        let (before, after) = if undo {
+            let Some(tx) = self.cursor.checked_sub(1).and_then(|i| self.history.get(i)) else {
+                return Ok(false);
+            };
+            (&tx.after, &tx.before)
+        } else {
+            let Some(tx) = self.history.get(self.cursor) else {
+                return Ok(false);
+            };
+            (&tx.before, &tx.after)
         };
-        let pins = Self::pin_detached(viewer, &transaction.before, &transaction.after)?;
+        let pins = Self::pin_detached(viewer, before, after)?;
         Self::publish(viewer, &mut self.fail_next_publish, |viewer| {
-            viewer.apply_scene_state(&transaction.after)
+            viewer.apply_scene_state(after)
         })?;
-        transaction.pins = pins;
-        self.cursor += 1;
+        Self::reconcile(&mut self.pins, after, pins);
+        if undo {
+            self.cursor -= 1;
+        } else {
+            self.cursor += 1;
+        }
         Ok(true)
     }
 }

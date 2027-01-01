@@ -451,6 +451,7 @@ impl Studio {
             if self.scene_read_only() {
                 return;
             }
+            let asset_edit = self.scene_bridge.asset_history(command == Undo);
             let result = if command == Undo {
                 self.scene_bridge.undo(&mut self.viewer)
             } else {
@@ -458,10 +459,14 @@ impl Studio {
             };
             match result {
                 Ok(true) => {
+                    self.clear_asset_feedback();
                     self.targets = Default::default();
                     self.targets.adopt_viewer_selection(&self.viewer);
                 }
                 Ok(false) => {}
+                Err(error) if asset_edit => {
+                    self.shell.warning = Some(Self::asset_error_key(&error))
+                }
                 Err(error) => self.scene_error(error),
             }
             return;
@@ -585,25 +590,15 @@ impl Studio {
     }
 
     fn clear_document(&mut self) -> bool {
-        let nodes = self
-            .viewer
-            .rows()
-            .iter()
-            .filter(|row| row.id.0 > 2)
-            .map(|row| row.id)
-            .collect();
-        if self.viewer.remove_selected(&nodes).is_err() {
+        if self.viewer.close_scene().is_err() {
             self.shell.warning = Some("error.generic");
             return false;
         }
-        for id in [1, 2] {
-            if self.viewer.project().is_some() {
-                let _ = self
-                    .viewer
-                    .set_node_visible(pensieve_core::SceneNodeId(id), true);
-            }
-        }
-        self.viewer.clear_selected();
+        self.asset_panel = Default::default();
+        self.clear_asset_feedback();
+        self.reimport_picker = None;
+        self.queued_reimport = None;
+        self.loading_reimport = None;
         self.scene_bridge = super::scene_bridge::SceneBridge::new(&self.viewer);
         self.targets = Default::default();
         self.selections.clear();
@@ -952,8 +947,13 @@ impl Studio {
         let compact = width < 960.;
         let loaded = self.populated();
         self.brand_menu(ui, width);
-        ui.add_enabled_ui(loaded, |ui| {
+        if loaded || self.has_document() || !self.viewer.versions().is_empty() {
             self.side_toggle(ui, Side::Left, compact);
+        } else if ui.button(self.tr("dock.assets")).clicked() {
+            self.shell.page = Page::Assets;
+            self.shell.chrome.toggle_side(Side::Left, true);
+        }
+        ui.add_enabled_ui(loaded, |ui| {
             for (i, (mode, icon, label, id)) in MODES.iter().enumerate() {
                 let label = if self.preferences.language == Language::En {
                     *label
@@ -1139,7 +1139,25 @@ impl Studio {
                     ui.strong(asset.name);
                     for (key, arg, value) in [
                         ("scene.points", "count", asset.points.to_string()),
-                        ("scene.sh", "count", asset.sh_count.to_string()),
+                        (
+                            "asset.sh",
+                            "count",
+                            (asset.sh_count.isqrt() - 1).to_string(),
+                        ),
+                        (
+                            "asset.instances",
+                            "count",
+                            self.viewer
+                                .project()
+                                .unwrap()
+                                .nodes()
+                                .values()
+                                .filter(|node| {
+                                    node.kind == super::NodeKind::Instance(asset.version.asset)
+                                })
+                                .count()
+                                .to_string(),
+                        ),
                         ("scene.parameters", "bytes", asset.bytes.to_string()),
                     ] {
                         ui.monospace(
@@ -1312,44 +1330,44 @@ impl Studio {
                     }
                 }
                 Page::Assets => {
-                    if visible_filter.trim().is_empty() {
-                        self.asset_panel
-                            .show(ui, &mut self.viewer, &self.brush, &mut self.next);
-                    } else {
-                        let mut found = false;
-                        if let Some(project) = self.viewer.project() {
-                            for (&id, version) in self.viewer.versions() {
-                                let Some(asset) = project.assets().get(&id) else {
-                                    continue;
-                                };
-                                let lineage = format!("{} {:?}", asset.name, version.origin);
-                                if pensieve_ui::search::matches(&visible_filter, &lineage) {
-                                    found = true;
-                                    let prefix = format!("#{}  ", id.0);
-                                    ui.add(Label::new(prefixed_highlighted_job(
-                                        ui,
-                                        &prefix,
-                                        &asset.name,
-                                        &visible_filter,
-                                        theme::PRIMARY,
-                                    )));
-                                    let details = format!(
-                                        "#{} v{}.{}",
-                                        id.0, version.version.topology, version.version.data
-                                    );
-                                    ui.add(Label::new(prefixed_highlighted_job(
-                                        ui,
-                                        "",
-                                        &details,
-                                        &visible_filter,
-                                        theme::SECONDARY,
-                                    )));
-                                }
+                    let blocked = self.asset_blocked();
+                    let target = self.asset_target();
+                    let session = self.viewer.asset_cards();
+                    let cards = if let Some(mounted) =
+                        self.document.mounted.as_mut().filter(|m| m.external)
+                    {
+                        if mounted.catalog.is_none()
+                            && let Some(source) = &mounted.lease
+                        {
+                            mounted.catalog = Some(super::Mounted::disk_cards(source));
+                        }
+                        match &mounted.catalog {
+                            Some(Ok(cards)) => cards,
+                            Some(Err(_)) => {
+                                ui.weak(self.tr("asset.catalog_failed"));
+                                return;
+                            }
+                            None => {
+                                ui.spinner();
+                                return;
                             }
                         }
-                        if !found {
-                            self.search_empty(ui, language, &visible_filter);
-                        }
+                    } else {
+                        &session
+                    };
+                    let (found, action) = self.asset_panel.library(
+                        ui,
+                        cards,
+                        language,
+                        &visible_filter,
+                        target,
+                        blocked,
+                    );
+                    if !found {
+                        self.search_empty(ui, language, &visible_filter);
+                    }
+                    if let Some(action) = action {
+                        self.asset_action(action, ui.ctx());
                     }
                 }
                 Page::History => {
@@ -1712,8 +1730,11 @@ impl Studio {
         }
         self.collect_scene();
         let loaded = self.populated();
-        if !loaded {
+        let docked = self.has_document() || !self.viewer.versions().is_empty();
+        if !docked {
+            let overlay = self.shell.chrome.layout.overlay;
             self.shell.chrome = Chrome::default();
+            self.shell.chrome.layout.overlay = overlay;
             self.shell.chrome.layout.widths = [
                 self.preferences.left_panel_width,
                 self.preferences.right_panel_width,
@@ -1722,7 +1743,7 @@ impl Studio {
             self.shell.playing = false;
             self.selecting = false;
         }
-        if !narrow {
+        if !narrow && docked {
             self.shell.chrome.layout.overlay = None;
         }
         if !ui.memory(|m| m.top_modal_layer().is_some())
@@ -1734,10 +1755,10 @@ impl Studio {
         chrome::bar(ui, true, |ui| self.top(ui, width, telemetry));
         chrome::bar(ui, false, |ui| self.bottom(ui, width));
         let (layout, fraction) = self.shell.chrome.reveal(ui);
-        if loaded && !narrow && fraction > 0. {
+        if docked && !narrow && fraction > 0. {
             for side in [Side::Left, Side::Right] {
                 let index = side as usize;
-                if layout.collapsed[index] {
+                if layout.collapsed[index] || (!loaded && side == Side::Right) {
                     continue;
                 }
                 let mut preference = layout.widths[index];

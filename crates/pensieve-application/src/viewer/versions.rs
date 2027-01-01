@@ -22,6 +22,10 @@ pub struct Version {
     pub version: PointVersion,
     pub parent_version: Option<PointVersion>,
     pub origin: Origin,
+    // Scalar metadata survives eviction. No parameter storage is retained here.
+    points: usize,
+    sh_degree: usize,
+    bytes: u64,
     host: Weak<HostPoints>,
 }
 
@@ -41,6 +45,9 @@ impl Version {
             version,
             parent_version,
             origin,
+            points: host.points().parameters().len(),
+            sh_degree: host.points().parameters().sh_count().isqrt() - 1,
+            bytes: gpu.asset_status(version.asset)?.bytes,
             host: Arc::downgrade(&host),
         })
     }
@@ -53,7 +60,118 @@ pub struct Target {
     generation: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetState {
+    InUse,
+    Available,
+    Training,
+    SourceRun,
+    Metadata,
+}
+
+/// The complete identity is needed for disk projects with several generations
+/// in one namespace. A card never owns a host or device allocation.
+#[derive(Clone, Debug)]
+pub struct AssetCard {
+    pub version: PointVersion,
+    pub name: String,
+    pub points: usize,
+    pub sh_degree: usize,
+    pub bytes: u64,
+    pub instances: usize,
+    pub state: AssetState,
+    pub parent: Option<PointVersion>,
+    pub source: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssetAction {
+    Instantiate(PointVersion),
+    Replace(Target, PointVersion),
+    Reimport(Target),
+}
+
 impl Viewer {
+    pub fn asset_cards(&self) -> Vec<AssetCard> {
+        let Some(project) = self.project() else {
+            return Vec::new();
+        };
+        let mut counts = BTreeMap::new();
+        for node in project.nodes().values() {
+            if let NodeKind::Instance(id) = node.kind {
+                *counts.entry(id).or_default() += 1;
+            }
+        }
+        let runs: BTreeSet<_> = project.training_runs().values().map(|r| r.asset).collect();
+        self.versions
+            .iter()
+            .map(|(&id, record)| {
+                let instances = counts.get(&id).copied().unwrap_or(0);
+                let state = if self.resolve(record.version).is_err() {
+                    AssetState::Metadata
+                } else if self.training_unlocked() {
+                    AssetState::Training
+                } else if runs.contains(&id) {
+                    AssetState::SourceRun
+                } else if instances > 0 {
+                    AssetState::InUse
+                } else {
+                    AssetState::Available
+                };
+                AssetCard {
+                    version: record.version,
+                    name: project
+                        .assets()
+                        .get(&id)
+                        .map_or_else(|| format!("#{}", id.0), |a| a.name.clone()),
+                    points: record.points,
+                    sh_degree: record.sh_degree,
+                    bytes: record.bytes,
+                    instances,
+                    state,
+                    parent: record.parent_version,
+                    source: match &record.origin {
+                        Origin::Reimport(path) => Some(path.clone()),
+                        _ => None,
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// Bind an already uploaded loader result. Only publish the new record
+    /// after validating the original target and completing the GPU graph swap.
+    pub fn apply_reimport(
+        &mut self,
+        target: Target,
+        version: PointVersion,
+        path: PathBuf,
+        state: &SceneState,
+    ) -> Result<(), AssetError> {
+        self.validate(target)?;
+        if self.versions.contains_key(&version.asset) {
+            return Err(AssetError::Duplicate(version.asset));
+        }
+        if state
+            .project
+            .nodes()
+            .get(&target.node)
+            .map(|node| node.kind)
+            != Some(NodeKind::Instance(version.asset))
+        {
+            return Err(GraphError::StaleInstance(target.node).into());
+        }
+        let record = Version::new(
+            self.gpu(),
+            version,
+            Some(target.expected),
+            Origin::Reimport(path),
+        )?;
+        self.apply_scene_state(state)?;
+        self.versions.insert(version.asset, record);
+        Ok(())
+    }
+
     pub fn versions(&self) -> &BTreeMap<AssetId, Version> {
         &self.versions
     }
