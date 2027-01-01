@@ -376,6 +376,7 @@ impl Workspace {
         state: &egui_wgpu::RenderState,
         gpu: &Gpu,
         brush: &BrushViewer,
+        language: pensieve_ui::i18n::Language,
     ) -> Result<Option<(egui::Rect, egui::TextureId, Image)>, ()> {
         let mut status = RunState::Configured;
         let mut session_id = None;
@@ -412,8 +413,11 @@ impl Workspace {
         }
         let blocked = pensieve_brush::capabilities().training.is_err();
         if blocked {
-            error =
-                Some("Training unavailable in this build. Brush requires LPIPS weights.".into());
+            error = Some(
+                pensieve_ui::i18n::text("training.unavailable", language)
+                    .unwrap()
+                    .to_owned(),
+            );
         }
         let sample = self.shown.as_ref().map(|f| f.request.sample());
         if let Some(action) = panel(ui, status, pending || blocked, sample, error.as_deref()) {

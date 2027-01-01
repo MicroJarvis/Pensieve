@@ -4,6 +4,14 @@ use pensieve_application::handoff::{Frontend, Inspection, Purpose, Source, Wizar
 use pensieve_viewport::inspection::WARNING_PX;
 use std::time::Duration;
 
+fn bilingual(key: &str) -> String {
+    format!(
+        "{} / {}",
+        crate::i18n::text(key, crate::i18n::Language::Zh).unwrap_or(key),
+        crate::i18n::text(key, crate::i18n::Language::En).unwrap_or(key)
+    )
+}
+
 pub struct ReconstructionPanel {
     wizard: Wizard,
     source: Source,
@@ -97,10 +105,21 @@ impl ReconstructionPanel {
                 self.reset();
             }
             if self.wizard.current().is_none() {
-                if ui
-                    .add_enabled(!self.path.is_empty(), egui::Button::new("Inspect"))
-                    .clicked()
-                {
+                let source_blocked = matches!(self.source, Source::PhotoJob | Source::Tool(_));
+                let reason = if source_blocked {
+                    bilingual("inspection.reason_solver")
+                } else if self.path.trim().is_empty() {
+                    bilingual("inspection.reason_path")
+                } else {
+                    String::new()
+                };
+                let inspect = ui
+                    .add_enabled(
+                        !source_blocked && !self.path.trim().is_empty(),
+                        egui::Button::new("Inspect"),
+                    )
+                    .on_disabled_hover_text(reason);
+                if inspect.clicked() {
                     self.reset();
                     if let Err(e) = self.wizard.inspect(self.source, self.path.as_ref()) {
                         self.message = format!("Inspection blocked · {e:?}");

@@ -179,7 +179,8 @@ fn setup_replay() -> Replay {
         Default::default(),
     ))
     .unwrap();
-    let studio = Studio::new(owner, state.renderer.clone()).unwrap();
+    let mut studio = Studio::new(owner, state.renderer.clone()).unwrap();
+    studio.input = Some(Default::default());
 
     let mut frame = eframe::Frame::_new_kittest();
     frame.wgpu_render_state = Some(state);
@@ -189,14 +190,15 @@ fn setup_replay() -> Replay {
         ctx: Default::default(),
         labels: Default::default(),
         target: None,
-        size: egui::vec2(320., 240.),
+        size: egui::vec2(960., 640.),
     }
 }
 
 pub fn run() -> eframe::Result {
     let mut ui = setup_replay();
     let initial = ui.studio.viewer.gpu().ledger().snapshot().active;
-    ui.click("Training");
+    ui.draw(vec![]);
+    ui.studio.test_open_training_panel();
     ui.click("Start");
     if pensieve_brush::capabilities().training.is_err() {
         assert!(ui.draw(vec![]).is_none());
@@ -206,6 +208,19 @@ pub fn run() -> eframe::Result {
     }
     let first = ui.wait(|_| true);
     let initial_patch = ui.patch();
+    let first_step = first.sample().step;
+    ui.studio.test_return_to_browse();
+    assert!(!ui.studio.test_work_panel_open());
+    ui.draw(vec![]);
+    thread::sleep(Duration::from_millis(680));
+    ui.studio.test_open_training_panel();
+    let resumed = ui.wait(|request| request.sample().step > first_step);
+    assert!(resumed.sample().step > first_step);
+    eprintln!(
+        "PASS training continued while browse mode was visible first_step={} resumed_step={}",
+        first_step,
+        resumed.sample().step
+    );
     let session = first.session();
     for _ in 0..3 {
         let prior = ui.studio.sampled_training.as_ref().unwrap().id();

@@ -36,7 +36,7 @@ pub fn is_video_path(path: &Path) -> bool {
 pub fn validate_max_frames(max_frames: u32) -> Result<u32, Error> {
     if !(MIN_VIDEO_FRAMES..=MAX_VIDEO_FRAMES).contains(&max_frames) {
         return Err(format!(
-            "max_frames must be between {MIN_VIDEO_FRAMES} and {MAX_VIDEO_FRAMES}, got {max_frames}"
+            "max_frames must be between {MIN_VIDEO_FRAMES} and {MAX_VIDEO_FRAMES}, got {max_frames} / 视频帧上限必须在 {MIN_VIDEO_FRAMES} 到 {MAX_VIDEO_FRAMES} 之间，当前为 {max_frames}"
         )
         .into());
     }
@@ -736,6 +736,15 @@ mod tests {
             SamplingPlan::UniformFps { fps, .. } => assert!((fps - 2.0).abs() < 1e-9),
             other => panic!("expected UniformFps, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn frame_limit_rejects_out_of_range_values_with_bilingual_reason() {
+        let error = validate_max_frames(65).unwrap_err().to_string();
+        assert!(error.contains("max_frames must be between 2 and 64"));
+        assert!(error.contains("视频帧上限必须在 2 到 64 之间"));
+        assert_eq!(validate_max_frames(2).unwrap(), 2);
+        assert_eq!(validate_max_frames(64).unwrap(), 64);
     }
 
     #[test]

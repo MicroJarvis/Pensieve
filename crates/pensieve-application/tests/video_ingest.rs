@@ -1,7 +1,8 @@
 use pensieve_application::pipeline::{
-    BatchConfig, DEFAULT_MAX_FRAMES, Error, JobConfig, MAX_VIDEO_FRAMES, MIN_VIDEO_FRAMES,
-    Observer, Pipeline, Solver, Stage, Status, VideoTools, extract_video_frames_in,
-    extract_video_frames_with_tools, headless, is_video_path, run_queue, stage_photos,
+    BatchConfig, DEFAULT_MAX_FRAMES, Error, InspectionSummary, JobConfig, MAX_VIDEO_FRAMES,
+    MIN_VIDEO_FRAMES, Observer, Pipeline, Solver, Stage, Status, VideoTools,
+    extract_video_frames_in, extract_video_frames_with_tools, headless, is_video_path, run_queue,
+    stage_photos,
 };
 use pensieve_core::Cancellation;
 use serde_json::json;
@@ -496,10 +497,23 @@ fn pipeline_extracts_video_frames_and_completes_end_to_end_training_and_export()
         }
     }
     #[derive(Default)]
-    struct StageRecorder(Vec<Stage>);
+    struct StageRecorder {
+        stages: Vec<Stage>,
+        confirmations: usize,
+    }
     impl Observer for StageRecorder {
         fn stage(&mut self, stage: Stage) {
-            self.0.push(stage);
+            self.stages.push(stage);
+        }
+        fn confirm_inspection(&mut self, _: &InspectionSummary) -> bool {
+            self.confirmations += 1;
+            true
+        }
+    }
+    struct RejectConfirmation;
+    impl Observer for RejectConfirmation {
+        fn confirm_inspection(&mut self, _: &InspectionSummary) -> bool {
+            false
         }
     }
 
@@ -548,7 +562,7 @@ fn pipeline_extracts_video_frames_and_completes_end_to_end_training_and_export()
     assert!(output_dir.join("model.ply").is_file());
     assert!(output_dir.join("evaluation.json").is_file());
     assert_eq!(
-        recorder.0,
+        recorder.stages,
         vec![
             Stage::ExtractingFrames,
             Stage::Preparing,
@@ -559,4 +573,27 @@ fn pipeline_extracts_video_frames_and_completes_end_to_end_training_and_export()
             Stage::Exporting,
         ]
     );
+    assert_eq!(recorder.confirmations, 1);
+
+    let rejected_output = root.path().join("rejected_pensieve");
+    let rejected_config = JobConfig {
+        output_dir: rejected_output.clone(),
+        ..config
+    };
+    let mut reject = RejectConfirmation;
+    let rejected = pipeline.run(
+        &rejected_config,
+        pensieve_core::AssetId(2),
+        &Cancellation::default(),
+        &mut reject,
+    );
+    assert_eq!(rejected.status, Status::Failed);
+    assert_eq!(rejected.stage, Stage::Inspecting);
+    assert!(
+        rejected
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("inspection confirmation is required"))
+    );
+    assert!(!rejected_output.exists());
 }

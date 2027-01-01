@@ -284,4 +284,22 @@ mod tests {
                 .contains("16 MiB")
         );
     }
+
+    #[test]
+    fn validation_keeps_output_path_reproducible_without_creating_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("pending-output");
+        let config = JobConfig {
+            photos: root.path().join("photos"),
+            output_dir: output.clone(),
+            steps: 1,
+            export_path: Some("model.ply".into()),
+            sog_path: None,
+            sog_version: None,
+            cancel_file: None,
+            max_frames: None,
+        };
+        config.validate().unwrap();
+        assert!(!output.exists());
+    }
 }

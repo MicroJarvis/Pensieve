@@ -17,7 +17,7 @@ use pensieve_io::sog::{self, SogWriteOptions};
 use pensieve_scene::{AssetId, PointVersion};
 use pensieve_viewport::{Navigation, live::Telemetry};
 use serde::Serialize;
-pub use solver::{LocalSolver, Solver, stage_photos};
+pub use solver::{LocalSolver, MAX_PHOTOS, MIN_PHOTOS, Solver, stage_photos};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -70,6 +70,15 @@ pub struct Report {
     pub archive: Option<PathBuf>,
     pub export: Option<PathBuf>,
     pub sog_export: Option<PathBuf>,
+    pub registration_warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectionSummary {
+    pub views: usize,
+    pub registered_views: usize,
+    pub registration_rate: f32,
+    pub warning: Option<String>,
 }
 
 impl Report {
@@ -89,6 +98,7 @@ impl Report {
             archive: None,
             export: None,
             sog_export: None,
+            registration_warning: None,
         }
     }
 }
@@ -126,6 +136,9 @@ pub trait Observer {
         if sample.step == 1 || sample.step.is_multiple_of(100) {
             eprintln!("step={} loss={:?}", sample.step, sample.loss)
         }
+    }
+    fn confirm_inspection(&mut self, _: &InspectionSummary) -> bool {
+        false
     }
 }
 impl Observer for () {}
@@ -539,6 +552,15 @@ impl Pipeline<'_> {
         let data = solver::prepare(input_dir, self.solver, job.cancel, |s| job.stage(s))?;
         drop(extracted);
         job.report.inspection = Some(data.digest.clone());
+        let summary = data.inspection_summary();
+        job.report.registration_warning = summary.warning.clone();
+        if !job.observer.confirm_inspection(&summary) {
+            return Err(
+                "inspection confirmation is required before training / 训练前必须明确确认求姿结果"
+                    .into(),
+            );
+        }
+        let data = data.confirm()?;
         let (queue, trainer) = train(self.brush, &data, config, job)?;
         job.check()?;
         let session = queue.session();
@@ -800,7 +822,7 @@ mod tests {
             }
         }
         let photos = tempfile::tempdir().unwrap();
-        for name in ["a.png", "b.png"] {
+        for name in ["a.png", "b.png", "c.png"] {
             image::RgbImage::new(384, 256)
                 .save(photos.path().join(name))
                 .unwrap();

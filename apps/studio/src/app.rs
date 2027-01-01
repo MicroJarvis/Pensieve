@@ -606,6 +606,7 @@ impl Studio {
         }
         self.training = None;
         self.photos = None;
+        self.work_panel = None;
         self.overwrite = None;
         self.shell.busy = false;
     }
@@ -757,6 +758,13 @@ pub(crate) struct PendingExport {
     identity: DestinationIdentity,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkPanel {
+    Photos,
+    Training,
+    Inspection,
+}
+
 pub(crate) struct Studio {
     document: ProjectState,
     preference_file: Option<PathBuf>,
@@ -799,6 +807,7 @@ pub(crate) struct Studio {
     assets_open: bool,
     inspection: Option<pensieve_ui::ReconstructionPanel>,
     photos: Option<photos::Workspace>,
+    work_panel: Option<WorkPanel>,
     pub(crate) result: Option<pensieve_application::pipeline::Report>,
     save_as: String,
     save_sog_as: String,
@@ -943,6 +952,7 @@ impl Studio {
             assets_open: false,
             inspection: None,
             photos: None,
+            work_panel: None,
             result: None,
             save_as: String::new(),
             save_sog_as: String::new(),
@@ -1014,10 +1024,47 @@ impl Studio {
         self.editor = Some(Default::default());
     }
 
+    fn open_work_panel(&mut self, panel: WorkPanel) {
+        match panel {
+            WorkPanel::Photos => {
+                self.photos.get_or_insert_default();
+            }
+            WorkPanel::Training => {
+                self.training.get_or_insert_default();
+            }
+            WorkPanel::Inspection => {
+                self.inspection.get_or_insert_default();
+            }
+        }
+        self.work_panel = Some(panel);
+    }
+
+    fn active_work_panel(&self) -> bool {
+        self.work_panel.is_some()
+    }
+
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn editor_open(&self) -> bool {
         self.editor.is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_return_to_browse(&mut self) {
+        self.execute_shell(pensieve_ui::commands::Command::Inspect);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_open_training_panel(&mut self) {
+        self.open_work_panel(WorkPanel::Training);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_work_panel_open(&self) -> bool {
+        self.active_work_panel()
     }
 
     #[cfg(test)]
@@ -2051,21 +2098,21 @@ impl Studio {
                     .add_enabled(!busy, egui::Link::new("Train photos / video"))
                     .clicked()
                 {
-                    self.photos = Some(Default::default());
+                    self.open_work_panel(WorkPanel::Photos);
                     ui.ctx().request_repaint();
                 }
                 if ui
                     .add_enabled(!busy, egui::Link::new("Inspect reconstruction"))
                     .clicked()
                 {
-                    self.inspection = Some(Default::default());
+                    self.open_work_panel(WorkPanel::Inspection);
                 }
                 if ui.add_enabled(!busy, egui::Link::new("Edit Run")).clicked() {
                     self.open_editor();
                     ui.ctx().request_repaint();
                 }
                 if ui.add_enabled(!busy, egui::Link::new("Training")).clicked() {
-                    self.training = Some(Default::default());
+                    self.open_work_panel(WorkPanel::Training);
                     ui.ctx().request_repaint();
                 }
             },
@@ -2073,7 +2120,7 @@ impl Studio {
         if photos::summary(ui, self) {
             self.result = None;
         }
-        if self.training.is_some() || self.photos.is_some() {
+        if self.active_work_panel() {
             return;
         }
         if busy {
@@ -2309,9 +2356,9 @@ impl Studio {
             self.actions.is_some(),
             self.editor.is_some(),
             self.project.is_some(),
-            self.inspection.is_some(),
-            self.photos.is_some(),
-            self.training.is_some(),
+            self.active_work_panel(),
+            false,
+            false,
         ])
     }
 
@@ -2723,12 +2770,9 @@ impl eframe::App for Studio {
         let populated = self.populated();
         let read_only = self.scene_read_only();
         let fit_bounds = self.focus_bounds(None);
+        let work_panel_active = self.active_work_panel();
         if let Some(dispatch) = &mut self.input {
-            let covered = self.actions.is_some()
-                || self.project.is_some()
-                || self.inspection.is_some()
-                || self.photos.is_some()
-                || self.training.is_some();
+            let covered = self.actions.is_some() || self.project.is_some() || work_panel_active;
             let covered = covered
                 || self
                     .budget_recovery
@@ -2824,9 +2868,13 @@ impl eframe::App for Studio {
                 return;
             }
         }
-        if let Some(photos) = &mut self.photos {
+        if self.work_panel == Some(WorkPanel::Photos)
+            && let Some(photos) = &mut self.photos
+        {
             photos.controls.capture(input)
-        } else if let Some(training) = &mut self.training {
+        } else if self.work_panel == Some(WorkPanel::Training)
+            && let Some(training) = &mut self.training
+        {
             training.capture(input);
         } else if self
             .budget_recovery
@@ -3015,51 +3063,8 @@ impl eframe::App for Studio {
                 self.close_editor(ui.ctx());
             }
         }
-        if self.photos.is_some() || self.training.is_some() || self.inspection.is_some() {
+        if self.active_work_panel() {
             self.suspend_selection();
-        }
-        if let Some(mut photos) = self.photos.take() {
-            self.controls.cancel();
-            self.viewport.suspend();
-            if photos.show(ui, current, self) {
-                self.photos = Some(photos);
-            }
-            return;
-        }
-        if let Some(training) = &mut self.training {
-            self.controls.cancel();
-            self.viewport.suspend();
-            match training.show(ui, current, self.viewer.gpu(), &self.brush) {
-                Err(()) => {
-                    self.training = None;
-                    ui.ctx().request_repaint();
-                }
-                Ok(None) => {}
-                Ok(Some((rect, image, lease))) => {
-                    #[cfg(test)]
-                    {
-                        self.sampled_training = training.shown_request().cloned();
-                    }
-                    ui.painter().add(egui_wgpu::Callback::new_paint_callback(
-                        rect,
-                        Completion {
-                            owner: self.owner.clone(),
-                            completed: self.completed.clone(),
-                            image,
-                            lease: Some(Arc::new(lease)),
-                        },
-                    ));
-                }
-            }
-            return;
-        }
-        if let Some(panel) = &mut self.inspection {
-            self.controls.cancel();
-            self.viewport.suspend();
-            if !panel.show(ui) {
-                self.inspection = None;
-            }
-            return;
         }
         if let Some(mut project) = self.project.take() {
             self.suspend_selection();
@@ -3095,6 +3100,80 @@ impl eframe::App for Studio {
 }
 
 impl Studio {
+    fn show_work_panel(&mut self, ui: &mut egui::Ui, current: &egui_wgpu::RenderState) {
+        let Some(panel) = self.work_panel else {
+            return;
+        };
+        let Some(center) = self.shell.center else {
+            return;
+        };
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("studio.work-panel")
+                .max_rect(center),
+        );
+        child.set_clip_rect(center);
+        egui::Frame::NONE
+            .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 30, 248))
+            .show(&mut child, |area| match panel {
+                WorkPanel::Photos => {
+                    self.controls.cancel();
+                    self.viewport.suspend();
+                    if let Some(mut workspace) = self.photos.take() {
+                        if workspace.show(area, current, self) {
+                            self.photos = Some(workspace);
+                        } else {
+                            self.work_panel = None;
+                        }
+                    }
+                }
+                WorkPanel::Training => {
+                    self.controls.cancel();
+                    self.viewport.suspend();
+                    if let Some(workspace) = &mut self.training {
+                        match workspace.show(
+                            area,
+                            current,
+                            self.viewer.gpu(),
+                            &self.brush,
+                            self.preferences.language,
+                        ) {
+                            Err(()) => {
+                                self.training = None;
+                                self.work_panel = None;
+                            }
+                            Ok(None) => {}
+                            Ok(Some((rect, image, lease))) => {
+                                #[cfg(test)]
+                                {
+                                    self.sampled_training = workspace.shown_request().cloned();
+                                }
+                                area.painter().add(egui_wgpu::Callback::new_paint_callback(
+                                    rect,
+                                    Completion {
+                                        owner: self.owner.clone(),
+                                        completed: self.completed.clone(),
+                                        image,
+                                        lease: Some(Arc::new(lease)),
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+                WorkPanel::Inspection => {
+                    self.controls.cancel();
+                    self.viewport.suspend();
+                    if let Some(panel) = &mut self.inspection
+                        && !panel.show(area)
+                    {
+                        self.inspection = None;
+                        self.work_panel = None;
+                    }
+                }
+            });
+    }
+
     fn retain_live_selections(&mut self) {
         self.selections.retain(|node, _| {
             self.viewer
@@ -4064,6 +4143,7 @@ impl Drop for Studio {
         }
         self.photos = None;
         self.training = None;
+        self.work_panel = None;
         if let Some(load) = self.load.take() {
             load.cancel();
         }

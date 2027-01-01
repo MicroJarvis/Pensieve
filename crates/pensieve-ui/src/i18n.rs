@@ -244,6 +244,94 @@ entries![
     ("menu.photos", "照片 / 视频训练", "Train photos / video"),
     ("menu.inspect", "检查重建", "Inspect reconstruction"),
     ("menu.training", "训练", "Training"),
+    (
+        "photos.drop_hint",
+        "拖入照片目录、视频或 job.json",
+        "Drop a photo folder, video, or job.json"
+    ),
+    ("photos.input", "照片 / 视频", "Photos / Video"),
+    ("photos.output_folder", "输出目录", "Output folder"),
+    ("photos.ply_path", "PLY 路径", "PLY path"),
+    ("photos.sog_path", "SOG 路径", "SOG path"),
+    (
+        "photos.max_frames",
+        "视频帧上限（2-64）",
+        "Max video frames (2-64)"
+    ),
+    (
+        "photos.max_frames_hint",
+        "在完整视频时长内均匀采样 2 到 64 帧（默认 32）。",
+        "Uniformly sample 2 to 64 frames across the full video duration (default 32)."
+    ),
+    ("photos.steps", "步数", "Steps"),
+    ("photos.steps_presets", "步数预设", "Step presets"),
+    (
+        "photos.path_hint",
+        "相对导出路径使用输出目录，已有文件会保留。",
+        "Relative export paths use the output folder. Existing files are preserved."
+    ),
+    ("photos.solve", "求姿并训练", "Solve and train"),
+    ("photos.close", "关闭", "Close"),
+    (
+        "photos.inspection_ready",
+        "求姿结果已准备好，请先检查。",
+        "Reconstruction is ready for review."
+    ),
+    (
+        "photos.confirm_inspection",
+        "确认求姿结果并训练",
+        "Confirm reconstruction and train"
+    ),
+    (
+        "photos.reason_missing_input",
+        "请选择照片目录或视频文件。",
+        "Choose a photo folder or video file."
+    ),
+    (
+        "photos.reason_input",
+        "请选择照片目录或受支持的视频文件。",
+        "Choose a photo folder or supported video file."
+    ),
+    (
+        "photos.reason_output",
+        "输出目录不能为空。",
+        "Output folder is required."
+    ),
+    (
+        "photos.reason_steps",
+        "步数必须大于 0。",
+        "Steps must be greater than 0."
+    ),
+    (
+        "photos.reason_sog_version",
+        "SOG 版本必须是 2 或 3。",
+        "SOG version must be 2 or 3."
+    ),
+    (
+        "photos.reason_max_frames",
+        "视频帧上限必须在 2 到 64 之间。",
+        "The video frame limit must be between 2 and 64."
+    ),
+    (
+        "inspection.reason_path",
+        "请输入可检查的已准入目录。",
+        "Enter an admitted folder to inspect."
+    ),
+    (
+        "inspection.reason_solver",
+        "当前求姿来源未通过准入，已禁用执行。",
+        "This reconstruction source has not passed admission, so execution is disabled."
+    ),
+    (
+        "training.pending",
+        "训练操作正在处理，请稍候。",
+        "Training is processing. Please wait."
+    ),
+    (
+        "training.unavailable",
+        "训练不可用，当前构建缺少 LPIPS 权重。",
+        "Training is unavailable because this build lacks LPIPS weights."
+    ),
     ("menu.view", "视图", "View"),
     ("menu.preferences", "偏好设置", "Preferences"),
     ("menu.language", "语言", "Language"),

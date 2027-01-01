@@ -69,7 +69,15 @@ pub fn panel(
             _ => &[("Start", Action::Start)],
         };
         for &(label, command) in controls {
-            if ui.add_enabled(!pending, egui::Button::new(label)).clicked() {
+            let response = ui.add_enabled(!pending, egui::Button::new(label));
+            let response = if pending {
+                response.on_disabled_hover_text(error.unwrap_or_else(|| {
+                    crate::i18n::text("training.pending", crate::i18n::Language::En).unwrap()
+                }))
+            } else {
+                response
+            };
+            if response.clicked() {
                 action = Some(command);
             }
         }

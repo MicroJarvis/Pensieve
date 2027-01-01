@@ -4,8 +4,9 @@ use super::{AssetId, Handles, Studio, egui, egui_wgpu};
 use pensieve_application::{
     offline_eval::MetricResult,
     pipeline::{
-        Control, DEFAULT_MAX_FRAMES, Error, JobConfig, LocalSolver, MAX_VIDEO_FRAMES,
-        MIN_VIDEO_FRAMES, Observer, Pipeline, Report, Stage, is_video_path, read_config,
+        Control, DEFAULT_MAX_FRAMES, Error, InspectionSummary, JobConfig, LocalSolver, MAX_PHOTOS,
+        MAX_VIDEO_FRAMES, MIN_PHOTOS, MIN_VIDEO_FRAMES, Observer, Pipeline, Report, Stage,
+        is_video_path, read_config,
     },
 };
 use pensieve_core::Cancellation;
@@ -15,6 +16,7 @@ use pensieve_viewport::{
     live::{Completed, Latest, Telemetry},
 };
 use std::{
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::JoinHandle,
@@ -68,9 +70,12 @@ struct Mailbox {
     control: Control,
     camera: Navigation,
     frames: Option<Latest<Image>>,
+    inspection: Option<InspectionSummary>,
+    inspection_confirmed: bool,
 }
 struct Preview {
     shared: Arc<Mutex<Mailbox>>,
+    cancel: Cancellation,
     pool: [Image; 3],
     owner: Handles,
 }
@@ -122,6 +127,24 @@ impl Observer for Preview {
         Ok(())
     }
     fn step(&mut self, _: Telemetry) {}
+
+    fn confirm_inspection(&mut self, summary: &InspectionSummary) -> bool {
+        {
+            let mut mailbox = self.shared.lock().unwrap();
+            mailbox.inspection = Some(summary.clone());
+            mailbox.inspection_confirmed = false;
+        }
+        loop {
+            if self.cancel.is_cancelled() {
+                return false;
+            }
+            if self.shared.lock().unwrap().inspection_confirmed {
+                self.shared.lock().unwrap().inspection = None;
+                return true;
+            }
+            std::thread::park_timeout(Duration::from_millis(50));
+        }
+    }
 }
 
 struct Worker {
@@ -148,16 +171,19 @@ impl Worker {
             control: Control::Run,
             camera: Default::default(),
             frames: None,
+            inspection: None,
+            inspection_confirmed: false,
         }));
+        let cancel = Cancellation::default();
         let mut preview = Preview {
             shared: shared.clone(),
+            cancel: cancel.clone(),
             owner: studio.owner.clone(),
             pool: [slot()?, slot()?, slot()?],
         };
         let brush = studio.brush.clone();
         let asset = AssetId(studio.next);
         studio.next += 1;
-        let cancel = Cancellation::default();
         let token = cancel.clone();
         let thread = std::thread::Builder::new()
             .name("photo-training".into())
@@ -330,12 +356,16 @@ impl Workspace {
                 self.drop_path(file.path())
             }
             ui.heading("Train from photos / video");
+            let language = studio.preferences.language;
             ui.label(
-                "Drop a photo folder, video (.mp4, .mov, .m4v, .mkv, .webm, .avi), or job.json",
+                pensieve_ui::i18n::text("photos.drop_hint", language)
+                    .unwrap_or("Drop a photo folder, video, or job.json"),
             );
             let mut photos_changed = false;
             ui.horizontal(|ui| {
-                ui.label("Photos / Video");
+                ui.label(
+                    pensieve_ui::i18n::text("photos.input", language).unwrap_or("Photos / Video"),
+                );
                 photos_changed = ui
                     .add(egui::TextEdit::singleline(&mut self.photos).desired_width(f32::INFINITY))
                     .changed();
@@ -348,9 +378,19 @@ impl Workspace {
                 }
             }
             for (label, field) in [
-                ("Output folder", &mut self.output),
-                ("PLY path", &mut self.export),
-                ("SOG path", &mut self.sog_export),
+                (
+                    pensieve_ui::i18n::text("photos.output_folder", language)
+                        .unwrap_or("Output folder"),
+                    &mut self.output,
+                ),
+                (
+                    pensieve_ui::i18n::text("photos.ply_path", language).unwrap_or("PLY path"),
+                    &mut self.export,
+                ),
+                (
+                    pensieve_ui::i18n::text("photos.sog_path", language).unwrap_or("SOG path"),
+                    &mut self.sog_export,
+                ),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(label);
@@ -359,7 +399,10 @@ impl Workspace {
             }
             if self.is_video_input() || self.max_frames_override.is_some() {
                 ui.horizontal(|ui| {
-                    ui.label("Max video frames (2-64)");
+                    ui.label(
+                        pensieve_ui::i18n::text("photos.max_frames", language)
+                            .unwrap_or("Max video frames (2-64)"),
+                    );
                     let current = clamp_max_frames(self.max_frames);
                     let mut draft = current;
                     let response = ui
@@ -372,17 +415,27 @@ impl Workspace {
                                 })
                                 .speed(0.5),
                         )
-                        .on_hover_text(
-                            "Uniformly sample 2 to 64 frames across the full video duration (default 32).",
-                        );
+                        .on_hover_text(pensieve_ui::i18n::text("photos.max_frames_hint", language)
+                            .unwrap_or("Uniformly sample 2 to 64 frames across the full video duration (default 32)."));
                     if response.changed() {
                         self.apply_max_frames(draft);
                     }
                 });
             }
             ui.horizontal(|ui| {
-                ui.label("Steps");
+                ui.label(pensieve_ui::i18n::text("photos.steps", language).unwrap_or("Steps"));
                 ui.add(egui::DragValue::new(&mut self.steps));
+            });
+            ui.horizontal(|ui| {
+                ui.label(
+                    pensieve_ui::i18n::text("photos.steps_presets", language)
+                        .unwrap_or("Step presets"),
+                );
+                for steps in [1_000, 10_000, 30_000] {
+                    if ui.button(steps.to_string()).clicked() {
+                        self.steps = steps;
+                    }
+                }
             });
             ui.horizontal(|ui| {
                 ui.label("SOG version");
@@ -393,13 +446,27 @@ impl Workspace {
                 }
                 ui.add(version);
             });
-            ui.label("Relative export paths use the output folder. Existing files are preserved.");
+            ui.label(
+                pensieve_ui::i18n::text("photos.path_hint", language).unwrap_or(
+                    "Relative export paths use the output folder. Existing files are preserved.",
+                ),
+            );
             if let Some(path) = &self.cancel_file {
                 ui.label(format!("Cancel file {}", path.display()));
             }
             let mut close = false;
             ui.horizontal(|ui| {
-                if ui.button("Solve and train").clicked() {
+                let preflight = self.preflight_reason();
+                let solve = ui
+                    .add_enabled(
+                        preflight.is_none(),
+                        egui::Button::new(
+                            pensieve_ui::i18n::text("photos.solve", language)
+                                .unwrap_or("Solve and train"),
+                        ),
+                    )
+                    .on_disabled_hover_text(preflight.as_deref().unwrap_or(""));
+                if solve.clicked() {
                     self.error = None;
                     self.controls.reset_view();
                     match Worker::start(studio, self.config()) {
@@ -408,7 +475,9 @@ impl Workspace {
                     }
                     ui.ctx().request_repaint();
                 }
-                close = ui.button("Close").clicked();
+                close = ui
+                    .button(pensieve_ui::i18n::text("photos.close", language).unwrap_or("Close"))
+                    .clicked();
             });
             if let Some(e) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, e);
@@ -462,6 +531,33 @@ impl Workspace {
             return true;
         }
         let mut mailbox = worker.shared.lock().unwrap();
+        if let Some(summary) = &mailbox.inspection {
+            let language = studio.preferences.language;
+            ui.separator();
+            ui.label(
+                pensieve_ui::i18n::text("photos.inspection_ready", language)
+                    .unwrap_or("Reconstruction is ready for review."),
+            );
+            ui.label(format!(
+                "{}/{} views · {:.0}%",
+                summary.registered_views,
+                summary.views,
+                summary.registration_rate * 100.
+            ));
+            if let Some(warning) = &summary.warning {
+                ui.colored_label(ui.visuals().warn_fg_color, warning);
+            }
+            if ui
+                .button(
+                    pensieve_ui::i18n::text("photos.confirm_inspection", language)
+                        .unwrap_or("Confirm reconstruction and train"),
+                )
+                .clicked()
+            {
+                mailbox.inspection_confirmed = true;
+                worker.thread.as_ref().unwrap().thread().unpark();
+            }
+        }
         if let Some(frame) = mailbox.frames.as_mut().and_then(Latest::take) {
             self.shown = Some(frame);
         }
@@ -524,6 +620,84 @@ impl Workspace {
             }
         }
         true
+    }
+
+    fn preflight_reason(&self) -> Option<String> {
+        let path = Path::new(self.photos.trim());
+        let bilingual = |key: &str| {
+            format!(
+                "{} / {}",
+                pensieve_ui::i18n::text(key, pensieve_ui::i18n::Language::Zh).unwrap_or(key),
+                pensieve_ui::i18n::text(key, pensieve_ui::i18n::Language::En).unwrap_or(key)
+            )
+        };
+        if self.photos.trim().is_empty() {
+            return Some(
+                pensieve_ui::i18n::text(
+                    "photos.reason_missing_input",
+                    pensieve_ui::i18n::Language::En,
+                )
+                .unwrap_or("Choose a photo folder or video file.")
+                .to_owned(),
+            );
+        }
+        if self.output.trim().is_empty() {
+            return Some(bilingual("photos.reason_output"));
+        }
+        if self.steps == 0 {
+            return Some(bilingual("photos.reason_steps"));
+        }
+        if !(2..=3).contains(&self.sog_version) {
+            return Some(bilingual("photos.reason_sog_version"));
+        }
+        if let Some(max_frames) = self.max_frames_override
+            && !(MIN_VIDEO_FRAMES..=MAX_VIDEO_FRAMES).contains(&max_frames)
+        {
+            return Some(bilingual("photos.reason_max_frames"));
+        }
+        if self.is_video_input()
+            && !(MIN_VIDEO_FRAMES..=MAX_VIDEO_FRAMES).contains(&self.max_frames)
+        {
+            return Some(bilingual("photos.reason_max_frames"));
+        }
+        if path.is_dir() {
+            let count = fs::read_dir(path)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                .filter(|entry| {
+                    entry
+                        .path()
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "jpeg" | "jpg" | "png" | "tif" | "tiff"
+                            )
+                        })
+                })
+                .count();
+            if count < MIN_PHOTOS {
+                return Some(format!(
+                    "至少需要 {MIN_PHOTOS} 张有效图片，当前 {count} 张 / At least {MIN_PHOTOS} valid images are required, found {count}"
+                ));
+            }
+            if count > MAX_PHOTOS {
+                return Some(format!(
+                    "最多支持 {MAX_PHOTOS} 张有效图片，当前 {count} 张 / At most {MAX_PHOTOS} valid images are supported, found {count}"
+                ));
+            }
+        } else if !is_video_path(path) {
+            return Some(
+                pensieve_ui::i18n::text("photos.reason_input", pensieve_ui::i18n::Language::En)
+                    .unwrap_or("Choose a photo folder or supported video file.")
+                    .to_owned(),
+            );
+        }
+        None
     }
 }
 
@@ -665,6 +839,62 @@ mod tests {
         assert_eq!(ws.max_frames, 24);
         assert_eq!(ws.config().max_frames, Some(24));
         assert!(ws.config().validate().is_ok());
+    }
+
+    #[test]
+    fn preflight_rejects_fewer_than_three_valid_images_with_bilingual_reason() {
+        use super::*;
+        let root = tempfile::tempdir().unwrap();
+        for name in ["a.png", "b.png"] {
+            std::fs::write(root.path().join(name), b"fixture").unwrap();
+        }
+        let ws = Workspace {
+            photos: root.path().display().to_string(),
+            output: root.path().join("output").display().to_string(),
+            ..Default::default()
+        };
+        let reason = ws.preflight_reason().unwrap();
+        assert!(reason.contains("至少需要 3 张有效图片"));
+        assert!(reason.contains("At least 3 valid images are required"));
+    }
+
+    #[test]
+    fn preflight_rejects_invalid_loaded_video_limit_before_starting_worker() {
+        use super::*;
+        let ws = Workspace {
+            photos: "/tmp/clips/scene.mp4".into(),
+            output: "/tmp/clips/scene_pensieve".into(),
+            max_frames_override: Some(MAX_VIDEO_FRAMES + 1),
+            ..Default::default()
+        };
+        let reason = ws.preflight_reason().unwrap();
+        assert!(reason.contains("视频帧上限必须在 2 到 64 之间"));
+        assert!(reason.contains("The video frame limit must be between 2 and 64"));
+    }
+
+    #[test]
+    fn step_presets_and_export_paths_are_reproducible() {
+        use super::*;
+        let mut ws = Workspace {
+            photos: "/tmp/photos".into(),
+            output: "/tmp/job-output".into(),
+            ..Default::default()
+        };
+        for (steps, expected) in [(1_000, 1_000), (10_000, 10_000), (30_000, 30_000)] {
+            ws.steps = steps;
+            assert_eq!(ws.config().steps, expected);
+        }
+        ws.export = "nested/model.ply".into();
+        ws.sog_export = "nested/model.sog".into();
+        let config = ws.config();
+        assert_eq!(
+            config.destination(),
+            std::path::PathBuf::from("/tmp/job-output/nested/model.ply")
+        );
+        assert_eq!(
+            config.sog_destination(),
+            Some("/tmp/job-output/nested/model.sog".into())
+        );
     }
 
     #[test]

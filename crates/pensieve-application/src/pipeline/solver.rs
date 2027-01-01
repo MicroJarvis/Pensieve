@@ -1,5 +1,5 @@
 use super::{Error, Stage};
-use crate::handoff::{Purpose, Wizard};
+use crate::handoff::{Purpose, Revision, Wizard};
 use pensieve_core::Cancellation;
 use pensieve_io::{dataset::View, loopmap, media};
 use pensieve_reconstruction::{Reconstruction, ScalePolicy, loopmap::Profile};
@@ -11,6 +11,30 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+pub const MIN_PHOTOS: usize = 3;
+pub const MAX_PHOTOS: usize = 64;
+
+fn inspection_summary(views: usize, registered_views: usize) -> crate::pipeline::InspectionSummary {
+    let registration_rate = if views == 0 {
+        0.
+    } else {
+        registered_views as f32 / views as f32
+    };
+    let warning = (registration_rate < 0.8).then(|| {
+        format!(
+            "注册率较低（{:.0}%），结果可能不稳定 / Low registration rate ({:.0}%), results may be unstable",
+            registration_rate * 100.,
+            registration_rate * 100.
+        )
+    });
+    crate::pipeline::InspectionSummary {
+        views,
+        registered_views,
+        registration_rate,
+        warning,
+    }
+}
 
 /// Receives a private directory of ordered upright RGB PNGs. The caller
 /// validates solver output and the immutable input binding before delivery.
@@ -85,6 +109,29 @@ pub(super) struct Dataset {
     pub model: Reconstruction,
     pub views: Vec<View>,
     pub digest: String,
+    wizard: Wizard,
+    revision: Revision,
+    summary: crate::pipeline::InspectionSummary,
+}
+
+impl Dataset {
+    pub fn inspection_summary(&self) -> crate::pipeline::InspectionSummary {
+        self.summary.clone()
+    }
+
+    pub fn confirm(mut self) -> Result<Self, Error> {
+        self.wizard
+            .confirm(&self.revision)
+            .map_err(|e| format!("confirmation: {e:?}"))?;
+        let mut delivered = None;
+        self.wizard
+            .deliver(&self.revision, Some(Purpose::Training), |_, model| {
+                delivered = Some(model.clone())
+            })
+            .map_err(|e| format!("delivery: {e:?}"))?;
+        self.model = delivered.ok_or("missing training handoff")?;
+        Ok(self)
+    }
 }
 
 fn photos(folder: &Path) -> Result<Vec<PathBuf>, Error> {
@@ -106,8 +153,10 @@ fn photos(folder: &Path) -> Result<Vec<PathBuf>, Error> {
             paths.push(path);
         }
     }
-    if !(2..=64).contains(&paths.len()) {
-        return Err("expected 2 to 64 PNG, JPEG or TIFF photos".into());
+    if !(MIN_PHOTOS..=MAX_PHOTOS).contains(&paths.len()) {
+        return Err(format!(
+            "at least {MIN_PHOTOS} and at most {MAX_PHOTOS} valid PNG, JPEG or TIFF photos are required / 至少需要 {MIN_PHOTOS} 张且最多 {MAX_PHOTOS} 张有效 PNG、JPEG 或 TIFF 图片"
+        ).into());
     }
     paths.sort();
     Ok(paths)
@@ -122,6 +171,7 @@ pub fn stage_photos(
 }
 
 fn stage(folder: &Path, images: &Path, cancel: &Cancellation) -> Result<Vec<[u8; 32]>, Error> {
+    cancel.check()?;
     fs::create_dir(images)?;
     let mut hashes = Vec::new();
     let mut size = None;
@@ -180,16 +230,17 @@ pub(super) fn prepare(
         .inspect_job(&root, imported.model())
         .map_err(|e| format!("inspection: {e:?}"))?;
     let inspection = wizard.current().ok_or("inspection revoked")?;
-    if inspection.views().len() != hashes.len()
-        || inspection.views().iter().any(|view| {
-            view.tracks.is_empty()
-                || view
-                    .tracks
-                    .iter()
-                    .any(|t| t.residual().is_none_or(|r| r > 12.))
-        })
-    {
-        return Err("missing view or invalid reprojection".into());
+    if inspection.views().len() != hashes.len() {
+        return Err("missing view / 缺少视图".into());
+    }
+    let registered_views = inspection.registered_views();
+    if registered_views < 2 {
+        return Err(format!(
+            "registration is too low: {registered_views}/{} valid views / 注册率过低：{registered_views}/{} 个有效视图",
+            inspection.views().len(),
+            inspection.views().len()
+        )
+        .into());
     }
     // Never seed colors from an unrelated solver capture. LocalJob uses
     // one-based dense image IDs and original pixel centers at index + 0.5.
@@ -205,17 +256,9 @@ pub(super) fn prepare(
         }
     }
     let revision = inspection.revision().clone();
+    let summary = inspection_summary(inspection.views().len(), registered_views);
     cancel.check()?;
-    wizard
-        .confirm(&revision)
-        .map_err(|e| format!("confirmation: {e:?}"))?;
-    let mut delivered = None;
-    wizard
-        .deliver(&revision, Some(Purpose::Training), |_, model| {
-            delivered = Some(model.clone())
-        })
-        .map_err(|e| format!("delivery: {e:?}"))?;
-    let model = delivered.ok_or("missing training handoff")?;
+    let model = inspection.model().clone();
     let min_depth = model
         .manifest()
         .points
@@ -230,5 +273,63 @@ pub(super) fn prepare(
         model,
         views,
         digest: revision.digest().into(),
+        wizard,
+        revision,
+        summary,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_photo(root: &Path, name: &str) {
+        image::RgbImage::new(32, 24).save(root.join(name)).unwrap();
+    }
+
+    #[test]
+    fn stage_rejects_fewer_than_three_valid_photos() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("staged");
+        write_photo(root.path(), "a.png");
+        write_photo(root.path(), "b.png");
+        let error = stage_photos(root.path(), &output, &Cancellation::default()).unwrap_err();
+        assert!(error.to_string().contains("at least 3"));
+    }
+
+    #[test]
+    fn stage_accepts_three_valid_photos_and_preserves_deterministic_order() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("staged");
+        for name in ["c.png", "a.png", "b.png"] {
+            write_photo(root.path(), name);
+        }
+        let hashes = stage_photos(root.path(), &output, &Cancellation::default()).unwrap();
+        assert_eq!(hashes.len(), 3);
+        assert!(output.join("000.png").is_file());
+        assert!(output.join("001.png").is_file());
+        assert!(output.join("002.png").is_file());
+    }
+
+    #[test]
+    fn cancelled_staging_does_not_create_an_output_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("staged");
+        for name in ["a.png", "b.png", "c.png"] {
+            write_photo(root.path(), name);
+        }
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        assert!(stage_photos(root.path(), &output, &cancel).is_err());
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn low_registration_has_a_bilingual_warning_and_full_registration_is_clear() {
+        let low = inspection_summary(3, 2);
+        assert!(low.warning.as_deref().is_some_and(|warning| {
+            warning.contains("注册率较低") && warning.contains("Low registration rate")
+        }));
+        assert!(inspection_summary(3, 3).warning.is_none());
+    }
 }

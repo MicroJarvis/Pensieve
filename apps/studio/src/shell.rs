@@ -168,7 +168,7 @@ pub(super) struct Shell {
     path: String,
     pub(super) busy: bool,
     jobs: jobs::Tasks,
-    center: Option<Rect>,
+    pub(super) center: Option<Rect>,
     overlay: Option<Rect>,
     pub(super) scene_rect: Option<Rect>,
     pub(super) popup_buttons: Vec<egui::PointerButton>,
@@ -575,7 +575,7 @@ impl Studio {
         self.sync_shell();
     }
 
-    fn execute_shell(&mut self, command: Command) {
+    pub(super) fn execute_shell(&mut self, command: Command) {
         use Command::*;
         if matches!(command, Save | SaveAs) {
             if self
@@ -721,6 +721,9 @@ impl Studio {
             return;
         }
         if !self.populated() {
+            if command == Inspect {
+                self.work_panel = None;
+            }
             return;
         }
         let next = match command {
@@ -748,6 +751,12 @@ impl Studio {
                 return;
             }
         };
+        // A mode switch only hides the center work panel. Its worker state is
+        // retained so training can continue while the shell returns to the
+        // normal browse/view surface.
+        if self.work_panel.is_some() && next != Mode::Train {
+            self.work_panel = None;
+        }
         if next == self.shell.mode {
             return;
         }
@@ -943,11 +952,11 @@ impl Studio {
             Import => self.shell.open_import(),
             Export => self.open_export(Scope::Scene),
             LegacyExport => self.shell.dialog = Dialog::LegacyExport,
-            Media | Photos => self.photos = Some(Default::default()),
+            Media | Photos => self.open_work_panel(super::WorkPanel::Photos),
             Project => self.project = Some(Default::default()),
             Actions => self.actions = Some(Default::default()),
-            Inspect => self.inspection = Some(Default::default()),
-            Training => self.training = Some(Default::default()),
+            Inspect => self.open_work_panel(super::WorkPanel::Inspection),
+            Training => self.open_work_panel(super::WorkPanel::Training),
             Edit | Script => self.open_editor(),
             Diagnostics => self.shell.diagnostic = true,
             Language(lang) => self.set_language(ctx, lang),
@@ -1577,10 +1586,10 @@ impl Studio {
                     Mode::Train => {
                         ui.add_enabled_ui(!self.shell.busy, |ui| {
                             if ui.button(self.tr("menu.photos")).clicked() {
-                                self.photos = Some(Default::default());
+                                self.open_work_panel(super::WorkPanel::Photos);
                             }
                             if ui.button(self.tr("menu.training")).clicked() {
-                                self.training = Some(Default::default());
+                                self.open_work_panel(super::WorkPanel::Training);
                             }
                         });
                     }
@@ -2283,6 +2292,7 @@ impl Studio {
                 }
                 self.draw_view(ui, current, false);
             });
+        self.show_work_panel(ui, current);
         self.shell.overlay = self
             .shell
             .chrome
