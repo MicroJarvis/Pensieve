@@ -5,7 +5,7 @@
 //! gizmo entry points used by Studio. The shell test boots the default darkroom
 //! through the real offscreen Metal harness.
 
-use eframe::egui::{Event, Key, Modifiers};
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use pensieve_editor::{
     ModifierAdjustment, ModifierNode, ModifierScope,
     document::{Document, Instance, Kind, Node, Scene},
@@ -314,6 +314,253 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
             assert!(desktop.native.app.phase2_error().is_none());
         }
         assert!(desktop.native.app.viewer.preview().is_some());
+        let node = desktop.native.app.viewer.preview().unwrap();
+        desktop
+            .native
+            .app
+            .phase2_prepare_pointer_fixture(node)
+            .unwrap();
+        desktop.draw(vec![]);
+        desktop.draw(vec![]);
+        let (gizmo_point, _crop_point) = desktop
+            .native
+            .app
+            .phase2_pointer_handles(node)
+            .expect("default Studio gizmo and crop handles");
+        let history = desktop.native.app.phase2_editor_history_cursor().unwrap();
+        let transform_before = desktop
+            .native
+            .app
+            .phase2_modifier_value(node, ModifierId(1))
+            .unwrap();
+        assert!(desktop.native.app.phase2_pointer_hit(gizmo_point));
+        let gizmo_end = Pos2::new(gizmo_point.x + 40., gizmo_point.y);
+        desktop.draw(vec![
+            Event::PointerMoved(gizmo_point),
+            Event::PointerButton {
+                pos: gizmo_point,
+                pressed: true,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert!(desktop.native.app.phase2_viewport_drag_active());
+        assert_eq!(
+            desktop.native.app.phase2_editor_history_cursor(),
+            Some(history)
+        );
+        desktop.draw(vec![Event::PointerMoved(gizmo_end)]);
+        assert_eq!(
+            desktop.native.app.phase2_editor_history_cursor(),
+            Some(history)
+        );
+        assert_ne!(
+            desktop
+                .native
+                .app
+                .phase2_preview_modifier_value(node, ModifierId(1)),
+            Some(transform_before.clone())
+        );
+        desktop.draw(vec![Event::PointerButton {
+            pos: gizmo_end,
+            pressed: false,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        }]);
+        let committed_history = desktop.native.app.phase2_editor_history_cursor().unwrap();
+        assert_eq!(committed_history, history + 1);
+        assert!(desktop.native.app.phase2_editor_undo().unwrap());
+        assert_eq!(
+            desktop
+                .native
+                .app
+                .phase2_modifier_value(node, ModifierId(1)),
+            Some(transform_before.clone())
+        );
+        assert!(desktop.native.app.phase2_editor_redo().unwrap());
+        let transform_after = desktop
+            .native
+            .app
+            .phase2_modifier_value(node, ModifierId(1))
+            .unwrap();
+        assert_ne!(transform_after, transform_before);
+        assert!(!desktop.has("Task failed"));
+        assert!(desktop.native.app.phase2_error().is_none());
+
+        let (gizmo_point, _) = desktop
+            .native
+            .app
+            .phase2_pointer_handles(node)
+            .expect("gizmo after redo");
+        let cancel_end = Pos2::new(gizmo_point.x + 40., gizmo_point.y);
+        let history_before_cancel = desktop.native.app.phase2_editor_history_cursor().unwrap();
+        desktop.draw(vec![
+            Event::PointerMoved(gizmo_point),
+            Event::PointerButton {
+                pos: gizmo_point,
+                pressed: true,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        desktop.draw(vec![Event::PointerMoved(cancel_end)]);
+        desktop.draw(vec![Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(
+            desktop.native.app.phase2_editor_history_cursor(),
+            Some(history_before_cancel)
+        );
+        assert_eq!(
+            desktop
+                .native
+                .app
+                .phase2_modifier_value(node, ModifierId(1)),
+            Some(transform_after)
+        );
+        assert!(!desktop.has("Task failed"));
+        assert!(desktop.native.app.phase2_error().is_none());
+
+        let crop_before = desktop
+            .native
+            .app
+            .phase2_modifier_value(node, ModifierId(2))
+            .unwrap();
+        let (_, crop_point) = desktop
+            .native
+            .app
+            .phase2_pointer_handles(node)
+            .expect("crop after gizmo");
+        let crop_end = Pos2::new(crop_point.x + 40., crop_point.y);
+        let crop_history = desktop.native.app.phase2_editor_history_cursor().unwrap();
+        desktop.draw(vec![
+            Event::PointerMoved(crop_point),
+            Event::PointerButton {
+                pos: crop_point,
+                pressed: true,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        desktop.draw(vec![Event::PointerMoved(crop_end)]);
+        assert_eq!(
+            desktop.native.app.phase2_editor_history_cursor(),
+            Some(crop_history)
+        );
+        assert_ne!(
+            desktop
+                .native
+                .app
+                .phase2_preview_modifier_value(node, ModifierId(2)),
+            Some(crop_before.clone())
+        );
+        desktop.draw(vec![Event::PointerButton {
+            pos: crop_end,
+            pressed: false,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(
+            desktop.native.app.phase2_editor_history_cursor(),
+            Some(crop_history + 1)
+        );
+        assert!(!desktop.has("Task failed"));
+        assert!(desktop.native.app.phase2_error().is_none());
+
+        let crop_after = desktop
+            .native
+            .app
+            .phase2_modifier_value(node, ModifierId(2))
+            .unwrap();
+        let (_, crop_point) = desktop
+            .native
+            .app
+            .phase2_pointer_handles(node)
+            .expect("crop Esc handle");
+        let crop_cancel_end = Pos2::new(crop_point.x + 40., crop_point.y);
+        let crop_cancel_history = desktop.native.app.phase2_editor_history_cursor().unwrap();
+        desktop.draw(vec![
+            Event::PointerMoved(crop_point),
+            Event::PointerButton {
+                pos: crop_point,
+                pressed: true,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        desktop.draw(vec![Event::PointerMoved(crop_cancel_end)]);
+        desktop.draw(vec![Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(
+            desktop.native.app.phase2_editor_history_cursor(),
+            Some(crop_cancel_history)
+        );
+        assert_eq!(
+            desktop
+                .native
+                .app
+                .phase2_modifier_value(node, ModifierId(2)),
+            Some(crop_after)
+        );
+        assert!(!desktop.has("Task failed"));
+        assert!(desktop.native.app.phase2_error().is_none());
+
+        let readonly_before = desktop
+            .native
+            .app
+            .phase2_modifier_value(node, ModifierId(2))
+            .unwrap();
+        desktop.native.app.input.as_mut().unwrap().context.read_only = true;
+        let (_, crop_point) = desktop
+            .native
+            .app
+            .phase2_pointer_handles(node)
+            .expect("crop read-only handle");
+        desktop.draw(vec![
+            Event::PointerMoved(crop_point),
+            Event::PointerButton {
+                pos: crop_point,
+                pressed: true,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerMoved(Pos2::new(crop_point.x + 40., crop_point.y)),
+            Event::PointerButton {
+                pos: Pos2::new(crop_point.x + 40., crop_point.y),
+                pressed: false,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(
+            desktop.native.app.phase2_editor_history_cursor(),
+            Some(crop_history + 1)
+        );
+        assert_ne!(
+            desktop
+                .native
+                .app
+                .phase2_modifier_value(node, ModifierId(2)),
+            Some(crop_before)
+        );
+        assert_eq!(
+            desktop
+                .native
+                .app
+                .phase2_modifier_value(node, ModifierId(2)),
+            Some(readonly_before)
+        );
+        assert!(!desktop.has("Task failed"));
+        assert!(desktop.native.app.phase2_error().is_none());
         desktop.native.app.mark_scene_saved();
         assert!(!desktop.native.app.exit_dirty());
         desktop.language(Language::Zh);

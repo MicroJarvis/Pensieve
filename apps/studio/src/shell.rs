@@ -119,6 +119,11 @@ impl Shell {
         self.mode == Mode::Edit
     }
 
+    #[allow(dead_code)]
+    pub(super) fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+    }
+
     pub(super) fn playing(&self) -> bool {
         self.playing
     }
@@ -450,7 +455,7 @@ impl Studio {
         self.apply_point_modifier_in_edit(Modifier::Hide);
     }
 
-    fn commit_modifier_adjustment(
+    pub(super) fn commit_modifier_adjustment(
         &mut self,
         node: pensieve_application::viewer::SceneNodeId,
         adjustment: ModifierAdjustment,
@@ -1518,6 +1523,12 @@ impl Studio {
 
     pub(super) fn execute_shell(&mut self, command: Command) {
         use Command::*;
+        match command {
+            Translate => self.gizmo_tool = super::GizmoTool::Translate,
+            Rotate => self.gizmo_tool = super::GizmoTool::Rotate,
+            Scale => self.gizmo_tool = super::GizmoTool::Scale,
+            _ => {}
+        }
         if matches!(command, Edit | Translate | Rotate | Scale) && self.scene_read_only() {
             self.shell.warning = Some("scene.edit_read_only");
             return;
