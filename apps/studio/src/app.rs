@@ -34,6 +34,8 @@ pub mod intent;
 mod macos;
 #[path = "photos.rs"]
 mod photos;
+#[path = "preview.rs"]
+mod preview;
 #[path = "scene_bridge.rs"]
 pub(crate) mod scene_bridge;
 #[path = "shell.rs"]
@@ -3193,7 +3195,7 @@ impl Studio {
                         match workspace.show(
                             area,
                             current,
-                            self.viewer.gpu(),
+                            self.viewer.share_gpu(),
                             &self.brush,
                             self.preferences.language,
                         ) {

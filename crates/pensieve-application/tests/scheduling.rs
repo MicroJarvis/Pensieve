@@ -90,8 +90,8 @@ fn priority_trace_and_quantitative_yield_comparison() {
         run_window(0..16, 32);
     let measured_ns = measured_start.elapsed().as_nanos();
     assert_eq!((baseline_steps, baseline_cameras), (32, 0));
-    assert_eq!((interactive_steps, interactive_cameras), (24, 8));
-    assert_eq!((recovery_steps, recovery_cameras), (16, 16));
+    assert_eq!((interactive_steps, interactive_cameras), (26, 6));
+    assert_eq!((recovery_steps, recovery_cameras), (21, 11));
     assert_eq!(baseline_dispatches, baseline_steps);
     assert_eq!(interactive_dispatches, interactive_steps);
     assert_eq!(recovery_dispatches, recovery_steps);

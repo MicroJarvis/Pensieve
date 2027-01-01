@@ -272,7 +272,6 @@ fn train(
     let mut queue = Queue::new(session);
     let started = Instant::now();
     let mut rendered = None;
-    let mut next = started;
     let mut last = None;
     let mut sequence = 0;
     // The validation slice is held out of every optimizer update.
@@ -309,7 +308,7 @@ fn train(
         let paused = queue.session().state() == RunState::Paused;
         if let (Some(sample), Some(camera)) = (last, job.observer.camera()) {
             let changed = rendered != Some((sample, camera));
-            if changed && (completed || paused || Instant::now() >= next) {
+            if changed {
                 sequence += 1;
                 queue.request_camera(sequence, camera);
                 let work = queue.dispatch_boundary().ok_or("missing camera ticket")?;
@@ -317,7 +316,6 @@ fn train(
                 queue.complete(&work, result.is_ok());
                 result?;
                 rendered = Some((sample, camera));
-                next = Instant::now() + Duration::from_millis(125);
             }
         }
         if completed {

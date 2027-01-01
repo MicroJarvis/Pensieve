@@ -526,6 +526,11 @@ entries![
         "本地 synthetic-97 · 拖动旋转 · 滚轮缩放",
         "Local synthetic-97 · drag to orbit · scroll to zoom"
     ),
+    (
+        "training.session_readonly",
+        "训练会话 {id} · 只读预览",
+        "Training session {id} · read-only preview"
+    ),
     ("training.step", "步数", "Step"),
     ("training.loss", "损失", "Loss"),
     (
