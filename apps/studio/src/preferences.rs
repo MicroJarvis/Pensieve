@@ -185,15 +185,20 @@ impl UiPreferences {
     }
 
     pub fn relocate_recent(&mut self, old: &Path, new: &Path, opened_at: u64) -> bool {
-        let Some(entry) = self
+        let Some(index) = self
             .recent_projects
-            .iter_mut()
-            .find(|entry| entry.path == old)
+            .iter()
+            .position(|entry| entry.path == old)
         else {
             return false;
         };
+        let mut entry = self.recent_projects.remove(index);
+        self.recent_projects
+            .retain(|candidate| candidate.path != new);
         entry.path = new.to_path_buf();
         entry.opened_at = opened_at;
+        self.recent_projects
+            .insert(index.min(self.recent_projects.len()), entry);
         true
     }
 
@@ -368,6 +373,20 @@ mod tests {
         preferences.remove_recent(&new);
         assert!(preferences.recent_projects.is_empty());
         assert!(!old.exists() && !new.exists());
+    }
+
+    #[test]
+    fn relocation_deduplicates_an_existing_target_path() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("old.pensieve");
+        let target = dir.path().join("target.pensieve");
+        let mut preferences = UiPreferences::default();
+        preferences.record_recent(&target, 10);
+        preferences.record_recent(&old, 20);
+        assert!(preferences.relocate_recent(&old, &target, 30));
+        assert_eq!(preferences.recent_projects.len(), 1);
+        assert_eq!(preferences.recent_projects[0].path, target);
+        assert_eq!(preferences.recent_projects[0].opened_at, 30);
     }
 
     #[test]

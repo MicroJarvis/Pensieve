@@ -80,7 +80,6 @@ pub struct SceneBridge {
     cursor: usize,
     read_only: bool,
     fail_next_publish: bool,
-    transient_visibility_redo: bool,
 }
 
 #[allow(dead_code)]
@@ -108,7 +107,7 @@ impl SceneBridge {
     }
 
     pub fn redo_len(&self) -> usize {
-        self.history.len().saturating_sub(self.cursor) + usize::from(self.transient_visibility_redo)
+        self.history.len().saturating_sub(self.cursor)
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -211,7 +210,6 @@ impl SceneBridge {
         after: SceneState,
         pins: BTreeMap<AssetId, AssetPin>,
     ) {
-        self.transient_visibility_redo = false;
         Self::reconcile(&mut self.pins, &after, pins);
         if self.cursor < self.history.len() {
             self.history.truncate(self.cursor);
@@ -563,6 +561,9 @@ impl SceneBridge {
             return Err(SceneBridgeError::NoOp);
         }
         self.commit(viewer, "transform", |state| {
+            if let Some(id) = selected.iter().find(|id| Self::protected(**id)) {
+                return Err(SceneBridgeError::ProtectedNode(*id));
+            }
             let mut roots = selected.clone();
             for id in &selected {
                 let mut parent = state
@@ -586,7 +587,7 @@ impl SceneBridge {
             }
             let delta_matrix = Mat4::from_scale_rotation_translation(
                 Vec3::from_array(delta.scale),
-                Quat::from_array(delta.rotation_xyzw),
+                Quat::from_array(delta.rotation_xyzw).normalize(),
                 Vec3::from_array(delta.translation),
             );
             let mut world_cache = BTreeMap::new();
@@ -611,6 +612,16 @@ impl SceneBridge {
                         .get(&ancestor)
                         .ok_or(SceneBridgeError::MissingNode(ancestor))?
                         .parent;
+                }
+                let parent_world = node
+                    .parent
+                    .map(|parent| world_matrix(state, parent, &mut world_cache))
+                    .transpose()?
+                    .unwrap_or(Mat4::IDENTITY);
+                if !parent_world.is_finite() || parent_world.determinant().abs() <= 1e-8 {
+                    return Err(SceneBridgeError::SingularTransform(
+                        node.parent.unwrap_or(*id),
+                    ));
                 }
                 let world = world_matrix(state, *id, &mut world_cache)?;
                 if !world.is_finite() || world.determinant().abs() <= 1e-8 {
@@ -643,6 +654,16 @@ impl SceneBridge {
                     .map(|parent| world_matrix(state, parent, &mut world_cache))
                     .transpose()?
                     .unwrap_or(Mat4::IDENTITY);
+                if !parent.is_finite() || parent.determinant().abs() <= 1e-8 {
+                    return Err(SceneBridgeError::SingularTransform(
+                        state
+                            .project
+                            .nodes()
+                            .get(&id)
+                            .and_then(|node| node.parent)
+                            .unwrap_or(id),
+                    ));
+                }
                 let updated_local = parent.inverse() * updated_world;
                 if !updated_local.is_finite() || updated_local.determinant().abs() <= 1e-8 {
                     return Err(SceneBridgeError::InvalidTransform);
@@ -824,11 +845,6 @@ impl SceneBridge {
 
     fn replay(&mut self, viewer: &mut Viewer, undo: bool) -> Result<bool, SceneBridgeError> {
         self.ensure_writable()?;
-        if viewer.has_view_overrides() {
-            viewer.clear_view_overrides();
-            self.transient_visibility_redo = true;
-            return Ok(false);
-        }
         let (before, after) = if undo {
             let Some(tx) = self.cursor.checked_sub(1).and_then(|i| self.history.get(i)) else {
                 return Ok(false);

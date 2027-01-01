@@ -419,6 +419,8 @@ entries![
         "Transforms cannot be edited in read-only projects."
     ),
     ("scene.transform", "变换", "Transform"),
+    ("scene.transform_current", "当前变换", "Current transform"),
+    ("scene.mixed", "混合", "Mixed"),
     ("scene.local_space", "局部空间", "Local space"),
     ("scene.world_space", "世界空间", "World space"),
     ("scene.transform_delta", "平移增量", "Translation delta"),

@@ -447,6 +447,20 @@ impl Studio {
             }
             return;
         }
+        if command == Visibility {
+            if self.shell.rename.is_some() || self.shell.covered() {
+                return;
+            }
+            let Some(id) = self.targets.active().or(self.viewer.preview()) else {
+                return;
+            };
+            let visible = !self.viewer.eye_visible(id);
+            if let Err(error) = self.viewer.set_view_visibility(id, visible) {
+                self.error = Some(error.to_string());
+            }
+            self.sync_shell();
+            return;
+        }
         if matches!(command, Undo | Redo) {
             if self.scene_read_only() {
                 return;
@@ -634,19 +648,31 @@ impl Studio {
             Ok(mounted) => {
                 if self.clear_document() {
                     let recent_path = mounted.path.clone();
+                    let relocation = self.recent_relocation.clone();
                     self.document.mounted = Some(mounted);
                     self.document.saved = Some(self.viewer_scene());
                     let opened_at = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
-                    self.preferences.record_recent(&recent_path, opened_at);
+                    if let Some(old) = relocation {
+                        self.preferences
+                            .relocate_recent(&old, &recent_path, opened_at);
+                        self.recent_relocation = None;
+                    } else {
+                        self.preferences.record_recent(&recent_path, opened_at);
+                    }
                     if let Some(preferences) = &self.preference_file {
                         let _ = self.preferences.save(preferences);
                     }
+                } else {
+                    self.recent_relocation = None;
                 }
             }
-            Err(_) => self.shell.warning = Some("project.open_failed"),
+            Err(_) => {
+                self.recent_relocation = None;
+                self.shell.warning = Some("project.open_failed");
+            }
         }
     }
 
@@ -671,6 +697,7 @@ impl Studio {
         match item {
             New | Welcome | Open => {
                 self.shell.open_after_discard = None;
+                self.recent_relocation = None;
                 let intent = match item {
                     New => pensieve_ui::exit::ExitIntent::NewProject,
                     Welcome => pensieve_ui::exit::ExitIntent::Welcome,
@@ -1140,19 +1167,20 @@ impl Studio {
                 ui.separator();
                 ui.heading(self.tr(MODES.iter().find(|m| m.0 == self.shell.mode).unwrap().3));
                 ui.separator();
-                if let Some(mut visible) = self.viewer.visible()
-                    && ui
+                if let Some(id) = self.viewer.preview() {
+                    let mut visible = self.viewer.eye_visible(id);
+                    if ui
                         .add_enabled(
                             true,
                             egui::Checkbox::new(&mut visible, self.tr("scene.visible")),
                         )
                         .changed()
-                    && let Some(id) = self.viewer.preview()
-                    && let Err(error) =
-                        self.scene_bridge
-                            .set_visibility(&mut self.viewer, id, visible)
-                {
-                    self.scene_error(error);
+                        && let Err(error) = self.viewer.set_view_visibility(id, visible)
+                    {
+                        self.scene_error(super::scene_bridge::SceneBridgeError::Gpu(
+                            error.to_string(),
+                        ));
+                    }
                 }
                 if self.viewer.all_effectively_hidden()
                     && ui.button(self.tr("scene.restore_all_visibility")).clicked()
@@ -1161,6 +1189,7 @@ impl Studio {
                 }
                 if let Some(edit) = pensieve_ui::scene::scene_transform_controls(
                     ui,
+                    &self.viewer,
                     self.targets.selected(),
                     self.scene_read_only(),
                     self.preferences.language,
@@ -1213,6 +1242,27 @@ impl Studio {
                                 .count()
                                 .to_string(),
                         ),
+                        ("scene.parameters", "bytes", asset.bytes.to_string()),
+                    ] {
+                        ui.monospace(
+                            i18n::format(key, self.preferences.language, &[(arg, &value)]).unwrap(),
+                        );
+                    }
+                }
+                if self.shell.page == Page::Assets
+                    && self.viewer.selected_asset().is_none()
+                    && let Some(version) = self.asset_panel.browsing()
+                    && let Some(asset) = self
+                        .viewer
+                        .asset_cards()
+                        .into_iter()
+                        .find(|asset| asset.version == version)
+                {
+                    ui.strong(asset.name);
+                    for (key, arg, value) in [
+                        ("scene.points", "count", asset.points.to_string()),
+                        ("asset.sh", "count", asset.sh_degree.to_string()),
+                        ("asset.instances", "count", asset.instances.to_string()),
                         ("scene.parameters", "bytes", asset.bytes.to_string()),
                     ] {
                         ui.monospace(

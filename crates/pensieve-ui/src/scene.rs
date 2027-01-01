@@ -4,6 +4,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Button, Checkbox, Panel, RichText, ScrollArea, Sense, TextEdit, Ui};
 use pensieve_application::viewer::SceneNodeId;
 use pensieve_application::viewer::{NodeKind, Row, Viewer};
+use pensieve_scene::Quat;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::i18n::{self, Language};
@@ -826,9 +827,12 @@ pub fn scene_properties(
         );
         ui.label(
             i18n::format(
-                "scene.sh",
+                "asset.sh",
                 language,
-                &[("count", &asset.sh_count.to_string())],
+                &[(
+                    "count",
+                    &(asset.sh_count.isqrt().saturating_sub(1)).to_string(),
+                )],
             )
             .unwrap(),
         );
@@ -837,6 +841,24 @@ pub fn scene_properties(
                 "scene.parameters",
                 language,
                 &[("bytes", &asset.bytes.to_string())],
+            )
+            .unwrap(),
+        );
+        let instances = viewer
+            .project()
+            .map(|project| {
+                project
+                    .nodes()
+                    .values()
+                    .filter(|node| node.kind == NodeKind::Instance(asset.version.asset))
+                    .count()
+            })
+            .unwrap_or_default();
+        ui.label(
+            i18n::format(
+                "asset.instances",
+                language,
+                &[("count", &instances.to_string())],
             )
             .unwrap(),
         );
@@ -851,10 +873,94 @@ pub struct TransformEdit {
     pub scale: [f32; 3],
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TransformDraft {
+    translation: [f32; 3],
+    rotation_xyzw: [f32; 4],
+    scale: [f32; 3],
+}
+
+impl Default for TransformDraft {
+    fn default() -> Self {
+        Self {
+            translation: [0.; 3],
+            rotation_xyzw: [0., 0., 0., 1.],
+            scale: [1.; 3],
+        }
+    }
+}
+
+fn mixed_value(values: impl IntoIterator<Item = f32>) -> Option<f32> {
+    let mut values = values.into_iter();
+    let first = values.next()?;
+    values
+        .all(|value| (value - first).abs() <= 1e-4)
+        .then_some(first)
+}
+
+fn show_current_trs(
+    ui: &mut Ui,
+    viewer: &Viewer,
+    selected: &BTreeSet<SceneNodeId>,
+    world: bool,
+    language: Language,
+) {
+    let values = selected.iter().filter_map(|id| {
+        let matrix = if world {
+            viewer.world_matrix(*id)?
+        } else {
+            viewer.node_transform(*id)?.matrix()
+        };
+        let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
+        Some((
+            translation.to_array(),
+            rotation.normalize().to_array(),
+            scale.to_array(),
+        ))
+    });
+    let values = values.collect::<Vec<_>>();
+    if values.is_empty() {
+        return;
+    }
+    ui.label(text("scene.transform_current", language));
+    ui.columns(3, |columns| {
+        let position = [
+            mixed_value(values.iter().map(|value| value.0[0])),
+            mixed_value(values.iter().map(|value| value.0[1])),
+            mixed_value(values.iter().map(|value| value.0[2])),
+        ];
+        let rotation = [
+            mixed_value(values.iter().map(|value| value.1[0])),
+            mixed_value(values.iter().map(|value| value.1[1])),
+            mixed_value(values.iter().map(|value| value.1[2])),
+            mixed_value(values.iter().map(|value| value.1[3])),
+        ];
+        let scale = [
+            mixed_value(values.iter().map(|value| value.2[0])),
+            mixed_value(values.iter().map(|value| value.2[1])),
+            mixed_value(values.iter().map(|value| value.2[2])),
+        ];
+        for (column, (label, values)) in columns.iter_mut().zip([
+            ("Position", position.as_slice()),
+            ("Rotation", rotation.as_slice()),
+            ("Scale", scale.as_slice()),
+        ]) {
+            column.weak(label);
+            for (axis, value) in values.iter().copied().enumerate() {
+                let value = value
+                    .map(|value| format!("{value:.3}"))
+                    .unwrap_or_else(|| text("scene.mixed", language).to_owned());
+                column.monospace(format!("{} {value}", ["X", "Y", "Z", "W"][axis]));
+            }
+        }
+    });
+}
+
 /// Inspector controls publish one relative TRS delta after the user presses
 /// Apply. The caller owns document validation and the undo transaction.
 pub fn scene_transform_controls(
     ui: &mut Ui,
+    viewer: &Viewer,
     selected: &BTreeSet<SceneNodeId>,
     read_only: bool,
     language: Language,
@@ -873,12 +979,19 @@ pub fn scene_transform_controls(
         ui.selectable_value(&mut world, true, text("scene.world_space", language));
     });
     ui.ctx().data_mut(|data| data.insert_temp(space_id, world));
-    let mut translation = [0.0_f32; 3];
-    let mut rotation = [0.0_f32, 0.0, 0.0, 1.0];
-    let mut scale = [1.0_f32; 3];
+    show_current_trs(ui, viewer, selected, world, language);
+    let draft_id = ui.make_persistent_id((
+        "scene.transform.draft",
+        world,
+        selected.iter().map(|id| id.0).collect::<Vec<_>>(),
+    ));
+    let mut draft = ui.ctx().data(|data| {
+        data.get_temp::<TransformDraft>(draft_id)
+            .unwrap_or_default()
+    });
     ui.label(text("scene.transform_delta", language));
     for (index, label) in [(0, "X"), (1, "Y"), (2, "Z")] {
-        let value = &mut translation[index];
+        let value = &mut draft.translation[index];
         ui.horizontal(|ui| {
             ui.label(label);
             ui.add_enabled(!read_only, egui::DragValue::new(value).speed(0.05));
@@ -886,7 +999,7 @@ pub fn scene_transform_controls(
     }
     ui.label(text("scene.rotation_quaternion", language));
     for (index, label) in [(0, "X"), (1, "Y"), (2, "Z"), (3, "W")] {
-        let value = &mut rotation[index];
+        let value = &mut draft.rotation_xyzw[index];
         ui.horizontal(|ui| {
             ui.label(label);
             ui.add_enabled(!read_only, egui::DragValue::new(value).speed(0.01));
@@ -894,7 +1007,7 @@ pub fn scene_transform_controls(
     }
     ui.label(text("scene.scale_delta", language));
     for (index, label) in [(0, "X"), (1, "Y"), (2, "Z")] {
-        let value = &mut scale[index];
+        let value = &mut draft.scale[index];
         ui.horizontal(|ui| {
             ui.label(label);
             ui.add_enabled(
@@ -905,6 +1018,7 @@ pub fn scene_transform_controls(
             );
         });
     }
+    ui.ctx().data_mut(|data| data.insert_temp(draft_id, draft));
     let mut response = ui.add_enabled(
         !read_only,
         egui::Button::new(text("scene.apply_transform", language)),
@@ -912,11 +1026,17 @@ pub fn scene_transform_controls(
     if read_only {
         response = response.on_disabled_hover_text(text("scene.transform_readonly", language));
     }
+    let rotation = Quat::from_array(draft.rotation_xyzw);
+    let rotation = if rotation.is_finite() && rotation.length_squared() > f32::EPSILON {
+        rotation.normalize()
+    } else {
+        Quat::IDENTITY
+    };
     response.clicked().then_some(TransformEdit {
         world,
-        translation,
-        rotation_xyzw: rotation,
-        scale,
+        translation: draft.translation,
+        rotation_xyzw: rotation.to_array(),
+        scale: draft.scale,
     })
 }
 

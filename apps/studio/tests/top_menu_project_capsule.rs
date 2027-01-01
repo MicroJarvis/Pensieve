@@ -89,28 +89,25 @@ fn menu_and_capsule_native_metal() {
         d.draw(vec![]);
         d.click(d.label("Visible"));
         d.draw(vec![]);
-        d.status("Unsaved", amber);
-        d.press(Key::S, true);
-        d.status("Saving…", blue);
-        // The frozen generation cannot clear a newer visibility edit.
+        d.status("Saved", green);
+        // View visibility is presentation state and must not dirty or rewrite
+        // the document. Toggling it back leaves the persisted scene intact.
         d.click(d.label("Visible"));
-        d.wait_save();
-        d.status("Unsaved", amber);
+        d.draw(vec![]);
+        d.status("Saved", green);
         let prior = Project::open_read_only(&path)
             .unwrap()
             .load_scene()
             .unwrap()
             .unwrap();
-        assert!(!prior.document.live().scene().nodes.last().unwrap().visible);
-        d.press(Key::S, true);
-        d.status("Saving…", blue);
-        d.wait_save();
         d.status("Saved", green);
-        println!(
-            "TOP-02 frozen hidden node published, newer visibility edit stayed dirty until next save"
+        assert!(prior.document.live().scene().nodes.last().unwrap().visible);
+        assert_eq!(
+            Project::open_read_only(&path).unwrap().metadata().revision,
+            disk.metadata().revision
         );
-        assert!(
-            Project::open_read_only(&path).unwrap().metadata().revision > disk.metadata().revision
+        println!(
+            "TOP-02 view visibility toggles remain clean and leave the persisted scene intact"
         );
         d.save_as_shortcut();
         d.enter_path(&path, "Save Project");

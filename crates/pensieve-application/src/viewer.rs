@@ -37,6 +37,7 @@ pub struct Viewer {
     node_transforms: BTreeMap<SceneNodeId, LocalTransform>,
     view_visibility: BTreeMap<SceneNodeId, bool>,
     solo_snapshot: Option<BTreeMap<SceneNodeId, bool>>,
+    solo_node: Option<SceneNodeId>,
 }
 
 /// Complete CPU state required by the Studio scene transaction layer.
@@ -91,6 +92,7 @@ impl Viewer {
             node_transforms: BTreeMap::new(),
             view_visibility: BTreeMap::new(),
             solo_snapshot: None,
+            solo_node: None,
         }
     }
     pub fn gpu(&self) -> &Gpu {
@@ -154,6 +156,12 @@ impl Viewer {
                 }
             }
         }
+        // `replace_scene` changes only document data. Keep presentation state
+        // across undo and redo, then discard entries for nodes that vanished.
+        // This prevents document replay from consuming eye or solo state.
+        let view_visibility = self.view_visibility.clone();
+        let solo_snapshot = self.solo_snapshot.clone();
+        let solo_node = self.solo_node;
         self.edit()?.replace_scene(graph)?;
         self.replacements.extend(changes);
         let ids = state.project.nodes();
@@ -183,7 +191,26 @@ impl Viewer {
             .map(|(id, name)| (*id, name.clone()))
             .collect();
         self.next_node = self.next_node.max(state.next_node);
-        self.clear_view_overrides();
+        let existing = ids
+            .iter()
+            .filter_map(|(&id, node)| {
+                matches!(node.kind, NodeKind::Group | NodeKind::Instance(_)).then_some(id)
+            })
+            .collect::<BTreeSet<_>>();
+        self.view_visibility = view_visibility
+            .into_iter()
+            .filter(|(id, _)| existing.contains(id))
+            .collect();
+        self.solo_snapshot = solo_snapshot.map(|snapshot| {
+            snapshot
+                .into_iter()
+                .filter(|(id, _)| existing.contains(id))
+                .collect()
+        });
+        self.solo_node = solo_node.filter(|id| existing.contains(id));
+        if self.solo_node.is_none() {
+            self.solo_snapshot = None;
+        }
         Ok(())
     }
 
@@ -385,32 +412,62 @@ impl Viewer {
     }
 
     pub fn toggle_solo(&mut self, id: SceneNodeId) -> Result<(), AssetError> {
-        self.node(id)?;
-        if let Some(visibility) = self.solo_snapshot.take() {
-            self.view_visibility = visibility;
+        let node = self.node(id)?.clone();
+        if let Some(solo_node) = self.solo_node {
+            if solo_node == id {
+                if let Some(visibility) = self.solo_snapshot.take() {
+                    self.view_visibility = visibility;
+                }
+                self.solo_node = None;
+                return Ok(());
+            }
+            self.view_visibility = self.solo_visibility(id, &node)?;
+            self.solo_node = Some(id);
             return Ok(());
         }
         self.solo_snapshot = Some(self.view_visibility.clone());
-        let mut visibility = BTreeMap::new();
-        for row in self.rows() {
-            if matches!(row.node.kind, NodeKind::Group | NodeKind::Instance(_)) {
-                visibility.insert(row.id, row.id == id);
+        self.view_visibility = self.solo_visibility(id, &node)?;
+        self.solo_node = Some(id);
+        Ok(())
+    }
+
+    fn solo_visibility(
+        &self,
+        id: SceneNodeId,
+        node: &SceneNode,
+    ) -> Result<BTreeMap<SceneNodeId, bool>, AssetError> {
+        let project = self
+            .project()
+            .ok_or_else(|| AssetError::Upload("scene is not mounted".into()))?;
+        let mut visibility = project
+            .nodes()
+            .iter()
+            .filter_map(|(&node_id, node)| {
+                matches!(node.kind, NodeKind::Group | NodeKind::Instance(_))
+                    .then_some((node_id, false))
+            })
+            .collect::<BTreeMap<_, _>>();
+        visibility.insert(id, true);
+        if node.kind == NodeKind::Group {
+            for (candidate, candidate_node) in project.preorder() {
+                let mut parent = candidate_node.parent;
+                while let Some(ancestor) = parent {
+                    if ancestor == id {
+                        if matches!(candidate_node.kind, NodeKind::Group | NodeKind::Instance(_)) {
+                            visibility.insert(candidate, true);
+                        }
+                        break;
+                    }
+                    parent = project.nodes().get(&ancestor).and_then(|item| item.parent);
+                }
             }
         }
-        // Keep the selected node visible through hidden ancestors.
-        let mut parent = self
-            .project()
-            .and_then(|p| p.nodes().get(&id))
-            .and_then(|n| n.parent);
+        let mut parent = node.parent;
         while let Some(group) = parent {
             visibility.insert(group, true);
-            parent = self
-                .project()
-                .and_then(|p| p.nodes().get(&group))
-                .and_then(|n| n.parent);
+            parent = project.nodes().get(&group).and_then(|item| item.parent);
         }
-        self.view_visibility = visibility;
-        Ok(())
+        Ok(visibility)
     }
 
     pub fn restore_all_view_visibility(&mut self) {
@@ -420,6 +477,7 @@ impl Viewer {
     pub fn clear_view_overrides(&mut self) {
         self.view_visibility.clear();
         self.solo_snapshot = None;
+        self.solo_node = None;
     }
 
     pub fn has_view_overrides(&self) -> bool {
@@ -427,13 +485,6 @@ impl Viewer {
     }
 
     pub fn effective_visibility(&self, id: SceneNodeId) -> bool {
-        if self
-            .view_visibility
-            .get(&id)
-            .is_some_and(|visible| !visible)
-        {
-            return false;
-        }
         self.rows()
             .into_iter()
             .find(|row| row.id == id)
@@ -450,10 +501,12 @@ impl Viewer {
     }
 
     pub fn all_effectively_hidden(&self) -> bool {
-        self.rows()
+        let instances = self
+            .rows()
             .into_iter()
             .filter(|row| matches!(row.node.kind, NodeKind::Instance(_)))
-            .all(|row| !row.effective)
+            .collect::<Vec<_>>();
+        !instances.is_empty() && instances.iter().all(|row| !row.effective)
     }
 
     pub fn node_transform(&self, id: SceneNodeId) -> Option<LocalTransform> {
@@ -516,7 +569,7 @@ impl Viewer {
     }
 
     pub fn visible(&self) -> Option<bool> {
-        Some(self.project()?.instance(self.preview?).ok()?.visible)
+        Some(self.eye_visible(self.preview?))
     }
 
     pub fn set_visible(&mut self, visible: bool) -> Result<(), AssetError> {
@@ -540,8 +593,8 @@ impl Viewer {
                 NodeKind::Instance(_) => project.instance(id).expect("instance state").visible,
                 _ => !self.hidden_groups.contains(&id),
             };
-            let view_visible = self.view_visibility.get(&id).copied().unwrap_or(true);
-            let effective = visible && view_visible && ancestors.last().is_none_or(|a| a.1);
+            let view_visible = self.view_visibility.get(&id).copied().unwrap_or(visible);
+            let effective = view_visible && ancestors.last().is_none_or(|a| a.1);
             rows.push(Row {
                 id,
                 node,
@@ -624,24 +677,8 @@ impl Viewer {
         let project = self.project()?;
         let id = self.preview?;
         let request = ModelRequest::from_scene(project, id, size)?;
-        if self
-            .view_visibility
-            .get(&id)
-            .is_some_and(|visible| !visible)
-        {
+        if !self.effective_visibility(id) {
             return Some(request.cleared());
-        }
-        let mut parent = project.nodes().get(&id)?.parent;
-        while let Some(group) = parent {
-            if self.hidden_groups.contains(&group)
-                || self
-                    .view_visibility
-                    .get(&group)
-                    .is_some_and(|visible| !visible)
-            {
-                return Some(request.cleared());
-            }
-            parent = project.nodes().get(&group)?.parent;
         }
         Some(request)
     }

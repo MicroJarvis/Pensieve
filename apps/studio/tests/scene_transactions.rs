@@ -393,6 +393,18 @@ fn c4_native_scene_transactions() {
         );
         d.press(Key::Z, true);
         d.draw(vec![]);
+        assert!(
+            d.native
+                .app
+                .viewer
+                .rows()
+                .iter()
+                .filter(|r| matches!(r.id.0, 3 | 5))
+                .all(|r| r.visible && !r.effective)
+        );
+        assert_eq!(d.native.app.scene_bridge.cursor(), 6);
+        d.native.app.viewer.restore_all_view_visibility();
+        d.draw(vec![]);
         assert!(d.native.app.viewer.rows().iter().all(|r| r.effective));
         d.native.app.mark_scene_saved();
         let stable = state(&d.native.app);
@@ -510,29 +522,73 @@ fn c4_native_scene_transactions() {
         d.native.app.notice = None;
         d.draw(vec![]);
         assert_eq!(d.native.app.viewer.visible(), Some(true));
-        d.native.app.scene_bridge.fail_next_publish_for_tests();
-        d.click(d.label("Visible"));
-        d.draw(vec![]);
-        assert_eq!(
-            d.native.app.notice.as_deref(),
-            Some("scene transaction publish was rejected")
-        );
-        assert_eq!(state(&d.native.app), saved);
         d.click(d.label("Visible"));
         d.draw(vec![]);
         let hidden = state(&d.native.app);
         assert_eq!(d.native.app.viewer.visible(), Some(false));
-        assert!(hidden.3 && hidden.1 == saved.1 + 1 && hidden.2 == 0);
+        assert_eq!(hidden, saved);
+        assert!(d.native.app.viewer.has_view_overrides());
         d.press(Key::Z, true);
         d.draw(vec![]);
-        assert_eq!(state(&d.native.app), saved);
+        assert_eq!(d.native.app.scene_bridge.cursor(), saved.1 - 1);
         d.draw(redo());
         d.draw(vec![]);
-        assert_eq!(state(&d.native.app), hidden);
-        d.press(Key::Z, true);
+        assert_eq!(d.native.app.scene_bridge.cursor(), saved.1);
+        println!("R2 inspector Visible uses view visibility without history and Cmd+Z still runs");
+        let cursor = d.native.app.scene_bridge.cursor();
+        let dirty = d.native.app.exit_dirty();
+        d.press(Key::V, true);
         d.draw(vec![]);
-        assert_eq!(state(&d.native.app), saved);
-        println!("R2 inspector Visible atomic failure, one undo and redo");
+        assert_eq!(d.native.app.scene_bridge.cursor(), cursor);
+        assert_eq!(d.native.app.exit_dirty(), dirty);
+        d.native.app.input.as_mut().unwrap().context.read_only = true;
+        d.press(Key::V, true);
+        d.draw(vec![]);
+        assert_eq!(d.native.app.scene_bridge.cursor(), cursor);
+        assert_eq!(d.native.app.exit_dirty(), dirty);
+        d.native.app.input.as_mut().unwrap().context.read_only = false;
+        d.native.app.viewer.restore_all_view_visibility();
+        d.native.app.viewer.toggle_solo(SceneNodeId(4)).unwrap();
+        assert!(
+            d.native
+                .app
+                .viewer
+                .rows()
+                .iter()
+                .find(|row| row.id == SceneNodeId(3))
+                .is_some_and(|row| row.effective)
+        );
+        d.native.app.viewer.toggle_solo(SceneNodeId(5)).unwrap();
+        assert!(
+            d.native
+                .app
+                .viewer
+                .rows()
+                .iter()
+                .find(|row| row.id == SceneNodeId(5))
+                .is_some_and(|row| row.effective)
+        );
+        d.native.app.viewer.toggle_solo(SceneNodeId(5)).unwrap();
+        d.native
+            .app
+            .viewer
+            .set_view_visibility(SceneNodeId(4), false)
+            .unwrap();
+        d.native
+            .app
+            .viewer
+            .set_view_visibility(SceneNodeId(3), true)
+            .unwrap();
+        assert!(
+            d.native
+                .app
+                .viewer
+                .rows()
+                .iter()
+                .find(|row| row.id == SceneNodeId(3))
+                .is_some_and(|row| row.visible && !row.effective)
+        );
+        d.native.app.viewer.restore_all_view_visibility();
         // The root has no parent for either insertion edge. Inspect the frame's
         // actual paint stroke and make sure the menu still opens after release.
         for (dy, capture) in [(-10., "r2-root-top"), (10., "r2-root-bottom")] {

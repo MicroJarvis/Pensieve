@@ -526,6 +526,7 @@ impl Studio {
     pub(super) fn request_exit(&mut self, intent: ExitIntent, ctx: &egui::Context) -> bool {
         if !matches!(intent, ExitIntent::OpenProject) {
             self.shell.clear_open_after_discard();
+            self.recent_relocation = None;
         }
         let dirty = self.exit_dirty();
         let active = self.exit_active_task();
@@ -682,6 +683,7 @@ impl Studio {
             error => {
                 let save_for_exit = self.save_in_flight;
                 self.save_in_flight = false;
+                self.recent_relocation = None;
                 if let Some(m) = &mut self.document.mounted
                     && m.lease.is_none()
                 {
@@ -1609,6 +1611,7 @@ impl Studio {
                         None => classify_drop(&path) != DropTarget::Unsupported,
                     };
                     if !valid {
+                        self.recent_relocation = None;
                         self.notice = Some(match card {
                             Some(pensieve_ui::WelcomeCard::Model) => {
                                 self.tr("picker.model_error").into()
@@ -1628,7 +1631,7 @@ impl Studio {
                         self.notice = Some(self.tr("picker.media_pending").into());
                     } else {
                         self.notice = None;
-                        if let Some(old) = self.recent_relocation.take()
+                        if self.recent_relocation.is_some()
                             && card == Some(pensieve_ui::WelcomeCard::Project)
                         {
                             let project_path = if path
@@ -1640,18 +1643,11 @@ impl Studio {
                                 path.clone()
                             };
                             if let Ok(project_path) = std::path::absolute(project_path) {
-                                let opened_at = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_secs();
-                                self.preferences
-                                    .relocate_recent(&old, &project_path, opened_at);
-                                if let Some(preferences) = &self.preference_file {
-                                    let _ = self.preferences.save(preferences);
-                                }
                                 self.open_document(project_path, ctx);
                                 ctx.request_repaint();
                                 return;
+                            } else {
+                                self.recent_relocation = None;
                             }
                         }
                         if matches!(classify_drop(&path), DropTarget::Ply | DropTarget::Sog) && {
@@ -1674,12 +1670,16 @@ impl Studio {
                     ctx.request_repaint();
                 }
                 pensieve_studio::dialogs::Outcome::Cancelled
-                | pensieve_studio::dialogs::Outcome::CancelledOrUnavailable => {}
+                | pensieve_studio::dialogs::Outcome::CancelledOrUnavailable => {
+                    self.recent_relocation = None;
+                }
                 pensieve_studio::dialogs::Outcome::BackendUnavailable => {
+                    self.recent_relocation = None;
                     self.notice = Some(self.tr("picker.unavailable").into());
                     ctx.request_repaint();
                 }
                 pensieve_studio::dialogs::Outcome::PermissionDenied => {
+                    self.recent_relocation = None;
                     self.notice = Some(self.tr("picker.denied").into());
                     ctx.request_repaint();
                 }
@@ -1918,6 +1918,7 @@ impl eframe::App for Studio {
                 ExitAction::Cancel => {
                     self.save_in_flight = false;
                     self.shell.clear_open_after_discard();
+                    self.recent_relocation = None;
                     self.exit_guard.clear();
                 }
                 ExitAction::Discard => {
