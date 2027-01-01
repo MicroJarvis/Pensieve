@@ -88,8 +88,8 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
         3,
         1,
         vec![
-            -0.5, 0., 2., 1., 0., 0., 0., -2., -2., -2., 0., 0., 2., 1., 0., 0., 0., -2., -2., -2.,
-            0.5, 0., 2., 1., 0., 0., 0., -2., -2., -2.,
+            -0.5, 0., 2.5, 1., 0., 0., 0., -2., -2., -2., 0., 0., 2., 1., 0., 0., 0., -2., -2.,
+            -2., 0.5, 0., 1.5, 1., 0., 0., 0., -2., -2., -2.,
         ],
         vec![1., 0., 0., 0., 1., 0., 0., 0., 1.],
         vec![0., 0., 0.],
@@ -155,7 +155,15 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
         .unwrap();
     let alpha20 = render(0.2);
     let alpha60 = render(0.6);
-    let alpha100 = render(1.0);
+    let selected_alpha100 = render(1.0);
+    let alpha100 = brush
+        .export_rgb(
+            &gpu,
+            ModelRequest::from_camera(AssetId(901), camera)
+                .with_instance_node(SceneNodeId(0))
+                .with_center_overlay(true, 1.0),
+        )
+        .unwrap();
     assert_eq!(hidden.len(), alpha100.len());
     assert_eq!(hidden, plain, "alpha zero must hide the center pass");
     assert!(hidden != alpha20 || hidden != alpha60 || hidden != alpha100);
@@ -167,7 +175,7 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
         alpha60.iter().map(|v| u64::from(*v)).sum::<u64>()
             < alpha100.iter().map(|v| u64::from(*v)).sum::<u64>()
     );
-    let golden = alpha100
+    let golden = selected_alpha100
         .as_chunks::<3>()
         .0
         .iter()
@@ -176,24 +184,25 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
         })
         .count();
     assert!(golden > 0, "real center pass produced no warm-gold pixels");
-    let colors = alpha100
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .fold([0usize; 3], |mut counts, pixel| {
-            let spread = u8::max(pixel[0], u8::max(pixel[1], pixel[2]))
-                .saturating_sub(u8::min(pixel[0], u8::min(pixel[1], pixel[2])));
-            if spread > 12 {
-                let channel = pixel
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, value)| **value)
-                    .map(|(index, _)| index)
-                    .unwrap_or(0);
-                counts[channel] += 1;
-            }
-            counts
-        });
+    let colors =
+        selected_alpha100
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .fold([0usize; 3], |mut counts, pixel| {
+                let spread = u8::max(pixel[0], u8::max(pixel[1], pixel[2]))
+                    .saturating_sub(u8::min(pixel[0], u8::min(pixel[1], pixel[2])));
+                if spread > 12 {
+                    let channel = pixel
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, value)| **value)
+                        .map(|(index, _)| index)
+                        .unwrap_or(0);
+                    counts[channel] += 1;
+                }
+                counts
+            });
     assert!(
         colors.iter().all(|count| *count > 0),
         "multi-point colors collapsed: {colors:?}"
@@ -208,6 +217,7 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
         m_off, plain,
         "selected center must remain visible with M disabled"
     );
+    assert_ne!(m_off, alpha100, "M changes the unselected center pass");
     let m_off_golden = m_off
         .as_chunks::<3>()
         .0

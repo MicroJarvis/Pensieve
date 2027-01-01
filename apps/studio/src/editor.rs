@@ -191,6 +191,11 @@ impl Desktop {
     pub fn failed(&self) -> bool {
         self.failed
     }
+
+    pub fn waiting_gpu(&self) -> bool {
+        self.pending_since
+            .is_some_and(|started| started.elapsed() >= Duration::from_millis(100))
+    }
     fn state_ready(&self) -> bool {
         self.state.is_object()
             && self.state.get("epoch").and_then(Value::as_u64).is_some()
@@ -313,7 +318,6 @@ impl Desktop {
                 ui.weak(pensieve_ui::i18n::text("editor.worker", self.language).unwrap());
             });
             ui.ctx().request_repaint_after(Duration::from_millis(16));
-            return;
         }
         if !self.state_ready() {
             let key = if self.failed {
@@ -336,14 +340,17 @@ impl Desktop {
             }
             return;
         }
-        if !self.commands.is_empty()
+        if !busy
+            && self.pending_since.is_none()
+            && !self.commands.is_empty()
             && ui
                 .button(pensieve_ui::i18n::text("editor.replay", self.language).unwrap())
                 .clicked()
         {
             self.replay_queue = self.commands.iter().cloned().collect();
         }
-        if self.pending_since.is_none()
+        if !busy
+            && self.pending_since.is_none()
             && let Some(action) = self.replay_queue.pop_front()
         {
             if let Err(error) = self.begin(action) {
@@ -352,12 +359,14 @@ impl Desktop {
                 self.failed = self.connection.stopped();
             }
             ui.ctx().request_repaint();
-            return;
         }
         if !self.message.is_empty() {
             ui.label(&self.message);
         }
-        if let Some(action) = self.panel.show(ui, &self.state, &self.centers) {
+        if !busy
+            && self.pending_since.is_none()
+            && let Some(action) = self.panel.show(ui, &self.state, &self.centers)
+        {
             if let Err(error) = self.begin(action) {
                 self.message = error;
                 self.failed = self.connection.stopped();
@@ -406,6 +415,10 @@ pub struct Workspace {
     language: Language,
 }
 impl Workspace {
+    pub fn waiting_gpu(&self) -> bool {
+        self.desktop.as_ref().is_some_and(Desktop::waiting_gpu)
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,

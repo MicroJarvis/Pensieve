@@ -386,13 +386,18 @@ entries![
     ("dock.document_history", "文档历史", "Document history"),
     (
         "dock.history_read_only",
-        "历史为只读，请先锁定快照。",
-        "History is read-only until a snapshot is locked."
+        "暗房历史为只读，请先锁定快照。",
+        "Darkroom history is read-only until a snapshot is locked."
+    ),
+    (
+        "dock.history_undo_disabled",
+        "当前分支没有可撤销记录，或暗房历史为只读。",
+        "Undo is unavailable on this branch or the darkroom history is read-only."
     ),
     (
         "dock.history_summary",
-        "LEFT-{undo} · 游标 {cursor} · 分支 {branch} · {bytes} B · {records} 条 · 重做 {redo}",
-        "LEFT-{undo} · cursor {cursor} · branch {branch} · {bytes} B · {records} records · redo {redo}"
+        "撤销 {undo} · 游标 {cursor} · 分支 {branch} · {bytes} B · {records} 条 · 重做 {redo}",
+        "undo {undo} · cursor {cursor} · branch {branch} · {bytes} B · {records} records · redo {redo}"
     ),
     ("dock.history_branch", "目标分支", "Target branch"),
     (
@@ -412,8 +417,8 @@ entries![
     ),
     (
         "edit.history_left",
-        "LEFT-{undo} · 当前 {current} · 代数 {generation}",
-        "LEFT-{undo} · current {current} · generation {generation}"
+        "撤销 {undo} · 当前 {current} · 代数 {generation}",
+        "undo {undo} · current {current} · generation {generation}"
     ),
     (
         "edit.history_initial",
@@ -427,8 +432,8 @@ entries![
     ),
     (
         "edit.history_read_only",
-        "历史为只读，请先锁定快照。",
-        "History is read-only until a snapshot is locked."
+        "检查点尚未锁定，历史为只读。",
+        "Checkpoint is not locked, so history is read-only."
     ),
     (
         "edit.run_step",

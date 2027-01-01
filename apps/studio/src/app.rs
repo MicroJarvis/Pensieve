@@ -3666,12 +3666,20 @@ impl Studio {
                 self.hud.clear();
                 request
             };
-            let request = self
-                .selected_ids_for_view()
-                .into_iter()
-                .fold(request, |request, (node, ids)| {
-                    request.with_selected_ids(node, ids)
-                });
+            // ClickViewport owns the selected-point overlay while an inline
+            // selection tool is active.  Suppress the viewer's selected
+            // center flag in that path so the same point is not composited
+            // twice in the Metal frame.  Clean and scene views keep the
+            // stable-ID selection in ModelRequest for warm-gold markers.
+            let request = if editing.is_none() {
+                self.selected_ids_for_view()
+                    .into_iter()
+                    .fold(request, |request, (node, ids)| {
+                        request.with_selected_ids(node, ids)
+                    })
+            } else {
+                request
+            };
             let request = request.with_center_overlay(
                 self.preferences.overlays.centers,
                 self.preferences.overlays.centers_opacity(),

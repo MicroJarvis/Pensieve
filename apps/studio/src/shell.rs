@@ -1835,23 +1835,41 @@ impl Studio {
                 }
                 Page::History => {
                     let mut found = false;
+                    if self
+                        .editor
+                        .as_ref()
+                        .is_some_and(pensieve_studio::editor::Workspace::waiting_gpu)
+                    {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(self.tr("editor.waiting_gpu"));
+                        });
+                    }
                     let (cursor, branch, length, bytes, undo, redo) = self
                         .editor_document
                         .as_ref()
                         .map(|document| {
                             let history = document.document.history();
+                            let tip = history
+                                .tips
+                                .get(history.branch)
+                                .copied()
+                                .unwrap_or(history.cursor);
+                            let path = history.path(tip);
+                            let cursor_position = if history.cursor == 0 {
+                                0
+                            } else {
+                                path.iter()
+                                    .position(|&version| version == history.cursor)
+                                    .map_or(0, |position| position + 1)
+                            };
                             (
                                 history.cursor,
                                 history.branch,
-                                history.entries.len(),
+                                path.len() + 1,
                                 document.history_bytes(),
-                                history.cursor,
-                                history
-                                    .tips
-                                    .get(history.branch)
-                                    .copied()
-                                    .unwrap_or(history.cursor)
-                                    .saturating_sub(history.cursor),
+                                cursor_position,
+                                path.len().saturating_sub(cursor_position),
                             )
                         })
                         .unwrap_or_else(|| {
@@ -1936,22 +1954,15 @@ impl Studio {
                             .unwrap_or_default();
                         let path = history_snapshot.path(tip);
                         let mut records = vec![(0, 0)];
-                        records.extend(
-                            history_snapshot
-                                .entries
-                                .iter()
-                                .enumerate()
-                                .filter(|(index, _)| path.contains(&(index + 1)))
-                                .map(|(index, _entry)| {
-                                    (
-                                        index + 1,
-                                        cached_entry_bytes
-                                            .get(&(index + 1))
-                                            .copied()
-                                            .unwrap_or_default(),
-                                    )
-                                }),
-                        );
+                        records.extend(path.iter().copied().map(|version| {
+                            (
+                                version,
+                                cached_entry_bytes
+                                    .get(&version)
+                                    .copied()
+                                    .unwrap_or_default(),
+                            )
+                        }));
                         ui.label(self.tr("dock.document_history"));
                         for (version, payload_bytes) in records {
                             let selected = cursor == version;
@@ -1982,14 +1993,17 @@ impl Studio {
                                 response.on_disabled_hover_text(self.tr("dock.history_read_only"));
                             }
                         }
-                    } else if ui
-                        .add_enabled(
+                    } else {
+                        let response = ui.add_enabled(
                             !self.scene_read_only() && undo > 0,
                             Button::new(self.tr("edit.undo")),
-                        )
-                        .clicked()
-                    {
-                        self.execute_shell(Command::Undo);
+                        );
+                        if response.clicked() {
+                            self.execute_shell(Command::Undo);
+                        }
+                        if !response.enabled() {
+                            response.on_disabled_hover_text(self.tr("dock.history_undo_disabled"));
+                        }
                     }
                     if self.scene_read_only() {
                         ui.label(self.tr("dock.history_read_only"));
