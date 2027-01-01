@@ -333,8 +333,98 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
             .app
             .phase2_prepare_pointer_fixture(node)
             .unwrap();
+        desktop.press(Key::Escape, false);
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
+        desktop.click(desktop.label("Edit"));
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
+        desktop.draw(vec![Event::PointerMoved(Pos2::new(1250., 800.))]);
+        for _ in 0..4 {
+            desktop.draw(vec![Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0., -640.),
+                phase: eframe::egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
         desktop.draw(vec![]);
         desktop.draw(vec![]);
+        desktop.click(desktop.label("Noise removal"));
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
+        let selected = desktop
+            .labels
+            .iter()
+            .find(|(label, _)| label == "Selected")
+            .map(|(_, position)| *position)
+            .expect("modifier scope selected control");
+        desktop.click(selected);
+        let disabled_card = desktop
+            .labels
+            .iter()
+            .find(|(label, _)| label == "#3")
+            .map(|(_, position)| *position)
+            .expect("new modifier enabled control");
+        desktop.click(disabled_card);
+        let move_up = desktop
+            .labels
+            .iter()
+            .find(|(label, _)| label == "Move up")
+            .map(|(_, position)| *position)
+            .expect("modifier move up control");
+        desktop.click(move_up);
+        desktop.draw(vec![Event::PointerMoved(Pos2::new(1250., 800.))]);
+        for _ in 0..4 {
+            desktop.draw(vec![Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0., -640.),
+                phase: eframe::egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        desktop.click(desktop.label("Sort by stage (§6.1)"));
+        desktop.draw(vec![Event::PointerMoved(Pos2::new(1250., 300.))]);
+        for _ in 0..3 {
+            desktop.draw(vec![Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0., 640.),
+                phase: eframe::egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        desktop.click(desktop.label("Local space"));
+        desktop.click(desktop.label("World space"));
+        desktop.draw(vec![Event::PointerMoved(Pos2::new(1250., 600.))]);
+        for _ in 0..2 {
+            desktop.draw(vec![Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0., -320.),
+                phase: eframe::egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        desktop.click(desktop.label("Crop wireframe"));
+        desktop.click(desktop.label("Crop wireframe"));
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
+        let remove_new = desktop
+            .labels
+            .iter()
+            .rev()
+            .find(|(label, _)| label == "Remove")
+            .map(|(_, position)| *position)
+            .expect("new modifier remove control");
+        desktop.click(remove_new);
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
+        assert!(!desktop.has("Task failed"));
+        assert!(desktop.native.app.phase2_error().is_none());
         let (gizmo_point, _crop_point) = desktop
             .native
             .app
@@ -349,6 +439,14 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
             .app
             .phase2_modifier_value(node, ModifierId(1))
             .unwrap();
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
+        let sampled_transform_before = desktop
+            .native
+            .app
+            .phase2_sampled_evaluated_snapshot(node)
+            .expect("displayed evaluated baseline");
         assert!(desktop.native.app.phase2_pointer_hit(gizmo_point));
         let gizmo_end = Pos2::new(gizmo_point.x + 40., gizmo_point.y);
         desktop.draw(vec![
@@ -385,6 +483,13 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
             "sampled evaluation counts {:?}",
             desktop.native.app.phase2_sampled_evaluation_counts()
         );
+        let sampled_transform_after = desktop
+            .native
+            .app
+            .phase2_sampled_evaluated_snapshot(node)
+            .expect("displayed evaluated preview");
+        assert_ne!(sampled_transform_after.0, sampled_transform_before.0);
+        assert_ne!(sampled_transform_after.1, sampled_transform_before.1);
         assert_eq!(
             desktop.native.app.phase2_navigation(),
             Some(navigation_before)
@@ -544,8 +649,36 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
             desktop.draw(vec![]);
         }
         let crop_request_after_wireframe = desktop.native.app.sampled_request.clone().unwrap();
-        assert_ne!(crop_request_before_wireframe, crop_request_after_wireframe);
-        assert!(crop_request_after_wireframe.evaluated().is_some());
+        let before_evaluated = crop_request_before_wireframe
+            .evaluated()
+            .expect("crop evaluated before wireframe")
+            .clone();
+        let after_evaluated = crop_request_after_wireframe
+            .evaluated()
+            .expect("crop evaluated after wireframe")
+            .clone();
+        assert_eq!(
+            before_evaluated.parameters().transforms(),
+            after_evaluated.parameters().transforms()
+        );
+        assert_eq!(
+            before_evaluated.parameters().sh(),
+            after_evaluated.parameters().sh()
+        );
+        assert_eq!(
+            before_evaluated.parameters().opacity_logits(),
+            after_evaluated.parameters().opacity_logits()
+        );
+        for row in 0..before_evaluated.parameters().len() {
+            assert_eq!(
+                before_evaluated.is_visible(row),
+                after_evaluated.is_visible(row)
+            );
+        }
+        assert_ne!(
+            crop_request_before_wireframe.crop_overlay(),
+            crop_request_after_wireframe.crop_overlay()
+        );
         assert_eq!(
             desktop.native.app.phase2_editor_history_cursor(),
             Some(crop_history_before_wireframe)

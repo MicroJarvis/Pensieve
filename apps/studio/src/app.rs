@@ -3662,7 +3662,7 @@ impl Studio {
         displayed: &ModelRequest,
         bounds: Option<([f64; 3], [f64; 3])>,
     ) {
-        if !self.shell.is_edit_mode() || self.scene_read_only() || !self.crop_wireframe {
+        if !self.shell.is_edit_mode() || self.scene_read_only() {
             return;
         }
         let Some(node) = self.targets.active().or(self.viewer.preview()) else {
@@ -3825,7 +3825,7 @@ impl Studio {
         displayed: &ModelRequest,
         bounds: Option<([f64; 3], [f64; 3])>,
     ) {
-        if !self.shell.is_edit_mode() || self.scene_read_only() {
+        if !self.shell.is_edit_mode() || self.scene_read_only() || !self.crop_wireframe {
             return;
         }
         let Some(node) = self.targets.active().or(self.viewer.preview()) else {
@@ -4859,12 +4859,7 @@ impl Studio {
             };
             #[cfg(test)]
             {
-                self.sampled_request =
-                    if self.viewport_drag.is_some() || self.modifier_preview.is_some() {
-                        Some(request.clone())
-                    } else {
-                        Some(displayed.clone())
-                    };
+                self.sampled_request = Some(displayed.clone());
                 self.sampled = Some((rect, frame.id(), frame.generation(), frame.slot()));
             }
             let mut points = 0_u64;
@@ -5363,6 +5358,30 @@ impl Studio {
             } if *current_node == node && *current_modifier == modifier => Some(current.clone()),
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_sampled_evaluated_snapshot(
+        &self,
+        node: pensieve_application::viewer::SceneNodeId,
+    ) -> Option<(u64, Vec<f32>)> {
+        let request = self.sampled_request.as_ref()?;
+        let scene = request
+            .evaluated()
+            .map(std::sync::Arc::as_ref)
+            .filter(|_| self.viewer.preview() == Some(node))
+            .or_else(|| {
+                request
+                    .instances()?
+                    .iter()
+                    .find(|instance| instance.node == node)
+                    .and_then(|instance| instance.evaluated.as_deref())
+            })?;
+        Some((
+            scene.stack_version(),
+            scene.parameters().transforms().to_vec(),
+        ))
     }
 
     #[cfg(test)]
