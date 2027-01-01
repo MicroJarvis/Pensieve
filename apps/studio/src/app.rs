@@ -1119,6 +1119,52 @@ impl Studio {
         });
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_trigger_budget_recovery(&mut self, source: PathBuf, keep_target: bool) {
+        self.budget_recovery = None;
+        self.shell.budget_recovery_seen = false;
+        self.pending.clear();
+        self.load = None;
+        self.queued_reimport = None;
+        self.loading_reimport = None;
+        self.path = Some(source);
+        let target = keep_target.then(|| self.asset_target()).flatten();
+        self.budget_recovery_failure(
+            pensieve_gpu::OverBudget {
+                requested: 128,
+                available: 32,
+                limit: 64,
+            },
+            "GPU",
+            pensieve_application::loading::Stage::Uploading,
+            target,
+        );
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code, clippy::type_complexity)]
+    pub(crate) fn test_budget_recovery_snapshot(
+        &self,
+    ) -> Option<(bool, bool, usize, bool, Option<u64>, Option<String>)> {
+        self.budget_recovery.as_ref().map(|recovery| {
+            (
+                recovery.visible,
+                recovery.retry_locked,
+                self.pending.len() + usize::from(self.load.is_some()),
+                self.queued_reimport.is_some() || self.loading_reimport.is_some(),
+                recovery.released_bytes,
+                recovery.status.clone(),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_budget_recovery_reclaim(&mut self, ctx: &egui::Context) {
+        self.budget_recovery_action(BudgetRecoveryAction::Reclaim, ctx);
+    }
+
     fn imports(&mut self, ui: &mut egui::Ui) -> (bool, Option<(String, egui::RichText)>) {
         let language = self.preferences.language;
         self.scene_bridge.set_read_only(self.scene_read_only());
