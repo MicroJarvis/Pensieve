@@ -32,7 +32,7 @@
 
 use std::collections::BTreeMap;
 
-pub use glam::{Mat4, Quat, Vec3};
+pub use glam::{DVec2, DVec3, Mat4, Quat, Vec3};
 
 pub mod camera;
 mod evaluated;

@@ -28,7 +28,26 @@ pub struct SelectionPanel {
     outlier_neighbors: u32,
     language: Language,
     apply_special: bool,
+    eyedropper: bool,
+    sample_error: Option<ColorSampleError>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorSampleError {
+    Transparent,
+    NonFinite,
+}
+
+impl std::fmt::Display for ColorSampleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transparent => f.write_str("transparent background"),
+            Self::NonFinite => f.write_str("non-finite color sample"),
+        }
+    }
+}
+
+impl std::error::Error for ColorSampleError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionTool {
@@ -75,6 +94,8 @@ impl Default for SelectionPanel {
             outlier_neighbors: 1,
             language: Language::En,
             apply_special: false,
+            eyedropper: false,
+            sample_error: None,
         }
     }
 }
@@ -126,6 +147,46 @@ impl SelectionPanel {
 
     pub fn take_special_apply(&mut self) -> bool {
         std::mem::take(&mut self.apply_special)
+    }
+
+    pub fn eyedropper(&self) -> bool {
+        self.eyedropper
+    }
+
+    pub fn toggle_eyedropper(&mut self) {
+        self.eyedropper = !self.eyedropper;
+        self.sample_error = None;
+    }
+
+    pub fn take_sample_error(&mut self) -> Option<ColorSampleError> {
+        self.sample_error.take()
+    }
+
+    /// Convert an RGBA8 sample from the Studio framebuffer into the linear
+    /// color space used by the color-selection query. Transparent pixels are
+    /// rejected before they can alter a query or selection history.
+    pub fn set_color_from_rgba(&mut self, rgba: [u8; 4]) -> Result<[f32; 3], ColorSampleError> {
+        if rgba[3] == 0 {
+            self.sample_error = Some(ColorSampleError::Transparent);
+            return Err(ColorSampleError::Transparent);
+        }
+        let linear = std::array::from_fn(|channel| {
+            let value = rgba[channel];
+            let srgb = f32::from(value) / 255.0;
+            if srgb <= 0.04045 {
+                srgb / 12.92
+            } else {
+                ((srgb + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        if !linear.iter().all(|value| value.is_finite()) {
+            self.sample_error = Some(ColorSampleError::NonFinite);
+            return Err(ColorSampleError::NonFinite);
+        }
+        self.color = linear;
+        self.eyedropper = false;
+        self.sample_error = None;
+        Ok(linear)
     }
 
     pub fn color_query(
@@ -233,6 +294,9 @@ impl SelectionPanel {
                         .range(0.0..=1.73205)
                         .speed(0.01),
                 );
+                if ui.button(tr("selection.eyedropper")).clicked() {
+                    self.toggle_eyedropper();
+                }
                 self.apply_special = ui.button(tr("selection.apply")).clicked();
             } else if self.tool == SelectionTool::Opacity {
                 ui.label(tr("selection.opacity_min"));
@@ -298,6 +362,36 @@ impl SelectionPanel {
             clear.clicked()
         })
         .inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ColorSampleError, SelectionPanel};
+
+    #[test]
+    fn rgba_sample_linearizes_and_rejects_transparency() {
+        let mut panel = SelectionPanel::default();
+        assert_eq!(
+            panel.set_color_from_rgba([128, 64, 255, 255]).unwrap(),
+            panel.color
+        );
+        assert!((panel.color[0] - 0.215_860_5).abs() < 1e-6);
+        assert_eq!(
+            panel.set_color_from_rgba([0, 0, 0, 0]),
+            Err(ColorSampleError::Transparent)
+        );
+        assert_eq!(
+            panel.color,
+            [128_u8, 64, 255].map(|value| {
+                let value = f32::from(value) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4_f32)
+                }
+            })
+        );
     }
 }
 

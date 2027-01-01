@@ -307,6 +307,24 @@ entries![
     ("selection.tool.outlier", "离群点", "Outlier"),
     ("selection.radius", "半径", "Radius"),
     ("selection.threshold", "阈值", "Threshold"),
+    ("selection.eyedropper", "吸管", "Eyedropper"),
+    (
+        "selection.invalid_box",
+        "盒体必须有非零尺寸",
+        "Box must have non-zero size"
+    ),
+    (
+        "selection.transparent_sample",
+        "透明背景不能作为颜色样本",
+        "Transparent background cannot be sampled"
+    ),
+    ("selection.apply_sphere", "应用球体", "Apply sphere"),
+    ("selection.apply_box", "应用盒体", "Apply box"),
+    (
+        "selection.apply_disabled",
+        "当前没有可提交的选择帧",
+        "No selectable frame is ready"
+    ),
     ("selection.opacity_min", "最小透明度", "Min opacity"),
     ("selection.opacity_max", "最大透明度", "Max opacity"),
     (

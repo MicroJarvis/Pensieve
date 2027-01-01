@@ -1,7 +1,8 @@
 use super::{
     Failure, Operation, PickQuery, PickingMode, SelectionPanel, SelectionSet, SelectionTool,
 };
-use egui::{Event, PointerButton, Pos2, Rect, Ui};
+use crate::i18n;
+use egui::{Event, PointerButton, Pos2, Rect, Ui, vec2};
 use pensieve_application::{
     editing::{EditError, EditFrame, EditKind, EditLease, EditScheduler},
     picking::pick,
@@ -11,9 +12,10 @@ use pensieve_brush::BrushViewer;
 use pensieve_editor::outlier::OutlierQuery;
 use pensieve_gpu::{BoxSelectQuery, Gpu, HostPoints, SphereSelectQuery};
 use pensieve_gpu::{color_select::ColorSelectQuery, opacity_select::OpacitySelectQuery};
+use pensieve_scene::{DVec2, DVec3};
 use pensieve_scene::{InstanceState, SceneNodeId, camera::Camera};
 use pensieve_viewport::{
-    DoubleBuffer, ModelRequest, ProjectionMode, ReadFrame,
+    DoubleBuffer, Frustum, ModelRequest, ProjectionMode, ReadFrame,
     click::{PixelBrush, PixelPolygon, PixelRect, PixelViewport},
 };
 use std::{collections::BTreeSet, sync::Arc};
@@ -103,6 +105,7 @@ struct Pending {
     camera: Camera,
 }
 
+#[derive(Clone)]
 struct Display {
     request: ModelRequest,
     camera: Camera,
@@ -110,6 +113,32 @@ struct Display {
     instance: SceneNodeId,
     frame: EditFrame,
     image: Arc<ReadFrame>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WorldDrag {
+    SphereCenter {
+        initial: SphereSelectQuery,
+        start: DVec3,
+        plane_point: DVec3,
+        plane_normal: DVec3,
+    },
+    SphereRadius {
+        initial: SphereSelectQuery,
+        axis: usize,
+        sign: f64,
+        start: DVec3,
+        plane_point: DVec3,
+        plane_normal: DVec3,
+    },
+    BoxFace {
+        initial: BoxSelectQuery,
+        axis: usize,
+        sign: f64,
+        start: DVec3,
+        plane_point: DVec3,
+        plane_normal: DVec3,
+    },
 }
 
 /// Single-instance Studio preview. A new instance of the same uploaded asset
@@ -139,6 +168,10 @@ pub struct ClickViewport {
     last: Option<ClickRecord>,
     selection_history: Vec<BTreeSet<pensieve_scene::StablePointId>>,
     selection_cursor: usize,
+    world_drag: Option<WorldDrag>,
+    world_cancel: Option<(SelectionTool, SphereSelectQuery, BoxSelectQuery)>,
+    commit_world: bool,
+    world_error: Option<String>,
 }
 
 // DragValue clamps parsed NaN and infinities to finite endpoints before
@@ -161,6 +194,80 @@ fn box_number(text: &str) -> Option<f64> {
         .ok()
         .filter(|value| value.is_finite())
         .map(f64::from)
+}
+
+const WORLD_HANDLE_RADIUS: f32 = 11.0;
+const MIN_WORLD_SIZE: f32 = 1.0e-4;
+
+fn camera_normal(camera: Camera) -> DVec3 {
+    camera.pose.orientation() * DVec3::Z
+}
+
+fn world_to_ui(camera: Camera, rect: Rect, pixels_per_point: f32, world: [f32; 3]) -> Option<Pos2> {
+    let projected = Frustum(camera)
+        .project(DVec3::from_array(world.map(f64::from)))
+        .ok()?
+        .pixel;
+    let scale = f64::from(pixels_per_point);
+    Some(rect.min + vec2((projected.x / scale) as f32, (projected.y / scale) as f32))
+}
+
+fn ui_ray(
+    camera: Camera,
+    rect: Rect,
+    pixels_per_point: f32,
+    point: Pos2,
+) -> Option<pensieve_viewport::Ray> {
+    let scale = f64::from(pixels_per_point);
+    Frustum(camera)
+        .ray(DVec2::new(
+            f64::from(point.x - rect.min.x) * scale,
+            f64::from(point.y - rect.min.y) * scale,
+        ))
+        .ok()
+}
+
+fn ray_plane(ray: pensieve_viewport::Ray, point: DVec3, normal: DVec3) -> Option<DVec3> {
+    let normal = normal.try_normalize()?;
+    let denominator = ray.direction.dot(normal);
+    if denominator.abs() < 1.0e-9 {
+        return None;
+    }
+    let distance = (point - ray.origin).dot(normal) / denominator;
+    (distance.is_finite() && distance >= 0.0).then_some(ray.origin + ray.direction * distance)
+}
+
+fn sphere_handles(query: SphereSelectQuery) -> [[f32; 3]; 7] {
+    let axes = [
+        [1., 0., 0.],
+        [-1., 0., 0.],
+        [0., 1., 0.],
+        [0., -1., 0.],
+        [0., 0., 1.],
+        [0., 0., -1.],
+    ];
+    std::array::from_fn(|index| {
+        if index == 0 {
+            query.center
+        } else {
+            std::array::from_fn(|axis| query.center[axis] + axes[index - 1][axis] * query.radius)
+        }
+    })
+}
+
+fn box_face_handles(query: BoxSelectQuery) -> [[f32; 3]; 6] {
+    let center = std::array::from_fn(|axis| (query.corner_a[axis] + query.corner_b[axis]) * 0.5);
+    std::array::from_fn(|index| {
+        let axis = index / 2;
+        let sign = if index % 2 == 0 { 0. } else { 1. };
+        let mut point = center;
+        point[axis] = query.corner_a[axis] * (1. - sign) + query.corner_b[axis] * sign;
+        point
+    })
+}
+
+fn box_is_degenerate(query: BoxSelectQuery) -> bool {
+    (0..3).any(|axis| query.corner_a[axis] == query.corner_b[axis])
 }
 
 impl ClickViewport {
@@ -197,6 +304,10 @@ impl ClickViewport {
             last: None,
             selection_history: vec![BTreeSet::new()],
             selection_cursor: 0,
+            world_drag: None,
+            world_cancel: None,
+            commit_world: false,
+            world_error: None,
         })
     }
 
@@ -241,12 +352,24 @@ impl ClickViewport {
 
     pub fn set_tool(&mut self, tool: SelectionTool) {
         self.cancel_gesture();
+        if tool != self.panel.tool {
+            self.world_drag = None;
+            self.world_cancel = None;
+            self.world_error = None;
+        }
         self.panel.set_tool(tool);
         self.skip_pointer = true;
     }
 
     pub fn set_language(&mut self, language: crate::i18n::Language) {
         self.panel.set_language(language);
+    }
+
+    pub fn sample_color_rgba(
+        &mut self,
+        rgba: [u8; 4],
+    ) -> Result<[f32; 3], super::ColorSampleError> {
+        self.panel.set_color_from_rgba(rgba)
     }
 
     pub fn adjust_radius(&mut self, delta: f32) {
@@ -387,6 +510,273 @@ impl ClickViewport {
         Ok(())
     }
 
+    fn begin_world_drag(
+        &mut self,
+        display: &Display,
+        rect: Rect,
+        pixels_per_point: f32,
+        point: Pos2,
+    ) {
+        let Some(ray) = ui_ray(display.camera, rect, pixels_per_point, point) else {
+            return;
+        };
+        let normal = camera_normal(display.camera);
+        let pick = |world: [f32; 3]| {
+            world_to_ui(display.camera, rect, pixels_per_point, world).map(|handle| {
+                (
+                    handle.distance(point),
+                    DVec3::from_array(world.map(f64::from)),
+                )
+            })
+        };
+        let threshold = WORLD_HANDLE_RADIUS;
+        match self.panel.tool {
+            SelectionTool::Sphere => {
+                let query = self.sphere;
+                let handles = sphere_handles(query);
+                let Some((index, (_, world))) = handles
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, world)| pick(world).map(|hit| (index, hit)))
+                    .filter(|(_, (distance, _))| *distance <= threshold)
+                    .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+                else {
+                    return;
+                };
+                let Some(start) = ray_plane(ray, world, normal) else {
+                    return;
+                };
+                self.world_cancel = Some((self.panel.tool, self.sphere, self.box_corners));
+                self.world_drag = Some(if index == 0 {
+                    WorldDrag::SphereCenter {
+                        initial: query,
+                        start,
+                        plane_point: world,
+                        plane_normal: normal,
+                    }
+                } else {
+                    let axis = (index - 1) / 2;
+                    let sign = if (index - 1) % 2 == 0 { 1. } else { -1. };
+                    WorldDrag::SphereRadius {
+                        initial: query,
+                        axis,
+                        sign,
+                        start,
+                        plane_point: world,
+                        plane_normal: normal,
+                    }
+                });
+            }
+            SelectionTool::Box => {
+                let query = self.box_corners;
+                let handles = box_face_handles(query);
+                let Some((index, (_, world))) = handles
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, world)| pick(world).map(|hit| (index, hit)))
+                    .filter(|(_, (distance, _))| *distance <= threshold)
+                    .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+                else {
+                    return;
+                };
+                let Some(start) = ray_plane(ray, world, normal) else {
+                    return;
+                };
+                self.world_cancel = Some((self.panel.tool, self.sphere, self.box_corners));
+                self.world_drag = Some(WorldDrag::BoxFace {
+                    initial: query,
+                    axis: index / 2,
+                    sign: if index % 2 == 0 { -1. } else { 1. },
+                    start,
+                    plane_point: world,
+                    plane_normal: normal,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn update_world_drag(
+        &mut self,
+        display: &Display,
+        rect: Rect,
+        pixels_per_point: f32,
+        point: Pos2,
+    ) {
+        let Some(drag) = self.world_drag else {
+            return;
+        };
+        let Some(ray) = ui_ray(display.camera, rect, pixels_per_point, point) else {
+            return;
+        };
+        let (current, delta) = match drag {
+            WorldDrag::SphereCenter {
+                start,
+                plane_point,
+                plane_normal,
+                ..
+            }
+            | WorldDrag::SphereRadius {
+                start,
+                plane_point,
+                plane_normal,
+                ..
+            }
+            | WorldDrag::BoxFace {
+                start,
+                plane_point,
+                plane_normal,
+                ..
+            } => {
+                let Some(current) = ray_plane(ray, plane_point, plane_normal) else {
+                    return;
+                };
+                (current, current - start)
+            }
+        };
+        match drag {
+            WorldDrag::SphereCenter { initial, .. } => {
+                let center = (DVec3::from_array(initial.center.map(f64::from)) + delta)
+                    .as_vec3()
+                    .to_array();
+                self.sphere.center = center;
+            }
+            WorldDrag::SphereRadius {
+                initial,
+                axis,
+                sign,
+                ..
+            } => {
+                let radius = f64::from(initial.radius) + sign * delta[axis];
+                self.sphere = initial;
+                self.sphere.radius = (radius as f32).max(MIN_WORLD_SIZE);
+            }
+            WorldDrag::BoxFace {
+                initial,
+                axis,
+                sign,
+                ..
+            } => {
+                let mut query = initial;
+                let coordinate = f64::from(if sign < 0. {
+                    initial.corner_a[axis]
+                } else {
+                    initial.corner_b[axis]
+                }) + delta[axis];
+                if sign < 0. {
+                    query.corner_a[axis] = coordinate as f32;
+                } else {
+                    query.corner_b[axis] = coordinate as f32;
+                }
+                if let Ok(normalized) = query.normalized() {
+                    self.box_corners = normalized;
+                }
+            }
+        }
+        let _ = current;
+    }
+
+    fn world_input(&mut self, ui: &Ui, display: &Display, rect: Rect, pointer: bool) {
+        if self.locked || !self.panel.tool.is_world() {
+            return;
+        }
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        let events = ui.input(|input| input.events.clone());
+        for event in events {
+            match event {
+                Event::PointerButton {
+                    pos,
+                    pressed: true,
+                    button: PointerButton::Primary,
+                    ..
+                } if pointer && rect.contains(pos) => {
+                    self.begin_world_drag(display, rect, pixels_per_point, pos);
+                }
+                Event::PointerMoved(pos) if pointer && self.world_drag.is_some() => {
+                    self.update_world_drag(display, rect, pixels_per_point, pos);
+                }
+                Event::PointerButton {
+                    pressed: false,
+                    button: PointerButton::Primary,
+                    ..
+                } => {
+                    if pointer {
+                        self.world_drag = None;
+                    }
+                }
+                Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                } => {
+                    if let Some((tool, sphere, box_corners)) = self.world_cancel.take() {
+                        self.panel.tool = tool;
+                        self.sphere = sphere;
+                        self.box_corners = box_corners;
+                    }
+                    self.world_drag = None;
+                    self.commit_world = false;
+                    self.world_error = None;
+                }
+                Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    ..
+                } if self.world_cancel.is_some() => {
+                    self.commit_world = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn draw_world_handles(&self, ui: &Ui, display: &Display, rect: Rect) {
+        if self.locked || !self.panel.tool.is_world() {
+            return;
+        }
+        let ppp = ui.ctx().pixels_per_point();
+        let painter = ui
+            .ctx()
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                ui.id().with("world handles"),
+            ))
+            .with_clip_rect(rect.intersect(ui.clip_rect()));
+        let color = egui::Color32::from_rgb(100, 190, 255);
+        let active = egui::Color32::from_rgb(255, 205, 80);
+        match self.panel.tool {
+            SelectionTool::Sphere => {
+                for (index, world) in sphere_handles(self.sphere).into_iter().enumerate() {
+                    let Some(point) = world_to_ui(display.camera, rect, ppp, world) else {
+                        continue;
+                    };
+                    if index == 0 {
+                        painter.circle_filled(point, 5., active);
+                        painter.line_segment(
+                            [point - vec2(10., 0.), point + vec2(10., 0.)],
+                            (1., color),
+                        );
+                        painter.line_segment(
+                            [point - vec2(0., 10.), point + vec2(0., 10.)],
+                            (1., color),
+                        );
+                    } else {
+                        painter.circle_filled(point, 4., color);
+                        painter.circle_stroke(point, 7., (1., color));
+                    }
+                }
+            }
+            SelectionTool::Box => {
+                for world in box_face_handles(self.box_corners) {
+                    if let Some(point) = world_to_ui(display.camera, rect, ppp, world) {
+                        painter.rect_filled(Rect::from_center_size(point, vec2(9., 9.)), 1., color);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn controls(&mut self, ui: &mut Ui, node: SceneNodeId) {
         let count = self
             .selection
@@ -395,6 +785,11 @@ impl ClickViewport {
         let before = self.panel;
         let controls = ui.scope(|ui| self.panel.toolbar(ui, count, true));
         self.apply_world = false;
+        if self.panel.tool != before.tool {
+            self.world_drag = None;
+            self.world_cancel = None;
+            self.world_error = None;
+        }
         if self.panel.tool == SelectionTool::Sphere {
             let mut draft = self.sphere;
             ui.horizontal_wrapped(|ui| {
@@ -455,9 +850,11 @@ impl ClickViewport {
                     .add_enabled(
                         !self.locked && self.shown.is_some(),
                         egui::Button::new(if self.panel.tool == SelectionTool::Box {
-                            "Apply box"
+                            i18n::text("selection.apply_box", self.panel.language)
+                                .unwrap_or("Apply box")
                         } else {
-                            "Apply sphere"
+                            i18n::text("selection.apply_sphere", self.panel.language)
+                                .unwrap_or("Apply sphere")
                         }),
                     )
                     .clicked();
@@ -470,6 +867,23 @@ impl ClickViewport {
                     self.apply_world = false;
                 }
             });
+        }
+        if let Some(error) = &self.world_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if let Some(error) = self.panel.sample_error {
+            let key = match error {
+                super::ColorSampleError::Transparent => "selection.transparent_sample",
+                super::ColorSampleError::NonFinite => "selection.transparent_sample",
+            };
+            let fallback = match error {
+                super::ColorSampleError::Transparent => "Transparent background cannot be sampled",
+                super::ColorSampleError::NonFinite => "Non-finite color sample",
+            };
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n::text(key, self.panel.language).unwrap_or(fallback),
+            );
         }
         if !self.panel.tool.is_world() || self.locked {
             self.wireframe = false;
@@ -823,6 +1237,10 @@ impl ClickViewport {
             && s.request == request
             && s.instance == node
             && s.viewport == viewport
+            && self
+                .selection
+                .published(node)
+                .is_none_or(|(frame, _)| *frame == s.frame)
         {
             return Ok(Some((s.image.clone(), request)));
         }
@@ -954,10 +1372,14 @@ impl ClickViewport {
         if let Some((_, pose)) = &mut sample {
             *pose = pose.clone().without_world_tool();
         }
-        let Some(display) = self.shown.as_ref() else {
+        let Some(display) = self.shown.clone() else {
             ui.ctx().request_repaint();
             return Ok(sample);
         };
+        self.world_input(ui, &display, rect, false);
+        // World direct manipulation is processed below the current-pass
+        // pointer gate. Keeping this frame free of pointer side effects also
+        // preserves the exact displayed frame envelope for Apply replay.
         if world && !was_ready {
             ui.ctx().request_repaint();
         }
@@ -993,15 +1415,31 @@ impl ClickViewport {
                     self.panel.tool,
                 )
             };
+            let commit_world = std::mem::take(&mut self.commit_world);
+            let world_apply = apply || commit_world;
+            if world_apply && self.panel.tool == SelectionTool::Box {
+                if box_is_degenerate(self.box_corners) {
+                    self.world_error = Some(
+                        i18n::text("selection.invalid_box", self.panel.language)
+                            .unwrap_or("Box must have non-zero size")
+                            .to_owned(),
+                    );
+                } else {
+                    self.world_error = None;
+                }
+            }
             let action = if clear {
                 Some(ClickAction::Clear)
-            } else if apply && self.panel.tool == SelectionTool::Box {
+            } else if world_apply
+                && self.panel.tool == SelectionTool::Box
+                && !box_is_degenerate(self.box_corners)
+            {
                 Some(ClickAction::Box {
                     query: self.box_corners.normalized()?,
                     operation: self.panel.operation(),
                     state: display.request.instance().1,
                 })
-            } else if apply {
+            } else if world_apply && self.panel.tool == SelectionTool::Sphere {
                 Some(ClickAction::Sphere {
                     query: self.sphere.normalized()?,
                     operation: self.panel.operation(),
@@ -1105,7 +1543,29 @@ impl ClickViewport {
                     frame: display.frame.clone(),
                 };
                 self.replay(gpu, brush, &record)?;
+                if matches!(
+                    record.action,
+                    ClickAction::Sphere { .. } | ClickAction::Box { .. }
+                ) {
+                    self.world_cancel = None;
+                }
                 ui.ctx().request_repaint();
+            }
+            self.world_input(ui, &display, rect, true);
+            self.draw_world_handles(ui, &display, rect);
+            if self.panel.eyedropper() {
+                let pointer = ui.input(|input| input.pointer.hover_pos());
+                if let Some(pointer) = pointer.filter(|point| rect.contains(*point)) {
+                    let painter = ui
+                        .ctx()
+                        .layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            response.id.with("color eyedropper"),
+                        ))
+                        .with_clip_rect(rect.intersect(ui.clip_rect()));
+                    painter.circle_stroke(pointer, 18., (2., egui::Color32::WHITE));
+                    painter.circle_stroke(pointer, 8., (1., egui::Color32::LIGHT_BLUE));
+                }
             }
         }
         if self.panel.tool == SelectionTool::Brush {
@@ -1467,5 +1927,33 @@ mod tests {
             Some(PointerGesture::Rectangle { .. })
         ));
         assert!(dragged_gesture(SelectionTool::Lasso).is_none());
+    }
+
+    #[test]
+    fn world_handles_cover_sphere_center_radius_and_box_faces() {
+        let sphere = sphere_handles(SphereSelectQuery {
+            center: [1., 2., 3.],
+            radius: 4.,
+        });
+        assert_eq!(sphere.len(), 7);
+        assert_eq!(sphere[0], [1., 2., 3.]);
+        assert_eq!(sphere[1], [5., 2., 3.]);
+        assert_eq!(sphere[6], [1., 2., -1.]);
+
+        let box_handles = box_face_handles(BoxSelectQuery {
+            corner_a: [-2., -4., -6.],
+            corner_b: [2., 4., 6.],
+        });
+        assert_eq!(box_handles.len(), 6);
+        assert_eq!(box_handles[0], [-2., 0., 0.]);
+        assert_eq!(box_handles[1], [2., 0., 0.]);
+        assert!(!box_is_degenerate(BoxSelectQuery {
+            corner_a: [-1.; 3],
+            corner_b: [1.; 3],
+        }));
+        assert!(box_is_degenerate(BoxSelectQuery {
+            corner_a: [0., -1., -1.],
+            corner_b: [0., 1., 1.],
+        }));
     }
 }
