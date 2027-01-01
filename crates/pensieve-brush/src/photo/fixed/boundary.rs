@@ -134,6 +134,12 @@ impl<'a> StepBoundary<'a> {
     ) -> Result<Self, Rejection> {
         let info = gpu.handles().adapter().get_info();
         let t = source.trainer();
+        // A boundary can only be created from the initial, committed trainer.
+        // Resumed or partially restored state must enter through `restore`,
+        // which validates the checkpoint, report and sampler together.
+        if t.step != 0 || t.adam.updates != 0 {
+            return Err(Rejection::OutOfSync);
+        }
         let (path, seed, split) = match &source {
             Source::Fixed(_, stream) => (
                 if cfg!(feature = "internal-training") {
@@ -405,17 +411,20 @@ impl<'a> StepBoundary<'a> {
             .and_then(|v| v.checked_add(1))
             .and_then(|v| n.checked_mul(v))
             .ok_or(Rejection::Dimensions)?;
-        let transient_floats = 10usize
-            .checked_add(3usize.checked_mul(k).ok_or(Rejection::Dimensions)?)
-            .and_then(|v| v.checked_add(1 + 10 + 1 + 1))
-            .and_then(|v| n.checked_mul(v))
-            .ok_or(Rejection::Dimensions)?;
-        let floats = model_floats
-            .checked_add(transient_floats)
-            .ok_or(Rejection::Dimensions)?;
-        let bytes = u64::try_from(floats)
+        // Readback may retain the model plus both Adam planes while IDs are
+        // copied into the immutable point snapshot. Admit that actual peak,
+        // rather than an estimate that can under-reserve on larger SH models.
+        let floats = model_floats.checked_mul(3).ok_or(Rejection::Dimensions)?;
+        let model_and_adam = u64::try_from(floats)
             .ok()
             .and_then(|v| v.checked_mul(4))
+            .ok_or(Rejection::Dimensions)?;
+        let ids = u64::try_from(n)
+            .ok()
+            .and_then(|v| v.checked_mul(8))
+            .ok_or(Rejection::Dimensions)?;
+        let bytes = model_and_adam
+            .checked_add(ids)
             .ok_or(Rejection::Dimensions)?;
         let reservation = Gpu::global_ledger()
             .ok_or(Rejection::Budget)?

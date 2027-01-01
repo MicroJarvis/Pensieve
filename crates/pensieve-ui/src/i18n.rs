@@ -647,6 +647,17 @@ entries![
     ),
     ("asset.instantiate", "实例化", "Instantiate"),
     ("asset.replace", "替换选中", "Replace selected"),
+    (
+        "asset.replace_confirm_title",
+        "确认替换资产",
+        "Confirm asset replacement"
+    ),
+    (
+        "asset.replace_confirm_body",
+        "替换将保留兼容的全局修改器，清理不兼容局部修改器和旧选区，且不会迁移旧 StablePointId。是否继续？",
+        "Replacement keeps compatible global modifiers, clears incompatible local modifiers and old selections, and never migrates old StablePointId values. Continue?"
+    ),
+    ("asset.replace_confirm_accept", "确认替换", "Replace"),
     ("asset.reimport", "重导入", "Reimport"),
     ("asset.reload", "重载至 GPU", "Reload to GPU"),
     ("asset.lineage", "血缘", "Lineage"),

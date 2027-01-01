@@ -184,6 +184,12 @@ impl MergeHistory {
     pub fn cursor(&self) -> usize {
         self.history.cursor()
     }
+    pub fn can_undo(&self) -> bool {
+        self.history.undo_len() > 0
+    }
+    pub fn can_redo(&self) -> bool {
+        self.history.redo_len() > 0
+    }
     pub fn records(&self) -> Vec<HistoryRecord> {
         self.history.records()
     }

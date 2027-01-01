@@ -82,19 +82,16 @@ impl AssetPanel {
     ) -> Option<AssetAction> {
         let response = ui.add_enabled(disabled.is_none(), Button::new(title));
         if let Some(reason) = disabled {
-            response
-                .on_disabled_hover_text(reason)
-                .on_hover_text(reason);
+            response.on_disabled_hover_text(reason);
             return None;
         }
         if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
             self.pressed = intent;
         }
-        if response.clicked() {
-            if ui.input(|i| i.pointer.primary_pressed() || !i.pointer.primary_released()) {
-                return intent;
-            }
-            return self.pressed.take();
+        if response.clicked()
+            && ui.input(|i| i.pointer.primary_released() && !i.pointer.primary_down())
+        {
+            return self.pressed.take().or(intent);
         }
         None
     }
@@ -189,9 +186,6 @@ impl AssetPanel {
         if cards.is_empty() && query.trim().is_empty() {
             ui.weak(tr("asset.empty"));
             return (true, None);
-        }
-        if ui.input(|i| i.pointer.primary_pressed() || i.key_pressed(egui::Key::Escape)) {
-            self.pressed = None;
         }
         let mut found = false;
         let mut action = None;
@@ -290,8 +284,17 @@ impl AssetPanel {
                                 {
                                     action = Some(a);
                                 }
-                                ui.add_enabled(false, Button::new(tr("asset.lineage")))
-                                    .on_disabled_hover_text(tr("asset.lineage_hint"));
+                                let lineage = ui.add_enabled(
+                                    !card.sources.is_empty(),
+                                    Button::new(tr("asset.lineage")),
+                                );
+                                if !card.sources.is_empty() {
+                                    if lineage.clicked() {
+                                        self.browsing = Some(version);
+                                    }
+                                } else {
+                                    lineage.on_disabled_hover_text(tr("asset.lineage_hint"));
+                                }
                             });
                         })
                         .response

@@ -6,10 +6,13 @@ use pensieve_application::{
     export::{DestinationIdentity, Source},
     loading::Load,
     scheduling::{Scheduler, Work},
-    viewer::{AssetAction, AssetCard, AssetState, NodeKind, Target, Viewer},
+    viewer::{AssetAction, AssetCard, AssetState, MergeHistory, NodeKind, Target, Viewer},
 };
 use pensieve_brush::{BrushPly, BrushViewer, Preview};
 use pensieve_core::AssetId;
+use pensieve_editor::{EditCommandHistory, EditCommandTarget};
+#[cfg(test)]
+use pensieve_engine::PackedGaussians;
 use pensieve_gpu::{Budget, Gpu, Handles};
 use pensieve_ui::exit::{ExitAction, ExitIntent, GuardDecision, SaveAvailability};
 use pensieve_viewport::{DoubleBuffer, ModelRequest, Navigation, ReadFrame};
@@ -122,6 +125,7 @@ struct BudgetRecoveryState {
     target: Option<Target>,
     visible: bool,
     retry_locked: bool,
+    photo_training: bool,
     custom_budget: String,
     released_bytes: Option<u64>,
     status: Option<String>,
@@ -307,6 +311,7 @@ impl Mounted {
             .gaussian_versions()?
             .into_iter()
             .map(|version| {
+                let lineage = project.gaussian_asset(version)?.index.lineage;
                 let (name, instances) = names.get(&version).map_or_else(
                     || {
                         (
@@ -339,8 +344,12 @@ impl Mounted {
                     sh_degree: p.sh_count().isqrt() - 1,
                     bytes: (p.len() * (11 + 3 * p.sh_count()) * 4) as u64,
                     state: AssetState::Metadata,
-                    parent: None,
-                    sources: Vec::new(),
+                    parent: lineage.parent_version,
+                    sources: lineage
+                        .sources
+                        .into_iter()
+                        .map(|source| source.version)
+                        .collect(),
                     source: None,
                 })
             })
@@ -784,6 +793,7 @@ pub(crate) struct Studio {
     brush: BrushViewer,
     pub(crate) viewer: Viewer,
     pub(crate) scene_bridge: scene_bridge::SceneBridge,
+    pub(crate) merge_history: MergeHistory,
     pending: VecDeque<PathBuf>,
     viewport: Viewport,
     pub(crate) loading_card: Option<egui::Rect>,
@@ -810,6 +820,7 @@ pub(crate) struct Studio {
     actions: Option<pensieve_studio::project_actions::Panel>,
     project: Option<pensieve_ui::project::Desktop<pensieve_project::Project>>,
     pub(crate) asset_panel: pensieve_ui::AssetPanel,
+    replace_confirmation: Option<(Target, pensieve_application::viewer::PointVersion)>,
     shared_toast: Option<(String, Instant)>,
     reimport_picker: Option<Target>,
     queued_reimport: Option<(PathBuf, Target)>,
@@ -976,6 +987,7 @@ impl Studio {
             renderer,
             brush,
             scene_bridge: scene_bridge::SceneBridge::new(&viewer),
+            merge_history: MergeHistory::new(&viewer),
             viewer,
             pending: Default::default(),
             viewport: Default::default(),
@@ -998,6 +1010,7 @@ impl Studio {
                 .find(|p| p.extension().is_some_and(|ext| ext == "pensieve"))
                 .map(|p| pensieve_ui::project::Desktop::startup(&p)),
             asset_panel: Default::default(),
+            replace_confirmation: None,
             shared_toast: None,
             reimport_picker: None,
             queued_reimport: None,
@@ -1438,6 +1451,16 @@ impl Studio {
             self.shell.warning = Some("asset.stale");
             return;
         }
+        if let AssetAction::Replace(target, version) = action
+            && self.replace_confirmation != Some((target, version))
+        {
+            self.replace_confirmation = Some((target, version));
+            ctx.request_repaint();
+            return;
+        }
+        if matches!(action, AssetAction::Replace(..)) {
+            self.replace_confirmation = None;
+        }
         let replaces_points =
             matches!(action, AssetAction::Replace(..) | AssetAction::Reimport(..));
         let result = match action {
@@ -1470,8 +1493,178 @@ impl Studio {
             self.shell.warning = Some(Self::asset_error_key(&error));
         } else if replaces_points {
             self.clear_stale_point_selections();
+            let nodes = self
+                .viewer
+                .rows()
+                .into_iter()
+                .filter_map(|row| {
+                    (row.effective && matches!(row.node.kind, NodeKind::Instance(_)))
+                        .then_some(row.id)
+                })
+                .collect::<Vec<_>>();
+            if let Err(error) = self.refresh_evaluated_instances(nodes) {
+                self.error = Some(error);
+            }
         }
         ctx.request_repaint();
+    }
+
+    fn replace_confirmation_modal(&mut self, ctx: &egui::Context) {
+        let Some((target, version)) = self.replace_confirmation else {
+            return;
+        };
+        let mut accept = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("studio.asset-replace-confirm")).show(ctx, |ui| {
+            ui.heading(self.tr("asset.replace_confirm_title"));
+            ui.label(self.tr("asset.replace_confirm_body"));
+            ui.horizontal(|ui| {
+                if ui.button(self.tr("asset.replace_confirm_accept")).clicked() {
+                    accept = true;
+                }
+                if ui.button(self.tr("action.close")).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            self.replace_confirmation = None;
+        } else if accept {
+            self.asset_action(AssetAction::Replace(target, version), ctx);
+        }
+    }
+
+    fn merge_selected(&mut self) -> Result<(), String> {
+        let nodes = self
+            .targets
+            .selected()
+            .iter()
+            .copied()
+            .filter(|node| self.viewer.target(*node).is_ok())
+            .collect::<Vec<_>>();
+        if nodes.len() < 2 {
+            return Err(self.tr("scene.menu.merge_hint").to_owned());
+        }
+        if self.editor_document.is_none() {
+            self.editor_document = Some(StudioDocument::from_viewer(self)?);
+        }
+        self.refresh_evaluated_instances(nodes.iter().copied())?;
+
+        let mut schedulers = Vec::with_capacity(nodes.len());
+        let mut leases = Vec::with_capacity(nodes.len());
+        let mut frames = Vec::with_capacity(nodes.len());
+        for node in &nodes {
+            let version = self
+                .viewer
+                .target(*node)
+                .map_err(|error| error.to_string())?
+                .expected;
+            let mut scheduler = pensieve_application::editing::EditScheduler::published(
+                self.viewer
+                    .resolve(version)
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            let request = scheduler
+                .request_edit(pensieve_application::editing::EditKind::Select)
+                .map_err(|error| error.to_string())?;
+            scheduler
+                .confirm_pause(request)
+                .map_err(|error| error.to_string())?;
+            let lease = scheduler
+                .acquire(request)
+                .map_err(|error| error.to_string())?;
+            let frame = scheduler.preview().map_err(|error| error.to_string())?;
+            schedulers.push(scheduler);
+            leases.push(lease);
+            frames.push(frame);
+        }
+
+        let document_id = self
+            .viewer
+            .project()
+            .ok_or("Studio scene is unavailable")?
+            .scene_id()
+            .0;
+        let mut histories = Vec::with_capacity(nodes.len());
+        for (index, node) in nodes.iter().enumerate() {
+            let version = self
+                .viewer
+                .target(*node)
+                .map_err(|error| error.to_string())?
+                .expected;
+            let state = self
+                .editor_document
+                .as_ref()
+                .ok_or("Studio document is unavailable")?
+                .document
+                .live()
+                .editor(node.0)
+                .map_err(|error| error.to_string())?
+                .clone();
+            histories.push(
+                EditCommandHistory::bind_with_state(
+                    &schedulers[index],
+                    leases[index],
+                    &frames[index],
+                    self.viewer.gpu(),
+                    EditCommandTarget {
+                        document_id,
+                        asset: version.asset,
+                        instance: *node,
+                    },
+                    state,
+                )
+                .map_err(|error| error.to_string())?,
+            );
+        }
+
+        let mut inputs = Vec::with_capacity(nodes.len());
+        for (index, node) in nodes.iter().enumerate() {
+            let expected = self
+                .viewer
+                .merge_target(*node)
+                .map_err(|error| error.to_string())?;
+            let scene = self
+                .evaluated_instances
+                .get(node)
+                .cloned()
+                .ok_or("missing evaluated merge input")?;
+            inputs.push(
+                histories[index]
+                    .merge_input(
+                        &schedulers[index],
+                        leases[index],
+                        &frames[index],
+                        expected,
+                        scene,
+                    )
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+
+        let mut asset = AssetId(self.next);
+        while self.viewer.versions().contains_key(&asset) {
+            self.next = self.next.checked_add(1).ok_or("asset IDs exhausted")?;
+            asset = AssetId(self.next);
+        }
+        self.next = self.next.checked_add(1).ok_or("asset IDs exhausted")?;
+        self.merge_history
+            .execute(&mut self.viewer, &self.brush, asset, &inputs)
+            .map_err(|error| error.to_string())?;
+        let document = self
+            .editor_document
+            .as_mut()
+            .ok_or("Studio document is unavailable")?;
+        document
+            .document
+            .record_merge(&self.viewer)
+            .map_err(|error| error.to_string())?;
+        document.refresh_history_bytes();
+        self.evaluated_instances.clear();
+        self.targets.adopt_viewer_selection(&self.viewer);
+        self.restore_document_selections();
+        Ok(())
     }
 
     fn budget_recovery_failure(
@@ -1497,7 +1690,36 @@ impl Studio {
             target,
             visible: true,
             retry_locked: false,
+            photo_training: false,
             custom_budget: self.viewer.gpu().ledger().budget().bytes().to_string(),
+            released_bytes: None,
+            status: None,
+        });
+    }
+
+    pub(super) fn photo_budget_recovery(&mut self) {
+        if self
+            .budget_recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.visible)
+        {
+            return;
+        }
+        let ledger = self.viewer.gpu().ledger().snapshot();
+        let limit = self.viewer.gpu().ledger().budget().bytes();
+        self.shell.budget_recovery_seen = true;
+        self.budget_recovery = Some(BudgetRecoveryState {
+            requested: 0,
+            available: limit.saturating_sub(ledger.active.saturating_add(ledger.reserved)),
+            limit,
+            resource: "GPU",
+            stage: pensieve_application::loading::Stage::Uploading,
+            source: PathBuf::new(),
+            target: None,
+            visible: true,
+            retry_locked: false,
+            photo_training: true,
+            custom_budget: limit.to_string(),
             released_bytes: None,
             status: None,
         });
@@ -1591,6 +1813,243 @@ impl Studio {
     #[allow(dead_code)]
     pub(crate) fn test_budget_recovery_reclaim(&mut self, ctx: &egui::Context) {
         self.budget_recovery_action(BudgetRecoveryAction::Reclaim, ctx);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_publish_asset(
+        &mut self,
+        asset: AssetId,
+        seed: f32,
+        points: usize,
+    ) -> Result<(SceneNodeId, pensieve_application::viewer::PointVersion), String> {
+        let mut transforms = Vec::with_capacity(points * 10);
+        let mut sh = Vec::with_capacity(points * 3);
+        for row in 0..points {
+            let x = seed + row as f32 * 0.16;
+            transforms.extend([
+                x,
+                0.,
+                2. + row as f32 * 0.05,
+                1.,
+                0.,
+                0.,
+                0.,
+                -1.8,
+                -2.1,
+                -2.3,
+            ]);
+            sh.extend([0.2 + seed, -0.1, 0.4]);
+        }
+        let model = PackedGaussians::from_parts(points, 1, transforms, sh, vec![0.3; points])
+            .map_err(|error| format!("{error:?}"))?;
+        let mut upload = self
+            .brush
+            .assets(self.viewer.gpu())
+            .begin(asset, points, 1, points)
+            .map_err(|error| error.to_string())?;
+        upload
+            .write(&model, || {})
+            .map_err(|error| error.to_string())?;
+        let version = upload
+            .finish()
+            .map_err(|error| error.to_string())?
+            .publish()
+            .map_err(|error| error.to_string())?;
+        self.scene_bridge
+            .import(&mut self.viewer, version, format!("source-{}", asset.0))
+            .map_err(|error| error.to_string())?;
+        self.targets.adopt_viewer_selection(&self.viewer);
+        Ok((
+            self.viewer.selected().ok_or("missing imported node")?,
+            version,
+        ))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_select_nodes(&mut self, nodes: &[SceneNodeId]) {
+        self.targets.set_selected_for_tests(nodes.iter().copied());
+        if let Some(id) = self.targets.active() {
+            let _ = self.viewer.select(id);
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_merge_selected(
+        &mut self,
+    ) -> Result<pensieve_application::viewer::PointVersion, String> {
+        self.merge_selected()?;
+        let node = self.viewer.selected().ok_or("missing merged node")?;
+        Ok(self
+            .viewer
+            .target(node)
+            .map_err(|error| error.to_string())?
+            .expected)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_shell_undo(&mut self) {
+        self.execute_shell(pensieve_ui::commands::Command::Undo);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_shell_redo(&mut self) {
+        self.execute_shell(pensieve_ui::commands::Command::Redo);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_request_replace(
+        &mut self,
+        target: Target,
+        version: pensieve_application::viewer::PointVersion,
+    ) -> bool {
+        self.asset_action(
+            AssetAction::Replace(target, version),
+            &egui::Context::default(),
+        );
+        self.replace_confirmation == Some((target, version))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_add_local_replace_state(&mut self, node: SceneNodeId) -> Result<(), String> {
+        if self.editor_document.is_none() {
+            self.editor_document = Some(StudioDocument::from_viewer(self)?);
+        }
+        let document = self
+            .editor_document
+            .as_mut()
+            .ok_or("Studio document is unavailable")?;
+        let target = document
+            .document
+            .target(node.0)
+            .map_err(|error| error.to_string())?;
+        document
+            .document
+            .modify(pensieve_editor::ModifierAdjustment::Add {
+                target,
+                node: pensieve_scene::modifiers::ModifierNode::new(
+                    pensieve_scene::modifiers::ModifierId(1),
+                    pensieve_scene::modifiers::Modifier::Hide,
+                ),
+                merge_key: None,
+            })
+            .map_err(|error| error.to_string())?;
+        let mut local = pensieve_scene::modifiers::ModifierNode::new(
+            pensieve_scene::modifiers::ModifierId(2),
+            pensieve_scene::modifiers::Modifier::Hide,
+        );
+        local.scope =
+            pensieve_scene::modifiers::ModifierScope::ids([pensieve_scene::StablePointId(1)]);
+        let target = document
+            .document
+            .target(node.0)
+            .map_err(|error| error.to_string())?;
+        document
+            .document
+            .modify(pensieve_editor::ModifierAdjustment::Add {
+                target,
+                node: local,
+                merge_key: None,
+            })
+            .map_err(|error| error.to_string())?;
+        document
+            .document
+            .select(
+                node.0,
+                [pensieve_scene::StablePointId(1)].into_iter().collect(),
+            )
+            .map_err(|error| error.to_string())?;
+        self.refresh_evaluated_instances([node])
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_editor_replace_state(&self, node: SceneNodeId) -> (usize, usize) {
+        self.editor_document
+            .as_ref()
+            .and_then(|document| document.document.live().editor(node.0).ok())
+            .map(|state| (state.modifiers.nodes().len(), state.selected.len()))
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_confirm_replace(
+        &mut self,
+        target: Target,
+        version: pensieve_application::viewer::PointVersion,
+    ) -> Result<(), String> {
+        self.shell.warning = None;
+        self.error = None;
+        self.asset_action(
+            AssetAction::Replace(target, version),
+            &egui::Context::default(),
+        );
+        let _ = self.error.take();
+        if let Some(warning) = self.shell.warning {
+            return Err(warning.to_owned());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_asset_panel_texts(&mut self) -> Vec<String> {
+        let cards = self.viewer.asset_cards();
+        let language = self.preferences.language;
+        let context = egui::Context::default();
+        let mut panel = std::mem::take(&mut self.asset_panel);
+        let output = context.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = panel.library(ui, &cards, language, "", None, None);
+            });
+        });
+        self.asset_panel = panel;
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_prepare_harness(&mut self) {
+        self.input = Some(Default::default());
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_brush(&self) -> &BrushViewer {
+        &self.brush
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_remove_nodes(&mut self, nodes: &[SceneNodeId]) {
+        for &node in nodes {
+            let _ = self.viewer.remove(node);
+        }
+        self.viewer.clear_selected();
+        self.scene_bridge = scene_bridge::SceneBridge::new(&self.viewer);
+        self.editor_document = None;
+        self.evaluated_instances.clear();
+        self.targets = Default::default();
     }
 
     fn imports(&mut self, ui: &mut egui::Ui) -> (bool, Option<(String, egui::RichText)>) {
@@ -1918,6 +2377,13 @@ impl Studio {
                 let Some(recovery) = &mut self.budget_recovery else {
                     return;
                 };
+                if recovery.photo_training {
+                    recovery.visible = false;
+                    recovery.retry_locked = false;
+                    self.shell.budget_recovery_seen = false;
+                    ctx.request_repaint();
+                    return;
+                }
                 if recovery.retry_locked {
                     return;
                 }
@@ -3182,6 +3648,7 @@ impl eframe::App for Studio {
             }
         }
         self.budget_recovery_card(ui);
+        self.replace_confirmation_modal(ui.ctx());
         if let Some(session) = &mut self.export
             && session.browse
         {
@@ -4298,7 +4765,7 @@ impl Studio {
                                     .unwrap_or_default();
                                 self.shell.begin_rename(id, name);
                             }
-                            MenuAction::Duplicate | MenuAction::MergeSelected => {
+                            MenuAction::Duplicate => {
                                 self.notice = Some(
                                     pensieve_ui::i18n::text(
                                         "scene.action_unavailable",
@@ -4307,6 +4774,11 @@ impl Studio {
                                     .unwrap()
                                     .into(),
                                 );
+                            }
+                            MenuAction::MergeSelected => {
+                                if let Err(error) = self.merge_selected() {
+                                    self.error = Some(error);
+                                }
                             }
                             MenuAction::Delete => unreachable!("delete handled above"),
                         },

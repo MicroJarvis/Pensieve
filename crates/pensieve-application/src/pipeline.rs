@@ -13,7 +13,11 @@ use crate::{
 pub use config::{BatchConfig, JobConfig, read_config};
 use pensieve_brush::{BrushViewer, PhotoTrainer, SplatFields};
 use pensieve_core::Cancellation;
-use pensieve_engine::{ModelRevision, checkpoint::Binding, retrain::Schedule};
+use pensieve_engine::{
+    ModelRevision,
+    checkpoint::{Binding, Rejection, Snapshot},
+    retrain::Schedule,
+};
 use pensieve_gpu::{Gpu, Source};
 use pensieve_io::sog::{self, SogWriteOptions};
 use pensieve_scene::{AssetId, PointVersion};
@@ -284,6 +288,14 @@ pub trait Observer {
     fn confirm_inspection(&mut self, _: &InspectionSummary) -> bool {
         false
     }
+    /// A paused photo boundary is exposed only after its immutable snapshot
+    /// has passed the checkpoint contract and the read-only editor bridge has
+    /// accepted the exact model and sampler identity.
+    fn photo_snapshot_locked(&mut self, _: TrainingConfig, _: &Snapshot) -> Result<(), Error> {
+        Ok(())
+    }
+    fn photo_snapshot_budget_recovery(&mut self) {}
+    fn photo_snapshot_resumed(&mut self) {}
 }
 impl Observer for () {}
 
@@ -429,6 +441,7 @@ fn train(
     let mut boundary = trainer
         .step_boundary(gpu, binding, train_views, schedule)
         .map_err(|error| format!("photo boundary: {error:?}"))?;
+    let mut locked_snapshot: Option<Snapshot> = None;
     let started = Instant::now();
     let mut rendered: Option<(Telemetry, Navigation, [u32; 2], PreviewQuality)> = None;
     let mut last = None;
@@ -454,9 +467,40 @@ fn train(
                 (Control::Pause, RunState::Running) => {
                     queue.session_mut().pause()?;
                     job.stage(Stage::Paused);
+                    match boundary.lock_snapshot() {
+                        Ok(snapshot) => {
+                            job.observer.photo_snapshot_locked(config, &snapshot)?;
+                            locked_snapshot = Some(snapshot);
+                        }
+                        Err(Rejection::Budget) => {
+                            locked_snapshot = None;
+                            job.observer.photo_snapshot_budget_recovery();
+                        }
+                        Err(error) => return Err(format!("photo lock snapshot: {error:?}").into()),
+                    }
                 }
                 (Control::Run, RunState::Paused) => {
+                    if locked_snapshot.is_none() {
+                        match boundary.lock_snapshot() {
+                            Ok(snapshot) => {
+                                job.observer.photo_snapshot_locked(config, &snapshot)?;
+                                locked_snapshot = Some(snapshot);
+                            }
+                            Err(Rejection::Budget) => {
+                                job.observer.photo_snapshot_budget_recovery();
+                                continue;
+                            }
+                            Err(error) => {
+                                return Err(format!("photo lock snapshot: {error:?}").into());
+                            }
+                        }
+                    }
+                    boundary
+                        .verify_snapshot(locked_snapshot.as_ref().expect("locked snapshot"))
+                        .map_err(|error| format!("photo verify snapshot: {error:?}"))?;
+                    job.observer.photo_snapshot_resumed();
                     queue.session_mut().resume()?;
+                    locked_snapshot = None;
                     job.stage(Stage::Training);
                 }
                 _ => {}

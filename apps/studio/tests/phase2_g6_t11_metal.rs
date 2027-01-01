@@ -1,86 +1,27 @@
 #![cfg(target_os = "macos")]
+#![allow(dead_code)]
 
 //! Release Metal coverage for the G6 merge lineage transaction and the T11
 //! photo checkpoint fence. Every case uses the production GPU, upload, edit,
 //! checkpoint and ledger paths.
 
-use eframe::wgpu;
+#[path = "../src/app.rs"]
+mod app;
+
+use app::{Studio, setup};
+use eframe::egui_wgpu;
+use eframe::{App, wgpu};
 use pensieve_application::{
-    TrainingConfig,
-    editing::{EditFrame, EditKind, EditLease, EditScheduler},
-    pipeline::metal_photo_fixture,
-    viewer::{MergeHistory, MergeInput, MergeTarget, Origin, Viewer},
+    TrainingConfig, editing::EditScheduler, pipeline::metal_photo_fixture, viewer::Origin,
 };
 use pensieve_brush::BrushViewer;
 use pensieve_editor::document::{Kind, Node, Scene};
-use pensieve_editor::{EditCommandHistory, EditCommandTarget};
 use pensieve_engine::{PackedGaussians, checkpoint::*, retrain::Schedule};
-use pensieve_gpu::{Gpu, Source};
+use pensieve_gpu::Gpu;
 use pensieve_scene::modifiers::{Modifier, ModifierId, ModifierNode, ModifierScope};
-use pensieve_scene::{AssetId, AssetPoints, PointVersion, SceneNodeId, StablePointId};
+use pensieve_scene::{AssetId, AssetPoints, StablePointId};
 use pollster::block_on;
 use std::sync::Arc;
-
-struct LockedEdit {
-    run: EditScheduler<(), (), ()>,
-    lease: EditLease,
-    frame: EditFrame,
-    history: EditCommandHistory,
-    scene: Arc<pensieve_scene::EvaluatedScene>,
-    expected: MergeTarget,
-}
-
-impl LockedEdit {
-    fn new(viewer: &Viewer, node: SceneNodeId) -> Self {
-        let expected = viewer.merge_target(node).unwrap();
-        let version = viewer.target(node).unwrap().expected;
-        let mut run = EditScheduler::published(viewer.resolve(version).unwrap()).unwrap();
-        let request = run.request_edit(EditKind::Select).unwrap();
-        run.confirm_pause(request).unwrap();
-        let lease = run.acquire(request).unwrap();
-        let frame = run.preview().unwrap();
-        let history = EditCommandHistory::bind(
-            &run,
-            lease,
-            &frame,
-            viewer.gpu(),
-            EditCommandTarget {
-                document_id: 239,
-                asset: version.asset,
-                instance: node,
-            },
-        )
-        .unwrap();
-        let scene = Arc::new(
-            history
-                .state()
-                .modifiers
-                .clone()
-                .evaluate(run.points().unwrap())
-                .unwrap(),
-        );
-        Self {
-            run,
-            lease,
-            frame,
-            history,
-            scene,
-            expected,
-        }
-    }
-
-    fn input(&self) -> MergeInput<'_> {
-        self.history
-            .merge_input(
-                &self.run,
-                self.lease,
-                &self.frame,
-                self.expected,
-                self.scene.clone(),
-            )
-            .unwrap()
-    }
-}
 
 fn model(seed: f32, points: usize) -> PackedGaussians {
     let mut transforms = Vec::with_capacity(points * 10);
@@ -104,23 +45,6 @@ fn model(seed: f32, points: usize) -> PackedGaussians {
     PackedGaussians::from_parts(points, 1, transforms, sh, vec![0.3; points]).unwrap()
 }
 
-fn publish(
-    viewer: &mut Viewer,
-    brush: &BrushViewer,
-    id: u64,
-    seed: f32,
-    points: usize,
-) -> (SceneNodeId, PointVersion) {
-    let mut upload = brush
-        .assets(viewer.gpu())
-        .begin(AssetId(id), points, 1, points)
-        .unwrap();
-    upload.write(&model(seed, points), || {}).unwrap();
-    let version = upload.finish().unwrap().publish().unwrap();
-    viewer.import(version, format!("source-{id}")).unwrap();
-    (viewer.selected().unwrap(), version)
-}
-
 fn ledger(gpu: &Gpu) -> [u64; 4] {
     gpu.handles().wait(None).unwrap();
     let host = gpu.asset_store().cpu_ledger().snapshot();
@@ -128,43 +52,146 @@ fn ledger(gpu: &Gpu) -> [u64; 4] {
     [host.active, host.reserved, device.active, device.reserved]
 }
 
-fn g6_merge_case(viewer: &mut Viewer, brush: &BrushViewer, base: u64, points: usize) {
-    let (left, left_version) = publish(viewer, brush, base, 0.01, points);
-    let (right, right_version) = publish(viewer, brush, base + 1, 0.03, points);
-    viewer.select(left).unwrap();
-    let edits = [
-        LockedEdit::new(viewer, left),
-        LockedEdit::new(viewer, right),
-    ];
-    let mut history = MergeHistory::new(viewer);
-    let merged_version = {
-        let inputs = [edits[0].input(), edits[1].input()];
-        history
-            .execute(viewer, brush, AssetId(base + 2), &inputs)
-            .unwrap()
-    };
-    let merged_node = viewer.selected().unwrap();
-    assert_eq!(history.cursor(), 1);
+struct StudioHarness {
+    owner: pensieve_gpu::Handles,
+    studio: Studio,
+    frame: eframe::Frame,
+}
+
+impl StudioHarness {
+    fn new() -> Self {
+        let source = block_on(pensieve_gpu::Source::request(wgpu::Backends::METAL)).unwrap();
+        let owner = block_on(source.open()).unwrap();
+        let config = egui_wgpu::WgpuConfiguration {
+            wgpu_setup: setup(&owner),
+            ..Default::default()
+        };
+        let state = block_on(egui_wgpu::RenderState::create(
+            &config,
+            owner.instance(),
+            None,
+            Default::default(),
+        ))
+        .unwrap();
+        let mut studio = Studio::new(owner.clone(), state.renderer.clone()).unwrap();
+        studio.test_prepare_harness();
+        let mut frame = eframe::Frame::_new_kittest();
+        frame.wgpu_render_state = Some(state);
+        Self {
+            owner,
+            studio,
+            frame,
+        }
+    }
+
+    fn draw(&mut self) {
+        let ctx = eframe::egui::Context::default();
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(960., 640.),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ctx| self.studio.ui(ctx, &mut self.frame));
+    }
+
+    fn finish(self) {
+        drop(self.studio);
+        self.owner.wait(None).unwrap();
+        let host = pensieve_gpu::Gpu::global_cpu_ledger().unwrap().snapshot();
+        let gpu = pensieve_gpu::Gpu::global_ledger().unwrap().snapshot();
+        println!(
+            "Studio teardown host.active={} host.reserved={} gpu.active={} gpu.reserved={}",
+            host.active, host.reserved, gpu.active, gpu.reserved
+        );
+        assert_eq!(
+            (host.active, host.reserved, gpu.active, gpu.reserved),
+            (0, 0, 0, 0)
+        );
+    }
+}
+
+fn g6_merge_case(studio: &mut Studio, base: u64, points: usize) {
+    let (left, left_version) = studio
+        .test_publish_asset(AssetId(base), 0.01, points)
+        .unwrap();
+    let (right, right_original) = studio
+        .test_publish_asset(AssetId(base + 1), 0.03, points)
+        .unwrap();
+    let (replacement_node, replacement_version) = studio
+        .test_publish_asset(AssetId(base + 2), 0.05, points)
+        .unwrap();
+    studio.test_select_nodes(&[right]);
+    let target = studio.viewer.target(right).unwrap();
+    assert!(studio.viewer.resolve(replacement_version).is_ok());
+    studio.test_add_local_replace_state(right).unwrap();
+    assert_eq!(studio.test_editor_replace_state(right), (2, 1));
+    assert!(studio.test_request_replace(target, replacement_version));
     assert_eq!(
-        viewer.asset_lineage(merged_version).unwrap(),
+        studio.viewer.target(right).unwrap().expected,
+        right_original
+    );
+    studio
+        .test_confirm_replace(target, replacement_version)
+        .unwrap();
+    assert_eq!(
+        studio.viewer.target(right).unwrap().expected,
+        replacement_version
+    );
+    assert_eq!(studio.test_editor_replace_state(right), (1, 0));
+    assert!(studio.test_notice().is_some());
+    let right_version = replacement_version;
+    studio.test_select_nodes(&[left, right]);
+    let merged_version = studio.test_merge_selected().unwrap();
+    let merged_node = studio.viewer.selected().unwrap();
+    assert_eq!(
+        studio.viewer.asset_lineage(merged_version).unwrap(),
         vec![left_version, right_version]
     );
     assert!(matches!(
-        &viewer.versions()[&merged_version.asset].origin,
+        &studio.viewer.versions()[&merged_version.asset].origin,
         Origin::Merge { sources } if sources == &vec![left_version, right_version]
     ));
-    assert_eq!(viewer.project().unwrap().nodes().len(), 3);
+    assert_eq!(studio.viewer.project().unwrap().nodes().len(), 4);
+    let panel_text = studio.test_asset_panel_texts();
+    let lineage = format!("#{}", left_version.asset.0);
+    assert!(panel_text.iter().any(|text| text.contains(&lineage)));
 
-    assert!(history.undo(viewer).unwrap());
-    assert!(viewer.project().unwrap().nodes().contains_key(&left));
-    assert!(viewer.project().unwrap().nodes().contains_key(&right));
-    assert!(!viewer.project().unwrap().nodes().contains_key(&merged_node));
-    assert!(history.redo(viewer).unwrap());
-    assert_eq!(viewer.target(merged_node).unwrap().expected, merged_version);
-    assert!(!viewer.project().unwrap().nodes().contains_key(&left));
-    assert!(!viewer.project().unwrap().nodes().contains_key(&right));
+    studio.test_shell_undo();
+    assert!(studio.viewer.project().unwrap().nodes().contains_key(&left));
+    assert!(
+        studio
+            .viewer
+            .project()
+            .unwrap()
+            .nodes()
+            .contains_key(&right)
+    );
+    assert!(
+        !studio
+            .viewer
+            .project()
+            .unwrap()
+            .nodes()
+            .contains_key(&merged_node)
+    );
+    studio.test_shell_redo();
+    assert_eq!(
+        studio.viewer.target(merged_node).unwrap().expected,
+        merged_version
+    );
+    assert!(!studio.viewer.project().unwrap().nodes().contains_key(&left));
+    assert!(
+        !studio
+            .viewer
+            .project()
+            .unwrap()
+            .nodes()
+            .contains_key(&right)
+    );
 
-    let now = ledger(viewer.gpu());
+    let now = ledger(studio.viewer.gpu());
     println!(
         "G6 replacement case points={points} source=({}, {}) merged={} host.active={} host.reserved={} gpu.active={} gpu.reserved={}",
         left_version.asset.0,
@@ -177,13 +204,9 @@ fn g6_merge_case(viewer: &mut Viewer, brush: &BrushViewer, base: u64, points: us
     );
     assert!(now[0] > 0 && now[2] > 0);
 
-    assert!(history.undo(viewer).unwrap());
-    drop(edits);
-    drop(history);
-    viewer.remove(left).unwrap();
-    viewer.remove(right).unwrap();
-    viewer.collect().unwrap();
-    assert_eq!(ledger(viewer.gpu()), [0; 4]);
+    studio.test_shell_undo();
+    studio.test_remove_nodes(&[left, right, replacement_node, merged_node]);
+    studio.viewer.collect().unwrap();
 }
 
 fn replacement_report_case() {
@@ -274,6 +297,14 @@ fn t11_photo_case(gpu: &Gpu, brush: &BrushViewer) {
 
     let locked = boundary.lock_snapshot().unwrap();
     boundary.verify_snapshot(&locked).unwrap();
+    let edit_view =
+        EditScheduler::<(), (), ()>::checkpoint_view_from_photo_snapshot(config, &locked, None)
+            .unwrap();
+    assert_eq!(edit_view.session().completed_steps(), locked.manifest.step);
+    assert_eq!(
+        edit_view.points().unwrap().last_issued(),
+        locked.manifest.last_issued
+    );
     assert_eq!(locked.manifest.ids, first.manifest.ids);
     assert_eq!(locked.manifest.adam_count, locked.manifest.step);
     assert!(
@@ -332,23 +363,19 @@ fn t11_photo_case(gpu: &Gpu, brush: &BrushViewer) {
 
 #[test]
 fn phase2_g6_t11_metal_real_transactions_and_photo_lock() {
-    let adapter = block_on(Source::request(wgpu::Backends::METAL)).unwrap();
-    let gpu = Gpu::register(block_on(adapter.open()).unwrap()).unwrap();
+    let mut harness = StudioHarness::new();
+    let studio = &mut harness.studio;
     assert_eq!(
-        gpu.handles().adapter().get_info().backend,
+        studio.viewer.gpu().handles().adapter().get_info().backend,
         wgpu::Backend::Metal
     );
-    let (brush, startup) = BrushViewer::attach(&gpu).unwrap();
-    drop(startup);
-    let mut viewer = Viewer::new(gpu);
     for (base, points) in [(800, 2), (810, 3), (820, 4), (830, 5)] {
-        g6_merge_case(&mut viewer, &brush, base, points);
+        g6_merge_case(studio, base, points);
     }
     replacement_report_case();
-    t11_photo_case(viewer.gpu(), &brush);
-    drop(brush);
-    viewer.gpu().handles().wait(None).unwrap();
-    assert_eq!(ledger(viewer.gpu()), [0; 4]);
+    t11_photo_case(studio.viewer.gpu(), studio.test_brush());
+    harness.draw();
+    harness.finish();
     println!(
         "PASS phase2_g6_t11_metal replacement_cases=4 host.active=0 host.reserved=0 gpu.active=0 gpu.reserved=0"
     );

@@ -511,6 +511,8 @@ impl Studio {
     pub(super) fn sync_shell(&mut self) {
         let read_only = self.scene_read_only();
         self.scene_bridge.set_read_only(read_only);
+        let merge_undo = self.merge_history.can_undo();
+        let merge_redo = self.merge_history.can_redo();
         let document_undo = self
             .editor_document
             .as_ref()
@@ -527,10 +529,10 @@ impl Studio {
             .selections
             .values()
             .any(|selection| selection.can_redo());
-        let can_undo =
-            !read_only && (self.scene_bridge.undo_len() > 0 || document_undo || selection_undo);
-        let can_redo =
-            !read_only && (self.scene_bridge.redo_len() > 0 || document_redo || selection_redo);
+        let can_undo = !read_only
+            && (self.scene_bridge.undo_len() > 0 || merge_undo || document_undo || selection_undo);
+        let can_redo = !read_only
+            && (self.scene_bridge.redo_len() > 0 || merge_redo || document_redo || selection_redo);
         let d = self.input.as_mut().unwrap();
         d.context.mode = self.shell.mode;
         d.selecting = self.selecting;
@@ -575,7 +577,7 @@ impl Studio {
         self.sync_shell();
     }
 
-    fn restore_document_selections(&mut self) {
+    pub(super) fn restore_document_selections(&mut self) {
         let Some(document) = &self.editor_document else {
             return;
         };
@@ -675,6 +677,7 @@ impl Studio {
             return;
         }
         if matches!(command, Undo | Redo) {
+            self.replace_confirmation = None;
             if self.scene_read_only() {
                 return;
             }
@@ -682,6 +685,58 @@ impl Studio {
             // point selections and modifiers. Asset graph transactions are the
             // fallback after editor and temporary selection history are empty.
             let asset_edit = self.scene_bridge.asset_history(command == Undo);
+            let merge_edit = self
+                .editor_document
+                .as_ref()
+                .and_then(|document| {
+                    let history = document.document.history();
+                    let index = if command == Undo {
+                        history.cursor.checked_sub(1)
+                    } else {
+                        (history.cursor < history.entries.len()).then_some(history.cursor)
+                    }?;
+                    matches!(
+                        history.entries.get(index).map(|entry| &entry.change),
+                        Some(pensieve_editor::document::Change::Merge(_))
+                    )
+                    .then_some(())
+                })
+                .is_some();
+            if merge_edit {
+                let result = if command == Undo {
+                    self.merge_history.undo(&mut self.viewer)
+                } else {
+                    self.merge_history.redo(&mut self.viewer)
+                };
+                match result {
+                    Ok(true) => {
+                        let changed = if let Some(document) = &mut self.editor_document {
+                            if command == Undo {
+                                document.document.undo().map_err(|error| error.to_string())
+                            } else {
+                                document.document.redo().map_err(|error| error.to_string())
+                            }
+                        } else {
+                            Ok(false)
+                        };
+                        if let Err(error) = changed {
+                            self.error = Some(error);
+                            return;
+                        }
+                        if let Some(document) = &mut self.editor_document {
+                            document.refresh_history_bytes();
+                        }
+                        self.evaluated_instances.clear();
+                        self.targets = Default::default();
+                        self.targets.adopt_viewer_selection(&self.viewer);
+                        self.clear_stale_point_selections();
+                        self.restore_document_selections();
+                    }
+                    Ok(false) => {}
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+                return;
+            }
             let changed = if let Some(document) = &mut self.editor_document {
                 if command == Undo {
                     document.document.undo().map_err(|error| error.to_string())
@@ -753,6 +808,22 @@ impl Studio {
                     self.targets = Default::default();
                     self.targets.adopt_viewer_selection(&self.viewer);
                     self.clear_stale_point_selections();
+                    let nodes = self
+                        .viewer
+                        .rows()
+                        .into_iter()
+                        .filter_map(|row| {
+                            (row.effective
+                                && matches!(
+                                    row.node.kind,
+                                    pensieve_application::viewer::NodeKind::Instance(_)
+                                ))
+                            .then_some(row.id)
+                        })
+                        .collect::<Vec<_>>();
+                    if let Err(error) = self.refresh_evaluated_instances(nodes) {
+                        self.error = Some(error);
+                    }
                     self.restore_document_selections();
                 }
                 Ok(false) => {}
@@ -911,6 +982,7 @@ impl Studio {
         self.queued_reimport = None;
         self.loading_reimport = None;
         self.scene_bridge = super::scene_bridge::SceneBridge::new(&self.viewer);
+        self.merge_history = pensieve_application::viewer::MergeHistory::new(&self.viewer);
         self.targets = Default::default();
         self.overwrite = None;
         self.selections.clear();

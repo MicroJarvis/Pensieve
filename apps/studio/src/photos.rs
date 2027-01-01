@@ -2,6 +2,8 @@
 //! until its final immutable asset is ready for the scene manager.
 use super::{AssetId, Handles, Studio, egui, egui_wgpu, preview, shell::TrainingTaskState};
 use pensieve_application::{
+    TrainingConfig,
+    editing::EditScheduler,
     offline_eval::MetricResult,
     pipeline::{
         Control, DEFAULT_MAX_FRAMES, Error, InspectionSummary, JobConfig, LocalSolver, MAX_PHOTOS,
@@ -10,6 +12,7 @@ use pensieve_application::{
     },
 };
 use pensieve_core::Cancellation;
+use pensieve_engine::checkpoint::Snapshot;
 use pensieve_ui::training::{TelemetryCurve, TrainingImage, telemetry_curve};
 use pensieve_viewport::{
     Navigation,
@@ -95,6 +98,9 @@ struct Mailbox {
     camera_changed_at: std::time::Instant,
     last_pool_request: Option<[u32; 2]>,
     last_pool_size: Option<[u32; 2]>,
+    photo_edit_ready: bool,
+    photo_budget_recovery: bool,
+    photo_edit: Option<pensieve_application::editing::EditScheduler<(), (), ()>>,
 }
 struct Preview {
     shared: Arc<Mutex<Mailbox>>,
@@ -182,6 +188,39 @@ impl Observer for Preview {
     fn confirm_inspection(&mut self, summary: &InspectionSummary) -> bool {
         wait_for_inspection_confirmation(&self.shared, &self.cancel, summary)
     }
+
+    fn photo_snapshot_locked(
+        &mut self,
+        config: TrainingConfig,
+        snapshot: &Snapshot,
+    ) -> Result<(), Error> {
+        // Retain the production read-only checkpoint view at the same
+        // boundary that owns the paused photo snapshot. The view owns no live
+        // trainer lease, while its immutable point state remains available to
+        // the Studio editor until the training boundary is resumed.
+        let view = EditScheduler::<(), (), ()>::checkpoint_view_from_photo_snapshot(
+            config, snapshot, None,
+        )
+        .map_err(|error| format!("photo checkpoint edit view: {error}"))?;
+        let mut mailbox = self.shared.lock().unwrap();
+        mailbox.photo_edit = Some(view);
+        mailbox.photo_edit_ready = true;
+        mailbox.photo_budget_recovery = false;
+        Ok(())
+    }
+
+    fn photo_snapshot_budget_recovery(&mut self) {
+        let mut mailbox = self.shared.lock().unwrap();
+        mailbox.photo_edit = None;
+        mailbox.photo_budget_recovery = true;
+        mailbox.photo_edit_ready = false;
+    }
+
+    fn photo_snapshot_resumed(&mut self) {
+        let mut mailbox = self.shared.lock().unwrap();
+        mailbox.photo_edit = None;
+        mailbox.photo_edit_ready = false;
+    }
 }
 
 fn wait_for_inspection_confirmation(
@@ -243,6 +282,9 @@ impl Worker {
             camera_changed_at: std::time::Instant::now(),
             last_pool_request: None,
             last_pool_size: None,
+            photo_edit_ready: false,
+            photo_budget_recovery: false,
+            photo_edit: None,
         }));
         let cancel = Cancellation::default();
         let mut preview = Preview {
@@ -312,6 +354,7 @@ pub(super) struct Workspace {
     shown: Option<Completed<Image>>,
     preflight_cache: Option<PhotoScan>,
     hide_requested: bool,
+    photo_budget_dialog: bool,
     pub(super) controls: pensieve_ui::CameraControls,
 }
 
@@ -342,6 +385,7 @@ impl Default for Workspace {
             shown: None,
             preflight_cache: None,
             hide_requested: false,
+            photo_budget_dialog: false,
             controls: Default::default(),
         }
     }
@@ -627,6 +671,7 @@ impl Workspace {
             self.last_status = Some(report.status);
             self.worker = None;
             self.shown = None;
+            self.photo_budget_dialog = false;
             ui.ctx().request_repaint();
             if let Some(version) = report.version {
                 let label = if self.is_video_input() {
@@ -662,6 +707,12 @@ impl Workspace {
                 report.reason.unwrap_or_default()
             ));
             return true;
+        }
+        let budget_recovery =
+            worker.shared.lock().unwrap().photo_budget_recovery && !self.photo_budget_dialog;
+        if budget_recovery {
+            self.photo_budget_dialog = true;
+            studio.photo_budget_recovery();
         }
         let mut mailbox = worker.shared.lock().unwrap();
         let mut stop_and_close = false;
@@ -702,6 +753,12 @@ impl Workspace {
         }
         ui.horizontal_wrapped(|ui| {
             ui.heading(stage_label(mailbox.stage, language));
+            if mailbox.photo_edit_ready {
+                ui.label(
+                    pensieve_ui::i18n::text("photos.locked_edit_ready", language)
+                        .unwrap_or("Snapshot locked · read-only edit view ready"),
+                );
+            }
             if matches!(mailbox.stage, Stage::Training | Stage::Paused)
                 && mailbox.control != Control::Stop
             {
@@ -1284,6 +1341,9 @@ mod tests {
             camera_changed_at: std::time::Instant::now(),
             last_pool_request: None,
             last_pool_size: None,
+            photo_edit_ready: false,
+            photo_budget_recovery: false,
+            photo_edit: None,
         }));
         let cancel = Cancellation::default();
         let summary = InspectionSummary {
