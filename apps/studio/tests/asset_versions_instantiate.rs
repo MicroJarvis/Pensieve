@@ -654,7 +654,16 @@ mod metal {
                     None
                 };
                 click(d, "Reimport");
-                wait(d, |d| d.has("Task failed"));
+                wait(d, |d| {
+                    if upload {
+                        d.has("Import budget recovery")
+                    } else {
+                        d.has("Task failed")
+                    }
+                });
+                if upload {
+                    assert!(!d.has("View reason"), "budget failure belongs to DLG-07");
+                }
                 drop(reserved);
                 d.snapshot(if upload {
                     "reimport-upload-failed"

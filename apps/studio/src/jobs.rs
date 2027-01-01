@@ -176,7 +176,9 @@ impl Studio {
         if busy {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(16));
-        } else if let Some(path) = self.pending.pop_front() {
+        } else if !self.shell.jobs.covered()
+            && let Some(path) = self.pending.pop_front()
+        {
             let started = Instant::now();
             // open_path advances the asset sequence only when it starts a new Load.
             let before = self.next;

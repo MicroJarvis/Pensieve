@@ -1119,6 +1119,16 @@ impl Studio {
         });
     }
 
+    fn finish_budget_recovery_retry(&mut self, status: String) {
+        if let Some(recovery) = &mut self.budget_recovery
+            && recovery.retry_locked
+        {
+            recovery.retry_locked = false;
+            recovery.visible = false;
+            recovery.status = Some(status);
+        }
+    }
+
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn test_arm_real_budget_load(&mut self) {
@@ -1358,7 +1368,11 @@ impl Studio {
                             if reimport.is_some() {
                                 self.shell.warning = Some(key);
                             }
-                            pensieve_ui::i18n::text(key, language).unwrap().to_owned()
+                            let message = pensieve_ui::i18n::text(key, language)
+                                .unwrap_or("Import failed")
+                                .to_owned();
+                            self.finish_budget_recovery_retry(message.clone());
+                            message
                         })
                 }
                 Some(Err(e)) => {
@@ -1376,6 +1390,8 @@ impl Studio {
                                 }),
                             target,
                         );
+                    } else {
+                        self.finish_budget_recovery_retry(e.to_string());
                     }
                     Err(e.to_string())
                 }
@@ -2751,6 +2767,12 @@ impl Studio {
                     }
                 });
         }
+        self.selections.retain(|id, _| {
+            self.viewer
+                .gpu()
+                .asset_status(*id)
+                .is_ok_and(|status| status.references > 0)
+        });
         self.draw_view(ui, current, true);
     }
 
@@ -3404,6 +3426,7 @@ impl Studio {
         }
         let read_only = self.scene_read_only();
         self.scene_bridge.set_read_only(read_only);
+        let had_redo = self.scene_bridge.redo_len() > 0;
         // The scene button spans the row. Only its painted name starts editing.
         // Keep keyboard and context-menu rename independent of pointer position.
         if let [
@@ -3563,6 +3586,12 @@ impl Studio {
                     }
                 }
             }
+        }
+        if had_redo
+            && self.scene_bridge.redo_len() == 0
+            && let Err(error) = self.viewer.collect()
+        {
+            self.error = Some(error.to_string());
         }
         if self.input.is_some() {
             self.sync_shell();
