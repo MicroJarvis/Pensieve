@@ -3420,48 +3420,19 @@ impl Studio {
                             dispatch.projection() == pensieve_viewport::ProjectionMode::Orthographic
                         })))
             });
-            let request_result =
-                if local_tool {
-                    Ok(self.viewer.request(size))
-                } else {
-                    self.refresh_evaluated_instances(nodes.iter().copied())
-                        .and_then(|()| {
-                            if editing.is_some() && nodes.len() <= 1 {
-                                Ok(self.viewer.viewport_request(size))
-                            } else if nodes.len() > 1 {
-                                self.viewer
-                                    .scene_request_with_evaluated_map_strict(
-                                        size,
-                                        &self.evaluated_instances,
-                                    )
-                                    .map_err(|error| error.to_string())
-                            } else if let Some(only) = nodes.first().copied() {
-                                let target = self
-                                    .viewer
-                                    .target(only)
-                                    .map_err(|error| error.to_string())?;
-                                let evaluated =
-                                    self.evaluated_instances.get(&only).cloned().ok_or_else(
-                                        || format!("missing evaluated scene for node {}", only.0),
-                                    )?;
-                                self.viewer
-                                    .request_with_evaluated_for_version(
-                                        size,
-                                        only,
-                                        target.expected,
-                                        evaluated,
-                                    )
-                                    .map_err(|error| error.to_string())
-                            } else {
-                                self.viewer
-                                    .scene_request_with_evaluated_map_strict(
-                                        size,
-                                        &self.evaluated_instances,
-                                    )
-                                    .map_err(|error| error.to_string())
-                            }
-                        })
-                };
+            let request_result = if local_tool {
+                Ok(self.viewer.request(size))
+            } else {
+                self.refresh_evaluated_instances(nodes.iter().copied())
+                    .and_then(|()| {
+                        self.viewer
+                            .scene_request_with_evaluated_map_strict(
+                                size,
+                                &self.evaluated_instances,
+                            )
+                            .map_err(|error| error.to_string())
+                    })
+            };
             let request = match request_result {
                 Ok(Some(request)) => request,
                 Ok(None) => {
@@ -3579,7 +3550,9 @@ impl Studio {
             };
             if editing.is_some() {
                 self.apply_pending_selection_restore(node);
-                if let Some(selection) = self.selections.get(&node) {
+                if !self.pending_selection_restore.contains(&node)
+                    && let Some(selection) = self.selections.get(&node)
+                {
                     self.sync_editor_selection(node, selection.selected_ids(node));
                 }
             }

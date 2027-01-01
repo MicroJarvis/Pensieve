@@ -817,6 +817,7 @@ impl Studio {
         self.scene_bridge = super::scene_bridge::SceneBridge::new(&self.viewer);
         self.targets = Default::default();
         self.selections.clear();
+        self.pending_selection_restore.clear();
         self.editor = None;
         self.editor_document = None;
         self.editor_escape = false;
