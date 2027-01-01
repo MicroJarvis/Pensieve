@@ -1727,6 +1727,18 @@ impl eframe::App for Studio {
         let popup_events = take_popup_events(ctx, input, &mut self.shell.popup_buttons, top);
         let floating_events = take_floating_events(input, self.floating_rect());
         let scene_events = take_floating_events(input, self.shell.scene_rect);
+        let viewport_interacted = self.viewport_rect.is_some_and(|rect| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed: true,
+                        ..
+                    } if rect.contains(*pos)
+                )
+            })
+        });
         self.guard_docks(ctx, input);
         let hud_events = take_hud_events(input, &self.hud);
         self.hud
@@ -1814,6 +1826,9 @@ impl eframe::App for Studio {
             if covered {
                 dispatch.suspend();
             } else {
+                if viewport_interacted {
+                    dispatch.context.focus = pensieve_ui::commands::Focus::Viewport;
+                }
                 dispatch.sync_scene(
                     &self.viewer,
                     self.selecting,
@@ -2726,11 +2741,15 @@ impl Studio {
         ui: &egui::Ui,
         mut actions: Vec<pensieve_ui::scene::SceneAction>,
     ) {
+        let tree_interacted = pensieve_ui::scene::take_tree_interaction(ui.ctx());
         use pensieve_ui::scene::{MenuAction, SceneAction, menu_enabled, merge_available};
         // The tree also reads raw Enter/F2 and drag releases. A modal blocks
         // widget clicks, but those raw events still reach the background UI.
         if self.export.is_some() {
             return;
+        }
+        if tree_interacted && let Some(dispatch) = &mut self.input {
+            dispatch.context.focus = pensieve_ui::commands::Focus::Tree;
         }
         let read_only = self.scene_read_only();
         self.scene_bridge.set_read_only(read_only);

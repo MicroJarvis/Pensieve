@@ -1,7 +1,7 @@
 //! The scene tree emits target and menu actions. The Studio target adapter owns
 //! selection state so the Viewer keeps its historical single-selection API.
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Button, Checkbox, Panel, RichText, ScrollArea, Sense, TextEdit, Ui};
+use egui::{Button, Checkbox, Event, Panel, RichText, ScrollArea, Sense, TextEdit, Ui};
 use pensieve_application::viewer::SceneNodeId;
 use pensieve_application::viewer::{NodeKind, Row, Viewer};
 use pensieve_scene::Quat;
@@ -45,6 +45,29 @@ pub enum SceneAction {
         name: String,
     },
     RenameCancel(SceneNodeId),
+}
+
+fn tree_interaction_id() -> egui::Id {
+    egui::Id::new("scene.tree.interaction")
+}
+
+fn remember_tree_interaction(ui: &Ui) {
+    let bounds = ui.clip_rect();
+    let interacted = ui.input(|input| {
+        input.events.iter().any(|event| match event {
+            Event::PointerButton { pos, pressed, .. } => *pressed && bounds.contains(*pos),
+            Event::Touch { pos, .. } => bounds.contains(*pos),
+            _ => false,
+        })
+    });
+    if interacted {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(tree_interaction_id(), true));
+    }
+}
+
+pub fn take_tree_interaction(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|data| data.remove_temp(tree_interaction_id()).unwrap_or(false))
 }
 
 /// Centralize the enabled-state contract so the rendered menu and frame-level
@@ -324,6 +347,7 @@ pub fn scene_tree(
     collapsed: &BTreeSet<SceneNodeId>,
     rename: &mut Option<(SceneNodeId, String)>,
 ) -> Result<Vec<SceneAction>, String> {
+    remember_tree_interaction(ui);
     let mut actions = Vec::new();
     ui.heading(text("dock.scene", language));
     let mut select = None;

@@ -58,6 +58,7 @@ fn c4_native_scene_transactions() {
     use eframe::egui::{Event, Key, Modifiers, PointerButton, vec2};
     use pensieve_application::viewer::{AssetId, SceneNodeId};
     use pensieve_studio::dialogs::Outcome;
+    use pensieve_ui::commands::Focus;
     use pensieve_ui::i18n::{self, Language};
     let button = |pos, pressed| Event::PointerButton {
         pos,
@@ -197,6 +198,10 @@ fn c4_native_scene_transactions() {
         d.draw(vec![]);
         d.draw(vec![Event::Text("Forest".into())]);
         d.click(d.label(model));
+        assert_eq!(
+            d.native.app.input.as_ref().unwrap().context.focus,
+            Focus::Tree
+        );
         d.draw(vec![]);
         d.draw(vec![]);
         let group = "#4  Forest";
@@ -544,8 +549,9 @@ fn c4_native_scene_transactions() {
         assert_eq!(d.native.app.scene_bridge.cursor(), cursor);
         assert_eq!(d.native.app.exit_dirty(), dirty);
         d.native.app.input.as_mut().unwrap().context.read_only = true;
-        d.press(Key::V, true);
+        d.press(Key::V, false);
         d.draw(vec![]);
+        assert_eq!(d.native.app.viewer.visible(), Some(true));
         assert_eq!(d.native.app.scene_bridge.cursor(), cursor);
         assert_eq!(d.native.app.exit_dirty(), dirty);
         d.native.app.input.as_mut().unwrap().context.read_only = false;
