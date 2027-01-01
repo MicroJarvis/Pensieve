@@ -67,6 +67,7 @@ pub struct Inspection {
     model: Reconstruction,
     views: Vec<Overlay>,
     pixels: Vec<Vec<u8>>,
+    original_available: Vec<bool>,
     checked: Instant,
     confirmed: bool,
 }
@@ -83,6 +84,10 @@ impl Inspection {
     }
     pub fn rgb(&self, index: usize) -> &[u8] {
         &self.pixels[index]
+    }
+
+    pub fn original_available(&self, index: usize) -> bool {
+        self.original_available.get(index).copied().unwrap_or(false)
     }
     pub fn confirmed(&self) -> bool {
         self.confirmed
@@ -143,6 +148,17 @@ fn input(e: impl std::fmt::Display) -> Error {
     Error::Input(e.to_string())
 }
 
+fn optional_original(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "tif" | "tiff"
+            )
+        })
+}
+
 fn fingerprint(root: &Path, source: Source, copy: Option<&Path>) -> Result<String, Error> {
     let names = match source {
         Source::ReviewedFrontend => V1,
@@ -153,17 +169,32 @@ fn fingerprint(root: &Path, source: Source, copy: Option<&Path>) -> Result<Strin
     let mut hash = Sha256::new();
     for name in names {
         let path = root.join(name);
-        if !path.canonicalize().map_err(input)?.starts_with(root)
-            || !path.symlink_metadata().map_err(input)?.is_file()
-        {
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => Some(metadata),
+            Ok(_) => return Err(Error::Input(name.to_string())),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && optional_original(&path) =>
+            {
+                None
+            }
+            Err(error) => return Err(input(error)),
+        };
+        if metadata.is_some() && !path.canonicalize().map_err(input)?.starts_with(root) {
             return Err(Error::Input(name.to_string()));
         }
         let mut data = Vec::new();
-        fs::File::open(&path)
-            .map_err(input)?
-            .take(65537)
-            .read_to_end(&mut data)
-            .map_err(input)?;
+        if metadata.is_some() {
+            fs::File::open(&path)
+                .map_err(input)?
+                .take(65537)
+                .read_to_end(&mut data)
+                .map_err(input)?;
+        }
+        if metadata.is_none() {
+            hash.update(name.as_bytes());
+            hash.update(b"<missing-original>");
+            continue;
+        }
         if data.len() > 65536 {
             return Err(Error::Unreviewed);
         }
@@ -184,9 +215,15 @@ fn job_digest(root: &Path, model: &Reconstruction) -> Result<String, Error> {
     let mut hash = Sha256::new();
     hash.update(model.to_json().map_err(input)?);
     for image in &model.manifest().images {
-        hash.update(Sha256::digest(
-            fs::read(root.join(&image.original.path)).map_err(input)?,
-        ));
+        let path = root.join(&image.original.path);
+        hash.update(image.original.path.as_bytes());
+        match fs::read(path) {
+            Ok(data) => hash.update(Sha256::digest(data)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                hash.update(b"<missing-original>")
+            }
+            Err(error) => return Err(input(error)),
+        }
     }
     Ok(format!("{:x}", hash.finalize()))
 }
@@ -334,6 +371,7 @@ impl Wizard {
         let manifest = model.manifest();
         let mut views = Vec::new();
         let mut pixels = Vec::new();
+        let mut original_available = Vec::new();
         for image in &manifest.images {
             // Reconstruction guarantees both joins and all track indices.
             let frame = manifest
@@ -363,12 +401,26 @@ impl Wizard {
                 }
             }
             views.push(view);
-            pixels.push(
-                image::open(dir.join(&image.original.path))
-                    .map_err(input)?
-                    .into_rgb8()
-                    .into_raw(),
-            );
+            match image::open(dir.join(&image.original.path)) {
+                Ok(image) => {
+                    pixels.push(image.into_rgb8().into_raw());
+                    original_available.push(true);
+                }
+                Err(_) => {
+                    let size = camera.calibration.intrinsics().map_err(input)?.size();
+                    let pixels_len = usize::try_from(size.x)
+                        .ok()
+                        .and_then(|width| {
+                            usize::try_from(size.y)
+                                .ok()
+                                .and_then(|height| width.checked_mul(height))
+                        })
+                        .and_then(|pixels| pixels.checked_mul(3))
+                        .ok_or_else(|| input("original image size overflow"))?;
+                    pixels.push(vec![0; pixels_len]);
+                    original_available.push(false);
+                }
+            }
         }
         self.generation = self.generation.checked_add(1).ok_or(Error::Stale)?;
         self.current = Some(Box::new(Inspection {
@@ -381,6 +433,7 @@ impl Wizard {
             model,
             views,
             pixels,
+            original_available,
             checked: Instant::now(),
             confirmed: false,
         }));

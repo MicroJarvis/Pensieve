@@ -1,6 +1,6 @@
 //! Photo jobs share the application pipeline. The worker owns all GPU work
 //! until its final immutable asset is ready for the scene manager.
-use super::{AssetId, Handles, Studio, egui, egui_wgpu};
+use super::{AssetId, Handles, Studio, egui, egui_wgpu, shell::TrainingTaskState};
 use pensieve_application::{
     offline_eval::MetricResult,
     pipeline::{
@@ -10,7 +10,7 @@ use pensieve_application::{
     },
 };
 use pensieve_core::Cancellation;
-use pensieve_ui::training::TrainingImage;
+use pensieve_ui::training::{TelemetryCurve, TrainingImage, telemetry_curve};
 use pensieve_viewport::{
     NativeImage, Navigation,
     live::{Completed, Latest, Telemetry},
@@ -88,6 +88,7 @@ struct Mailbox {
     control: Control,
     camera: Navigation,
     frames: Option<Latest<Image>>,
+    curve: TelemetryCurve,
     inspection: Option<InspectionSummary>,
     inspection_confirmed: bool,
 }
@@ -144,30 +145,47 @@ impl Observer for Preview {
             .finish(request, Ok(slot));
         Ok(())
     }
-    fn step(&mut self, _: Telemetry) {}
+    fn step(&mut self, sample: Telemetry) {
+        self.shared.lock().unwrap().curve.push(sample);
+    }
 
     fn confirm_inspection(&mut self, summary: &InspectionSummary) -> bool {
-        {
-            let mut mailbox = self.shared.lock().unwrap();
-            mailbox.inspection = Some(summary.clone());
-            mailbox.inspection_confirmed = false;
+        wait_for_inspection_confirmation(&self.shared, &self.cancel, summary)
+    }
+}
+
+fn wait_for_inspection_confirmation(
+    shared: &Arc<Mutex<Mailbox>>,
+    cancel: &Cancellation,
+    summary: &InspectionSummary,
+) -> bool {
+    {
+        let mut mailbox = shared.lock().unwrap();
+        if mailbox.control == Control::Stop {
+            return false;
         }
-        loop {
-            if self.cancel.is_cancelled() {
-                return false;
-            }
-            if self.shared.lock().unwrap().inspection_confirmed {
-                self.shared.lock().unwrap().inspection = None;
-                return true;
-            }
-            std::thread::park_timeout(Duration::from_millis(50));
+        mailbox.inspection = Some(summary.clone());
+        mailbox.inspection_confirmed = false;
+    }
+    loop {
+        let mut mailbox = shared.lock().unwrap();
+        if cancel.is_cancelled() || mailbox.control == Control::Stop {
+            mailbox.inspection = None;
+            return false;
         }
+        if mailbox.inspection_confirmed {
+            mailbox.inspection = None;
+            return true;
+        }
+        drop(mailbox);
+        std::thread::park_timeout(Duration::from_millis(50));
     }
 }
 
 struct Worker {
     cancel: Cancellation,
     shared: Arc<Mutex<Mailbox>>,
+    gpu: Arc<pensieve_gpu::Gpu>,
     thread: Option<JoinHandle<Report>>,
 }
 
@@ -177,6 +195,7 @@ impl Worker {
         // This is the same JobConfig contract used by CLI run and batch.
         config.validate()?;
         let gpu = studio.viewer.share_gpu();
+        let worker_gpu = gpu.clone();
         let slot =
             || NativeImage::new(&gpu, SIZE[0], SIZE[1]).map(|i| Arc::new(TrainingImage::new(i)));
         let initial_stage = if !config.photos.is_dir() && is_video_path(&config.photos) {
@@ -189,6 +208,7 @@ impl Worker {
             control: Control::Run,
             camera: Default::default(),
             frames: None,
+            curve: TelemetryCurve::default(),
             inspection: None,
             inspection_confirmed: false,
         }));
@@ -216,6 +236,7 @@ impl Worker {
         Ok(Self {
             cancel,
             shared,
+            gpu: worker_gpu,
             thread: Some(thread),
         })
     }
@@ -223,9 +244,20 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
-            self.cancel.cancel();
+            let preserve_valid_step = {
+                let mailbox = self.shared.lock().unwrap();
+                matches!(mailbox.stage, Stage::Training | Stage::Paused)
+                    && mailbox.control == Control::Stop
+            };
+            if !preserve_valid_step {
+                self.cancel.cancel();
+            }
             thread.thread().unpark();
-            let _ = thread.join();
+            if let Ok(report) = thread.join()
+                && let Some(version) = report.version
+            {
+                let _ = self.gpu.release_asset(version.asset);
+            }
         }
     }
 }
@@ -243,6 +275,7 @@ pub(super) struct Workspace {
     cancel_file: Option<PathBuf>,
     error: Option<String>,
     worker: Option<Worker>,
+    last_status: Option<pensieve_application::pipeline::Status>,
     shown: Option<Completed<Image>>,
     preflight_cache: Option<PhotoScan>,
     hide_requested: bool,
@@ -272,6 +305,7 @@ impl Default for Workspace {
             cancel_file: None,
             error: None,
             worker: None,
+            last_status: None,
             shown: None,
             preflight_cache: None,
             hide_requested: false,
@@ -287,6 +321,28 @@ impl Workspace {
                 .thread
                 .as_ref()
                 .is_some_and(|thread| !thread.is_finished())
+        })
+    }
+
+    pub(super) fn task_state(&self) -> Option<TrainingTaskState> {
+        if let Some(worker) = &self.worker {
+            let mailbox = worker.shared.lock().unwrap();
+            if worker.cancel.is_cancelled() {
+                return Some(TrainingTaskState::Cancelled);
+            }
+            return Some(match mailbox.control {
+                Control::Pause => TrainingTaskState::Paused,
+                Control::Stop => TrainingTaskState::Stopped,
+                Control::Run => TrainingTaskState::Running,
+            });
+        }
+        self.last_status.map(|status| match status {
+            pensieve_application::pipeline::Status::Succeeded => TrainingTaskState::Succeeded,
+            pensieve_application::pipeline::Status::Stopped => TrainingTaskState::Stopped,
+            pensieve_application::pipeline::Status::Cancelled => TrainingTaskState::Cancelled,
+            pensieve_application::pipeline::Status::Failed => {
+                TrainingTaskState::Failed("photo training failed".into())
+            }
         })
     }
 
@@ -527,12 +583,15 @@ impl Workspace {
         };
         ui.ctx().request_repaint_after(Duration::from_millis(16));
         if worker.thread.as_ref().unwrap().is_finished() {
-            let report = worker
-                .thread
-                .take()
-                .unwrap()
-                .join()
-                .unwrap_or_else(|_| Report::failed("training worker terminated".into()));
+            let Ok(report) = worker.thread.take().unwrap().join() else {
+                self.last_status = Some(pensieve_application::pipeline::Status::Failed);
+                self.worker = None;
+                self.shown = None;
+                self.error = Some("training worker terminated".into());
+                ui.ctx().request_repaint();
+                return true;
+            };
+            self.last_status = Some(report.status);
             self.worker = None;
             self.shown = None;
             ui.ctx().request_repaint();
@@ -662,7 +721,7 @@ impl Workspace {
                 .button(pensieve_ui::i18n::text("photos.stop_close", language).unwrap())
                 .clicked()
             {
-                worker.cancel.cancel();
+                mailbox.control = Control::Stop;
                 if let Some(thread) = &worker.thread {
                     thread.thread().unpark();
                 }
@@ -680,10 +739,30 @@ impl Workspace {
             }
             let sample = frame.request.sample();
             ui.horizontal_wrapped(|ui| {
-                ui.monospace(format!("Step {}", sample.step));
-                ui.monospace(format!("Loss {:.6}", sample.loss.unwrap()));
-                ui.monospace(format!("Elapsed {:.2} s", sample.elapsed.as_secs_f64()));
+                ui.monospace(format!(
+                    "{} {}",
+                    pensieve_ui::i18n::text("training.step", language).unwrap_or("Step"),
+                    sample.step
+                ));
+                if let Some(loss) = sample.loss {
+                    ui.monospace(format!(
+                        "{} {:.6}",
+                        pensieve_ui::i18n::text("training.loss", language).unwrap_or("Loss"),
+                        loss
+                    ));
+                } else {
+                    ui.weak(
+                        pensieve_ui::i18n::text("training.loss_missing", language)
+                            .unwrap_or("Loss missing / N/A"),
+                    );
+                }
+                ui.monospace(format!(
+                    "{} {:.2} s",
+                    pensieve_ui::i18n::text("training.elapsed", language).unwrap_or("Elapsed"),
+                    sample.elapsed.as_secs_f64()
+                ));
             });
+            telemetry_curve(ui, &mut mailbox.curve, language);
             let area = ui.available_rect_before_wrap();
             if area.is_positive() {
                 let size = egui::vec2(SIZE[0] as f32, SIZE[1] as f32);
@@ -859,10 +938,88 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
             .unwrap(),
         );
         if let Some(summary) = &report.evaluation {
+            ui.label(
+                pensieve_ui::i18n::format(
+                    "evaluation.step",
+                    studio.preferences.language,
+                    &[("step", &summary.step.to_string())],
+                )
+                .unwrap(),
+            );
+            let mut evaluation_failed = false;
+            let has_view_metrics = !summary.per_view.is_empty();
             for (name, metric) in &summary.metrics {
-                if let MetricResult::Available { value } = metric {
-                    ui.monospace(format!("{name} {:.4}", value.as_f64()));
+                match metric {
+                    MetricResult::Available { value } => {
+                        ui.monospace(format!("{name} {:.4}", value.as_f64()));
+                    }
+                    MetricResult::Unavailable { reason } => {
+                        evaluation_failed = true;
+                        if !has_view_metrics {
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                pensieve_ui::i18n::format(
+                                    "evaluation.metric_missing",
+                                    studio.preferences.language,
+                                    &[("metric", name), ("reason", reason)],
+                                )
+                                .unwrap(),
+                            );
+                        }
+                    }
                 }
+            }
+            for view in &summary.per_view {
+                let view_step = pensieve_ui::i18n::format(
+                    "evaluation.view_step",
+                    studio.preferences.language,
+                    &[
+                        ("view", &view.id.to_string()),
+                        ("step", &view.step.to_string()),
+                    ],
+                )
+                .unwrap();
+                if let Some(metric) = &view.psnr {
+                    match metric {
+                        MetricResult::Available { value } => {
+                            ui.monospace(format!("{view_step} · PSNR {:.4}", value.as_f64()));
+                        }
+                        MetricResult::Unavailable { reason } => {
+                            evaluation_failed = true;
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                pensieve_ui::i18n::format(
+                                    "evaluation.view_metric_missing",
+                                    studio.preferences.language,
+                                    &[
+                                        ("view_step", &view_step),
+                                        ("metric", "PSNR"),
+                                        ("reason", reason),
+                                    ],
+                                )
+                                .unwrap(),
+                            );
+                        }
+                    }
+                } else {
+                    evaluation_failed = true;
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        pensieve_ui::i18n::format(
+                            "evaluation.metric_not_reported",
+                            studio.preferences.language,
+                            &[("view_step", &view_step), ("metric", "PSNR")],
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+            if evaluation_failed {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    pensieve_ui::i18n::text("evaluation.failed", studio.preferences.language)
+                        .unwrap(),
+                );
             }
             for (name, status) in &summary.licenses {
                 if !status.available {
@@ -1068,5 +1225,40 @@ mod tests {
         );
         assert_eq!(stage_label_english(Stage::Paused), "Paused");
         assert_eq!(stage_label_english(Stage::Preparing), "Preparing");
+    }
+
+    #[test]
+    fn confirm_inspection_with_stop_returns_without_waiting() {
+        use super::*;
+        let shared = Arc::new(Mutex::new(Mailbox {
+            stage: Stage::Inspecting,
+            control: Control::Stop,
+            camera: Navigation::default(),
+            frames: None,
+            curve: TelemetryCurve::default(),
+            inspection: None,
+            inspection_confirmed: false,
+        }));
+        let cancel = Cancellation::default();
+        let summary = InspectionSummary {
+            views: 3,
+            registered_views: 3,
+            registration_rate: 1.,
+            warning: None,
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker_shared = shared.clone();
+        let worker_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            sender
+                .send(wait_for_inspection_confirmation(
+                    &worker_shared,
+                    &worker_cancel,
+                    &summary,
+                ))
+                .unwrap();
+        });
+        assert!(!receiver.recv_timeout(Duration::from_millis(100)).unwrap());
+        assert!(shared.lock().unwrap().inspection.is_none());
     }
 }

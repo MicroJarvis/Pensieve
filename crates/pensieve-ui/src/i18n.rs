@@ -499,6 +499,11 @@ entries![
         "{source} {version} · v{model} · review {review} · {scale} · {points} sparse points"
     ),
     (
+        "inspection.original_missing",
+        "原图离线或缺失，仍可交互 3D 稀疏点和视锥。",
+        "Original image is offline or missing. 3D sparse points and frustum remain interactive."
+    ),
+    (
         "training.pending",
         "训练操作正在处理，请稍候。",
         "Training is processing. Please wait."
@@ -523,7 +528,43 @@ entries![
     ),
     ("training.step", "步数", "Step"),
     ("training.loss", "损失", "Loss"),
+    (
+        "training.loss_missing",
+        "损失缺测 / N/A",
+        "Loss missing / N/A"
+    ),
     ("training.elapsed", "耗时", "Elapsed"),
+    (
+        "training.no_metrics",
+        "暂无可用曲线数据",
+        "No curve metrics available"
+    ),
+    ("evaluation.step", "评测步 {step}", "Evaluation step {step}"),
+    (
+        "evaluation.metric_missing",
+        "{metric} 缺测 / N/A · {reason}",
+        "{metric} missing / N/A · {reason}"
+    ),
+    (
+        "evaluation.view_step",
+        "视角 {view} · 第 {step} 步",
+        "View {view} · step {step}"
+    ),
+    (
+        "evaluation.view_metric_missing",
+        "{view_step} · {metric} 缺测 / N/A · {reason}",
+        "{view_step} · {metric} missing / N/A · {reason}"
+    ),
+    (
+        "evaluation.metric_not_reported",
+        "{view_step} · {metric} 缺测 / N/A · 未返回指标",
+        "{view_step} · {metric} missing / N/A · metric not reported"
+    ),
+    (
+        "evaluation.failed",
+        "评测失败，训练状态保持不变。",
+        "Evaluation failed. Training state was left unchanged."
+    ),
     (
         "training.unavailable",
         "训练不可用，当前构建缺少 LPIPS 权重。",
@@ -1313,6 +1354,7 @@ entries![
     ("state.running", "运行中", "Running"),
     ("state.completed", "已完成", "Completed"),
     ("state.canceled", "已取消", "Canceled"),
+    ("state.stopped", "已停止", "Stopped"),
     ("state.retry", "重试", "Retry"),
     (
         "camera.fly_hint",

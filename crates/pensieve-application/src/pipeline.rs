@@ -5,7 +5,9 @@ mod solver;
 mod video;
 use crate::{
     RunState, StepOutcome, TrainingConfig, TrainingFailure, TrainingSession,
-    offline_eval::{self, BrushHeldOutRenderer, EvaluationConfig, EvaluationSummary, Metric},
+    offline_eval::{
+        self, BrushHeldOutRenderer, EvaluationConfig, EvaluationSummary, HeldOutRenderer, Metric,
+    },
     scheduling::TrainingScheduler,
 };
 pub use config::{BatchConfig, JobConfig, read_config};
@@ -143,10 +145,40 @@ pub trait Observer {
 }
 impl Observer for () {}
 
+/// Keep the final validation views outside every optimizer update. The last
+/// view is deterministic and always remains available for evaluation, while
+/// the training slice is independently borrowed by the optimizer loop.
+pub fn split_training_validation<T>(views: &[T]) -> Result<(&[T], &[T]), Error> {
+    if views.len() < 2 {
+        return Err("at least one training view and one validation view are required".into());
+    }
+    let split = views.len() - 1;
+    Ok((&views[..split], &views[split..]))
+}
+
 struct QueueObserver;
 impl Observer for QueueObserver {
     fn confirm_inspection(&mut self, _: &InspectionSummary) -> bool {
         true
+    }
+}
+
+fn unavailable_evaluation_archive(
+    config: &EvaluationConfig,
+    summary: offline_eval::EvaluationSummary,
+    snapshot_before: offline_eval::ModelSnapshot,
+    snapshot_after: offline_eval::ModelSnapshot,
+) -> offline_eval::EvaluationArchive {
+    offline_eval::EvaluationArchive {
+        schema: offline_eval::EvaluationArchive::SCHEMA,
+        command: vec!["pipeline".into()],
+        exit_code: 1,
+        config: config.clone(),
+        summary,
+        snapshot_unchanged: snapshot_before == snapshot_after,
+        snapshot_before,
+        snapshot_after,
+        negative_controls: Default::default(),
     }
 }
 
@@ -243,8 +275,8 @@ fn train(
     let mut next = started;
     let mut last = None;
     let mut sequence = 0;
-    // The last image is held out of every optimizer update.
-    let train_views = &data.views[..data.views.len() - 1];
+    // The validation slice is held out of every optimizer update.
+    let (train_views, _) = split_training_validation(&data.views)?;
     job.stage(Stage::Training);
     loop {
         if let Err(error) = job.check() {
@@ -259,7 +291,7 @@ fn train(
         let completed = queue.session().state() == RunState::Completed;
         if !completed {
             match (job.observer.control(), queue.session().state()) {
-                (Control::Stop, _) if last.is_some() => {
+                (Control::Stop, RunState::Running | RunState::Paused) => {
                     queue.session_mut().stop()?;
                     break;
                 }
@@ -267,7 +299,7 @@ fn train(
                     queue.session_mut().pause()?;
                     job.stage(Stage::Paused);
                 }
-                (Control::Run | Control::Stop, RunState::Paused) => {
+                (Control::Run, RunState::Paused) => {
                     queue.session_mut().resume()?;
                     job.stage(Stage::Training);
                 }
@@ -571,6 +603,14 @@ impl Pipeline<'_> {
         let (queue, trainer) = train(self.brush, &data, config, job)?;
         job.check()?;
         let session = queue.session();
+        if session.completed_steps() == 0 {
+            job.report.status = Status::Stopped;
+            job.report.reason = Some(
+                "stopped before the first valid training step / 首个有效训练步之前已停止".into(),
+            );
+            job.report.stage = Stage::Finished;
+            return Ok(());
+        }
         let rows = trainer.snapshot(session.completed_steps())?;
         drop(trainer);
         let mut upload =
@@ -593,20 +633,36 @@ impl Pipeline<'_> {
             .insert("solver".into(), self.solver.name().into());
         eval.external
             .insert("inspection".into(), data.digest.into());
-        let run = offline_eval::evaluate(
-            &eval,
-            &data.views[data.views.len() - 1..],
-            &mut renderer,
-            job.cancel,
-        )?;
+        let (_, validation_views) = split_training_validation(&data.views)?;
+        let snapshot_before = renderer.snapshot();
+        let evaluation_archive =
+            match offline_eval::evaluate(&eval, validation_views, &mut renderer, job.cancel) {
+                Ok(run) => {
+                    job.report.evaluation = Some(run.summary.clone());
+                    run.archive(eval.clone(), vec!["pipeline".into()], 0, Default::default())
+                }
+                Err(error) if matches!(error, offline_eval::EvaluationError::Cancelled) => {
+                    return Err(error.to_string().into());
+                }
+                Err(error) => {
+                    let summary = offline_eval::EvaluationSummary::unavailable(
+                        u64::from(job.report.step),
+                        validation_views,
+                        error.to_string(),
+                    );
+                    job.report.evaluation = Some(summary.clone());
+                    let snapshot_after = renderer
+                        .checked_snapshot()
+                        .unwrap_or_else(|_| snapshot_before.clone());
+                    unavailable_evaluation_archive(&eval, summary, snapshot_before, snapshot_after)
+                }
+            };
         job.check()?;
-        job.report.evaluation = Some(run.summary.clone());
         job.stage(Stage::Exporting);
         let archive = job.config.output_dir.join("evaluation.json");
         fs::create_dir_all(&job.config.output_dir)?;
         let stage = tempfile::NamedTempFile::new_in(&job.config.output_dir)?.into_temp_path();
-        run.archive(eval, vec!["pipeline".into()], 0, Default::default())
-            .write_json(&stage)?;
+        evaluation_archive.write_json(&stage)?;
 
         job.check()?;
         let outputs = [job.config.ply_destination(), job.config.sog_destination()];
@@ -804,6 +860,35 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn training_validation_split_keeps_holdout_out_of_optimizer_slice() {
+        let views = [10_u8, 20, 30, 40];
+        let (training, validation) = split_training_validation(&views).unwrap();
+        assert_eq!(training, &[10, 20, 30]);
+        assert_eq!(validation, &[40]);
+        assert!(split_training_validation::<u8>(&[1]).is_err());
+    }
+
+    #[test]
+    fn unavailable_evaluation_archive_preserves_step_reason_and_snapshot() {
+        let config = EvaluationConfig::new(ModelRevision(7), [Metric::Psnr]);
+        let snapshot = offline_eval::ModelSnapshot::for_revision(ModelRevision(7), "digest");
+        let archive = unavailable_evaluation_archive(
+            &config,
+            offline_eval::EvaluationSummary::unavailable(37, &[], "validation render failed"),
+            snapshot.clone(),
+            snapshot,
+        );
+        assert_eq!(archive.exit_code, 1);
+        assert_eq!(archive.summary.step, 37);
+        assert!(archive.snapshot_unchanged);
+        assert!(matches!(
+            archive.summary.metrics.get("PSNR"),
+            Some(offline_eval::MetricResult::Unavailable { reason })
+                if reason == "validation render failed"
+        ));
     }
 
     #[test]

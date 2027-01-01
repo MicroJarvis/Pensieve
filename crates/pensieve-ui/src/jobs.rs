@@ -22,6 +22,7 @@ pub struct Id(u64);
 pub enum Kind {
     Import,
     Export,
+    Training,
     Runtime,
 }
 
@@ -35,7 +36,9 @@ pub enum Target {
 pub enum State {
     Queued,
     Running,
+    Paused,
     Cancelling,
+    Stopped,
     Succeeded(Target),
     Failed(Diagnostic),
     Cancelled,
@@ -43,7 +46,10 @@ pub enum State {
 
 impl State {
     pub fn terminal(&self) -> bool {
-        matches!(self, Self::Succeeded(_) | Self::Failed(_) | Self::Cancelled)
+        matches!(
+            self,
+            Self::Succeeded(_) | Self::Failed(_) | Self::Cancelled | Self::Stopped
+        )
     }
 }
 
@@ -76,7 +82,7 @@ impl Job {
 
     fn cancellable(&self) -> bool {
         !self.cancel_sent
-            && matches!(self.state, State::Queued | State::Running)
+            && matches!(self.state, State::Queued | State::Running | State::Paused)
             && self
                 .progress
                 .as_ref()
@@ -142,6 +148,39 @@ impl Jobs {
         }
     }
 
+    pub fn set_running(&mut self, id: Id) -> bool {
+        let Some(job) = self.active(id) else {
+            return false;
+        };
+        if matches!(job.state, State::Queued | State::Paused) {
+            job.state = State::Running;
+            return true;
+        }
+        job.state == State::Running
+    }
+
+    pub fn pause(&mut self, id: Id) -> bool {
+        let Some(job) = self.active(id) else {
+            return false;
+        };
+        if job.state != State::Running {
+            return false;
+        }
+        job.state = State::Paused;
+        true
+    }
+
+    pub fn resume(&mut self, id: Id) -> bool {
+        let Some(job) = self.active(id) else {
+            return false;
+        };
+        if job.state != State::Paused {
+            return false;
+        }
+        job.state = State::Running;
+        true
+    }
+
     /// Mark delivery before calling the producer. A rejected request (already
     /// committing) must not later be retried or invent a cancelled outcome.
     pub fn cancel(&mut self, id: Id, request: impl FnOnce() -> bool) -> bool {
@@ -169,6 +208,7 @@ impl Jobs {
         let (level, line) = match &outcome {
             State::Failed(error) => (Level::Error, error.details()),
             State::Cancelled => (Level::Warning, "Cancelled".into()),
+            State::Stopped => (Level::Info, "Stopped".into()),
             _ => (Level::Info, "Succeeded".into()),
         };
         job.finished = Some(now);

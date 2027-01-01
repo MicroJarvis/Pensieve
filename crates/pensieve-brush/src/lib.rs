@@ -104,6 +104,8 @@ impl RenderEngine for BrushBackend {
 
 mod splats;
 pub use splats::SplatFields;
+pub mod sparse;
+pub use sparse::{INSPECTION_SAMPLE_LIMIT, sample, sample_indices};
 mod camera;
 pub use camera::{CameraConversionError, RenderCamera};
 mod compute;

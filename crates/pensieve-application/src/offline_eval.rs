@@ -227,6 +227,9 @@ pub enum MetricResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ViewMetrics {
     pub id: u64,
+    /// Exact training step that produced the evaluated model.
+    #[serde(default)]
+    pub step: u64,
     pub size: [u32; 2],
     pub psnr: Option<MetricResult>,
     pub ssim: Option<MetricResult>,
@@ -234,10 +237,45 @@ pub struct ViewMetrics {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvaluationSummary {
+    /// Exact training step associated with every metric in this summary.
+    #[serde(default)]
+    pub step: u64,
     pub view_count: usize,
     pub metrics: BTreeMap<String, MetricResult>,
     pub per_view: Vec<ViewMetrics>,
     pub licenses: BTreeMap<String, LicenseStatus>,
+}
+
+impl EvaluationSummary {
+    /// Preserve a visible evaluation row when rendering or decoding fails.
+    /// Missing metrics are explicit and carry the bilingual-ready technical
+    /// reason for the UI to display without altering the training state.
+    pub fn unavailable(step: u64, views: &[View], reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        let unavailable = || MetricResult::Unavailable {
+            reason: reason.clone(),
+        };
+        let per_view = views
+            .iter()
+            .map(|view| ViewMetrics {
+                id: view.id().0,
+                step,
+                size: view.camera().intrinsics.size().to_array(),
+                psnr: Some(unavailable()),
+                ssim: Some(unavailable()),
+            })
+            .collect();
+        Self {
+            step,
+            view_count: views.len(),
+            metrics: BTreeMap::from([
+                ("PSNR".into(), unavailable()),
+                ("SSIM".into(), unavailable()),
+            ]),
+            per_view,
+            licenses: LicenseManifest::default().statuses(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -590,6 +628,7 @@ fn evaluate_views<R: HeldOutRenderer>(
         ssim.push(view_ssim);
         view_metrics.push(ViewMetrics {
             id,
+            step: before.training_step,
             size: camera_size,
             psnr: config
                 .metrics
@@ -618,6 +657,7 @@ fn evaluate_views<R: HeldOutRenderer>(
     }
     Ok((
         EvaluationSummary {
+            step: before.training_step,
             view_count: views.len(),
             metrics: summary_metrics,
             per_view: view_metrics,
@@ -948,6 +988,25 @@ mod tests {
             evaluate(&config, &views, &mut renderer, &Cancellation::default()),
             Err(EvaluationError::NonFinitePixels { .. })
         ));
+    }
+
+    #[test]
+    fn unavailable_summary_keeps_exact_step_and_explicit_reason() {
+        let (_root, views) = views();
+        let summary = EvaluationSummary::unavailable(37, &views, "validation render failed");
+        assert_eq!(summary.step, 37);
+        assert_eq!(summary.view_count, views.len());
+        assert!(matches!(
+            summary.metrics.get("PSNR"),
+            Some(MetricResult::Unavailable { reason }) if reason == "validation render failed"
+        ));
+        assert!(summary.per_view.iter().all(|view| {
+            view.step == 37
+                && matches!(
+                    &view.psnr,
+                    Some(MetricResult::Unavailable { reason }) if reason == "validation render failed"
+                )
+        }));
     }
 
     #[test]

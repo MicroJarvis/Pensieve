@@ -114,6 +114,10 @@ impl Panel {
                                     i18n::text("state.loading", language).unwrap_or("Loading…"),
                                 ),
                                 Kind::Export => (Icon::Export, "Export"),
+                                Kind::Training => (
+                                    Icon::Train,
+                                    i18n::text("training.title", language).unwrap_or("Training"),
+                                ),
                                 Kind::Runtime => (Icon::Tasks, "Operation"),
                             };
                             let (rect, _) = ui.allocate_exact_size(
@@ -152,6 +156,27 @@ impl Panel {
                                         i18n::text("state.canceled", language)
                                             .unwrap_or("Canceled"),
                                     );
+                                }
+                                State::Stopped => {
+                                    ui.weak(
+                                        i18n::text("state.stopped", language).unwrap_or("Stopped"),
+                                    );
+                                }
+                                State::Paused => {
+                                    ui.label(
+                                        i18n::text("state.paused", language).unwrap_or("Paused"),
+                                    );
+                                    let cancel = ui.add_enabled(
+                                        job.cancellable(),
+                                        Button::new(
+                                            i18n::text("loading.cancel", language)
+                                                .unwrap_or("Cancel"),
+                                        ),
+                                    );
+                                    if cancel.clicked() {
+                                        self.cancel_focus = Some(job.id);
+                                        action = Some(Action::Cancel(job.id));
+                                    }
                                 }
                                 State::Cancelling => {
                                     ui.add_enabled(

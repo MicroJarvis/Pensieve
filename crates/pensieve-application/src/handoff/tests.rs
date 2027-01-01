@@ -97,6 +97,28 @@ fn identity_is_local_and_expiry_revokes_even_after_confirmation() {
     assert!(other.current().is_none());
 }
 
+#[test]
+fn missing_original_rasters_do_not_block_existing_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for name in [
+        "sparse/0/cameras.bin",
+        "sparse/0/images.bin",
+        "sparse/0/points3D.bin",
+        "masks/b.png.png",
+        "masks/c.png.png",
+        "masks/sub/a.png.png",
+        "masks/图 4.png.png",
+    ] {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, name.as_bytes()).unwrap();
+    }
+    let digest = fingerprint(&root, Source::Existing, None).unwrap();
+    assert_eq!(digest.len(), 64);
+    assert_eq!(fingerprint(&root, Source::Existing, None).unwrap(), digest);
+}
+
 #[cfg(unix)]
 #[test]
 fn job_failure_revokes_and_success_requires_new_confirmation() {

@@ -167,7 +167,9 @@ impl Replay {
 }
 
 fn setup_replay() -> Replay {
-    let (owner, _) = setup("training");
+    let (owner, cases) = setup("all");
+    assert_eq!(cases.len(), 4);
+    eprintln!("PASS training 4 replacement cases");
     let config = egui_wgpu::WgpuConfiguration {
         wgpu_setup: app::setup(&owner),
         ..Default::default()
@@ -195,7 +197,10 @@ fn setup_replay() -> Replay {
 }
 
 pub fn run() -> eframe::Result {
+    log::set_logger(&Trace(true)).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
     let mut ui = setup_replay();
+    let owner = ui.studio.owner.clone();
     let initial = ui.studio.viewer.gpu().ledger().snapshot().active;
     ui.draw(vec![]);
     ui.click("Pensieve");
@@ -206,6 +211,8 @@ pub fn run() -> eframe::Result {
         assert!(ui.draw(vec![]).is_none());
         assert!(ui.labels.contains_key("Configured"));
         eprintln!("PASS disabled training");
+        drop(ui);
+        super::verify_zero_ledgers(&owner, "training");
         return Ok(());
     }
     let first = ui.wait(|_| true);

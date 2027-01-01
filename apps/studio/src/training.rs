@@ -1,11 +1,11 @@
 //! Studio's asynchronous training attachment. One worker runs GPU operations
 //! serially. UI events only touch the mailbox, never wait on a training step.
-use super::{BrushViewer, Gpu, Handles, egui, egui_wgpu};
+use super::{BrushViewer, Gpu, Handles, egui, egui_wgpu, shell::TrainingTaskState};
 use pensieve_application::{
     RunState, SessionError, StepOutcome, TrainingConfig, TrainingFailure, TrainingSession,
     scheduling::{Priority, ScheduledWork, TrainingScheduler, Work},
 };
-use pensieve_ui::training::{Action, TrainingImage, panel};
+use pensieve_ui::training::{Action, TelemetryCurve, TrainingImage, panel, telemetry_curve};
 use pensieve_viewport::{
     NativeImage, Navigation,
     live::{Completed, Latest, Request, Telemetry},
@@ -28,6 +28,7 @@ struct Run {
     active: Option<Ticket>,
     frames: Latest<Image>,
     sample: Option<Telemetry>,
+    curve: Arc<Mutex<TelemetryCurve>>,
     camera: Navigation,
     rendered: Option<(Navigation, u32)>,
     next_refresh: Instant,
@@ -46,6 +47,7 @@ impl Run {
             active: None,
             frames,
             sample: None,
+            curve: Arc::new(Mutex::new(TelemetryCurve::default())),
             camera: Navigation::default(),
             rendered: None,
             next_refresh: Instant::now(),
@@ -146,7 +148,10 @@ impl Run {
                     revision: revision.0,
                     loss: record.outcome.loss,
                     elapsed,
-                })
+                });
+                if let Some(sample) = self.sample {
+                    self.curve.lock().unwrap().push(sample);
+                }
             }
             Err(SessionError::StepFailed(failure)) => self.error = Some(failure.to_string()),
             Err(_) => return, // cancelled, superseded or foreign completion
@@ -373,6 +378,23 @@ impl Workspace {
         })
     }
 
+    pub(super) fn task_state(&self) -> Option<TrainingTaskState> {
+        let worker = self.worker.as_ref()?;
+        let run = worker.shared.lock().unwrap();
+        Some(match run.state() {
+            RunState::Paused => TrainingTaskState::Paused,
+            RunState::Stopped => TrainingTaskState::Stopped,
+            RunState::Cancelled => TrainingTaskState::Cancelled,
+            RunState::Failed => TrainingTaskState::Failed(
+                run.error
+                    .clone()
+                    .unwrap_or_else(|| "training failed".into()),
+            ),
+            RunState::Completed => TrainingTaskState::Succeeded,
+            RunState::Configured | RunState::Running => TrainingTaskState::Running,
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn shown_request(&self) -> Option<&Arc<Request>> {
         self.shown.as_ref().map(|frame| &frame.request)
@@ -394,6 +416,7 @@ impl Workspace {
         let mut session_id = None;
         let mut pending = false;
         let mut error = self.error.clone();
+        let mut curve = None;
         if let Some(worker) = &mut self.worker {
             let mut run = worker.shared.lock().unwrap();
             if worker.thread.as_ref().is_some_and(|t| t.is_finished())
@@ -403,6 +426,7 @@ impl Workspace {
             }
             status = run.state();
             session_id = Some(run.scheduler.session().session_id());
+            curve = Some(run.curve.clone());
             if let Some(frame) = run.frames.take() {
                 #[cfg(test)]
                 eprintln!(
@@ -478,6 +502,9 @@ impl Workspace {
                 }
             }
             ui.ctx().request_repaint();
+        }
+        if let Some(curve) = curve {
+            telemetry_curve(ui, &mut curve.lock().unwrap(), language);
         }
         if let Some(id) = session_id {
             ui.label(format!("Training session {id} · read-only preview"));
