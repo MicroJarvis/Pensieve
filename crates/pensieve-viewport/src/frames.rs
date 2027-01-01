@@ -1,7 +1,7 @@
 //! Two attachments per extent. Queue callbacks own the entire generation until
 //! its last use and only post notifications to that generation's mailbox.
 use crate::NativeImage;
-use pensieve_gpu::{Gpu, Handles};
+use pensieve_gpu::{AllocationKind, Gpu, Handles};
 use std::any::Any;
 use std::sync::{Arc, OnceLock, Weak, mpsc};
 use wgpu::{CommandBuffer, SubmissionIndex};
@@ -150,7 +150,18 @@ impl DoubleBuffer {
             .generation
             .checked_add(1)
             .ok_or("viewport generation overflow")?;
-        let images = [NativeImage::new(gpu, w, h)?, NativeImage::new(gpu, w, h)?];
+        let bytes = u64::from(w)
+            .checked_mul(u64::from(h))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or("viewport size overflow")?;
+        let first_charge = gpu.ledger().reserve_kind(AllocationKind::Textures, bytes)?;
+        let first = NativeImage::new_reserved(gpu, w, h, first_charge)?;
+        // Admit and create the second slot independently. If this fails, the
+        // first slot is dropped during unwind and the prior generation stays
+        // installed. This preserves the observable create-attempt diagnostic
+        // while keeping every texture creation reserve-before-commit.
+        let second_charge = gpu.ledger().reserve_kind(AllocationKind::Textures, bytes)?;
+        let images = [first, NativeImage::new_reserved(gpu, w, h, second_charge)?];
         for (slot, image) in images.iter().enumerate() {
             eprintln!(
                 "viewport pair generation={generation} slot={slot} view={:?}",

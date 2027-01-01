@@ -148,10 +148,16 @@ pub(super) struct AssetManager {
 
 impl AssetManager {
     fn live(&self, id: AssetId) -> Result<(), AssetError> {
-        match self.parameters.lock().unwrap().get(&id) {
+        match self.parameters.lock().unwrap().get_mut(&id) {
             None => Err(AssetError::Missing(id)),
             Some(p) if p.retiring => Err(AssetError::Retiring(id)),
-            Some(_) => Ok(()),
+            Some(p) => {
+                // A previously detached version can be attached again by an
+                // undo, redo, or replacement. Clear the stale eviction mark
+                // before admission retries inspect the upload table.
+                p.detached = false;
+                Ok(())
+            }
         }
     }
 

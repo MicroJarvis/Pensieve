@@ -148,9 +148,10 @@ pub enum AllocationKind {
     Unknown,
 }
 
-/// Synthetic failures used by the release regression matrix. Production
-/// callers can leave the queue empty, while tests can exercise the same
-/// reservation boundary as a real allocation or device error.
+/// Synthetic failures used by the release regression matrix. This API is
+/// omitted from normal production builds so the allocation hot path has no
+/// fault queue or branch.
+#[cfg(any(test, feature = "fault-injection"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AllocationFault {
     Allocation,
@@ -308,6 +309,7 @@ struct Account {
     points: u64,
     breakdown: AllocationBreakdown,
     observed_platform_bytes: Option<u64>,
+    #[cfg(any(test, feature = "fault-injection"))]
     faults: Vec<(AllocationKind, AllocationFault)>,
 }
 
@@ -367,10 +369,12 @@ impl AllocationLedger {
     /// Queue one synthetic failure for a specific allocation class. The
     /// reservation is still taken first and is rolled back when the managed
     /// creation observes the failure. This hook is intentionally one-shot.
+    #[cfg(any(test, feature = "fault-injection"))]
     pub fn inject_next_fault(&self, kind: AllocationKind, fault: AllocationFault) {
         self.state.lock().unwrap().faults.push((kind, fault));
     }
 
+    #[cfg(any(test, feature = "fault-injection"))]
     pub(crate) fn take_fault(&self, kind: AllocationKind) -> Option<AllocationFault> {
         let mut account = self.state.lock().unwrap();
         let index = account
@@ -378,6 +382,15 @@ impl AllocationLedger {
             .iter()
             .position(|(candidate, _)| *candidate == kind)?;
         Some(account.faults.remove(index).1)
+    }
+
+    /// Scope synthetic failures to one test or regression operation. Drop
+    /// clears any unconsumed entries, including during unwinding.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn fault_scope(&self) -> FaultScope {
+        FaultScope {
+            ledger: self.clone(),
+        }
     }
 
     pub fn change_budget(&self, budget: Budget) -> Result<(), BudgetError> {
@@ -505,6 +518,26 @@ impl AllocationLedger {
     }
 }
 
+#[cfg(any(test, feature = "fault-injection"))]
+#[must_use]
+pub struct FaultScope {
+    ledger: AllocationLedger,
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl FaultScope {
+    pub fn inject_next_fault(&self, kind: AllocationKind, fault: AllocationFault) {
+        self.ledger.inject_next_fault(kind, fault);
+    }
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+impl Drop for FaultScope {
+    fn drop(&mut self) {
+        self.ledger.state.lock().unwrap().faults.clear();
+    }
+}
+
 #[derive(Debug)]
 struct Charge {
     ledger: AllocationLedger,
@@ -593,6 +626,7 @@ impl Reservation {
         }))
     }
 
+    #[cfg(any(test, feature = "fault-injection"))]
     pub(crate) fn kind(&self) -> AllocationKind {
         self.0.kind
     }
@@ -971,5 +1005,15 @@ mod tests {
         drop((source, staging));
         assert_eq!(ledger.snapshot().reserved, 0);
         assert_eq!(ledger.breakdown(), AllocationBreakdown::default());
+    }
+
+    #[test]
+    fn fault_scope_clears_unconsumed_queue_on_drop() {
+        let ledger = AllocationLedger::new(Budget::Custom(512));
+        {
+            let scope = ledger.fault_scope();
+            scope.inject_next_fault(AllocationKind::Textures, AllocationFault::DeviceLost);
+        }
+        assert_eq!(ledger.take_fault(AllocationKind::Textures), None);
     }
 }

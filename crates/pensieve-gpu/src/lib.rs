@@ -32,9 +32,11 @@ pub use color_select::{
 };
 pub use layout::GaussianLayout;
 pub use ledger::{
-    Allocation, AllocationBreakdown, AllocationFault, AllocationKind, AllocationLedger, Budget,
-    BudgetError, OverBudget, Reservation, ReservationError, Snapshot,
+    Allocation, AllocationBreakdown, AllocationKind, AllocationLedger, Budget, BudgetError,
+    OverBudget, Reservation, ReservationError, Snapshot,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+pub use ledger::{AllocationFault, FaultScope};
 pub use managed::{AllocationError, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
 pub use opacity_select::{OpacityReplay, OpacitySelectError, OpacitySelectQuery, OpacitySelection};
 pub use scheduling::{Dispatch, DispatchToken, Priority, Scheduler, Work};
@@ -309,8 +311,14 @@ impl Gpu {
     /// Queue one synthetic allocation or device-lost error for a release
     /// regression. The next matching managed creation still reserves first,
     /// then drops the pending charge atomically when the fault is observed.
+    #[cfg(any(test, feature = "fault-injection"))]
     pub fn inject_next_fault(&self, kind: AllocationKind, fault: AllocationFault) {
         self.ledger().inject_next_fault(kind, fault);
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn fault_scope(&self) -> FaultScope {
+        self.ledger().fault_scope()
     }
 
     pub fn global_ledger() -> Option<&'static AllocationLedger> {

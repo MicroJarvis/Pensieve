@@ -6,6 +6,7 @@ publish.workspace = true
 
 [features]
 compute-limits = []
+fault-injection = []
 
 [dependencies]
 bytemuck = "=1.25.2"

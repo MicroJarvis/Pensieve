@@ -574,6 +574,15 @@ impl<'a> Run<'a> {
         let path = self.validated_path()?;
         let state = self.trainer.checkpoint().map_err(training_error)?;
         let bytes = checkpoint::encode(&self.record, &state)?;
+        let _staging = self
+            .store
+            .gpu
+            .ledger()
+            .reserve_kind(
+                pensieve_gpu::AllocationKind::SaveStaging,
+                bytes.len() as u64,
+            )?
+            .commit();
         let mut stage = tempfile::NamedTempFile::new_in(&path)?;
         stage.write_all(&bytes)?;
         stage.as_file().sync_all()?;

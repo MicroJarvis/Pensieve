@@ -304,8 +304,19 @@ impl Worker {
             ..Default::default()
         })?;
         let shared = Arc::new(Mutex::new(run));
-        let slot = || {
-            NativeImage::new(gpu, SIZE[0], SIZE[1]).map(|image| Arc::new(TrainingImage::new(image)))
+        let bytes = u64::from(SIZE[0])
+            .checked_mul(u64::from(SIZE[1]))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or("training preview size overflow")?;
+        let mut textures = gpu.ledger().reserve_kind(
+            pensieve_gpu::AllocationKind::Textures,
+            bytes
+                .checked_mul(3)
+                .ok_or("training texture size overflow")?,
+        )?;
+        let mut slot = || {
+            NativeImage::new_reserved(gpu, SIZE[0], SIZE[1], textures.split_off(bytes))
+                .map(|image| Arc::new(TrainingImage::new(image)))
         };
         let pool = [slot()?, slot()?, slot()?];
         let worker = shared.clone();

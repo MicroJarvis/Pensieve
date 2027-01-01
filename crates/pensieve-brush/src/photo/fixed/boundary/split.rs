@@ -161,10 +161,20 @@ pub(super) fn advance(
         p.values = vec![0.; event.rows.len()];
     }
     state.model = observed.after().parameters.clone();
+    let degree = state.model.sh_count().isqrt().saturating_sub(1) as u32;
+    let bytes = GaussianLayout::estimate(event.rows.len() as u64, degree)
+        .ok_or(Rejection::Upload)?
+        .total;
+    let densification = Gpu::global_ledger()
+        .ok_or(Rejection::Upload)?
+        .reserve_kind(pensieve_gpu::AllocationKind::Densification, bytes)
+        .map_err(|_| Rejection::Upload)?;
     let mut replacement = viewer
         .restore_fixed(state, fixed.schedule)
         .map_err(|_| Rejection::Readback)?;
     replacement.trainer.bounds = fixed.trainer.bounds;
+    let densification = densification.commit();
     *fixed = replacement;
+    drop(densification);
     Ok((report, observed))
 }

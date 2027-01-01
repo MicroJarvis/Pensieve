@@ -1,10 +1,13 @@
-use crate::{Allocation, AllocationFault, AllocationKind, Gpu, OverBudget};
+#[cfg(any(test, feature = "fault-injection"))]
+use crate::AllocationFault;
+use crate::{Allocation, AllocationKind, Gpu, OverBudget};
 use wgpu::{Buffer, BufferDescriptor, ErrorFilter, Texture, TextureDescriptor};
 
 #[derive(Debug)]
 pub enum AllocationError {
     Budget(OverBudget),
     Overflow,
+    #[cfg(any(test, feature = "fault-injection"))]
     Injected(AllocationFault),
     Device(wgpu::Error),
 }
@@ -14,6 +17,7 @@ impl std::fmt::Display for AllocationError {
         match self {
             Self::Budget(e) => e.fmt(f),
             Self::Overflow => f.write_str("GPU size or allocation counter overflow"),
+            #[cfg(any(test, feature = "fault-injection"))]
             Self::Injected(fault) => write!(f, "injected GPU fault: {fault:?}"),
             Self::Device(e) => e.fmt(f),
         }
@@ -77,12 +81,15 @@ impl Gpu {
         destroy: fn(&T),
         create: impl FnOnce(&wgpu::Device) -> T,
     ) -> Result<Managed<T>, AllocationError> {
-        let kind = pending.kind();
-        if let Some(fault) = Gpu::global_ledger()
-            .expect("registered GPU")
-            .take_fault(kind)
+        #[cfg(any(test, feature = "fault-injection"))]
         {
-            return Err(AllocationError::Injected(fault));
+            let kind = pending.kind();
+            if let Some(fault) = Gpu::global_ledger()
+                .expect("registered GPU")
+                .take_fault(kind)
+            {
+                return Err(AllocationError::Injected(fault));
+            }
         }
         let device = handles.device();
         // Native wgpu scopes are per thread. Invalid placeholder handles must
@@ -133,6 +140,34 @@ impl Gpu {
         height: u32,
     ) -> Result<Managed<Texture>, AllocationError> {
         self.rgba_target(width, height, VIEWPORT_USAGE)
+    }
+
+    /// Create a viewport texture from an admission made by its owner. This is
+    /// used when a double-buffer generation admits both attachments together,
+    /// so a failed replacement can leave the prior generation untouched.
+    pub fn create_target_reserved(
+        &self,
+        width: u32,
+        height: u32,
+        pending: crate::Reservation,
+    ) -> Result<Managed<Texture>, AllocationError> {
+        let desc = TextureDescriptor {
+            label: Some("Pensieve RGBA8"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: VIEWPORT_FORMAT,
+            usage: VIEWPORT_USAGE,
+            view_formats: &[],
+        };
+        Self::create_reserved(self.handles(), pending, Texture::destroy, |device| {
+            device.create_texture(&desc)
+        })
     }
 
     /// Separate offline attachment. Display slots never acquire COPY_SRC.
