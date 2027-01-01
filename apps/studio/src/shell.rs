@@ -511,14 +511,16 @@ impl Studio {
             .editor_document
             .as_ref()
             .is_some_and(|document| document.document.can_redo());
-        let selection_undo = self
-            .selections
-            .values()
-            .any(|selection| selection.can_undo());
-        let selection_redo = self
-            .selections
-            .values()
-            .any(|selection| selection.can_redo());
+        let selection_undo = self.shell.mode == Mode::Clean
+            && self
+                .selections
+                .values()
+                .any(|selection| selection.can_undo());
+        let selection_redo = self.shell.mode == Mode::Clean
+            && self
+                .selections
+                .values()
+                .any(|selection| selection.can_redo());
         let can_undo =
             !read_only && (self.scene_bridge.undo_len() > 0 || document_undo || selection_undo);
         let can_redo =
@@ -667,7 +669,9 @@ impl Studio {
             if self.scene_read_only() {
                 return;
             }
-            if let Some(node) = self.targets.active().or(self.viewer.preview()) {
+            if self.shell.mode == Mode::Clean
+                && let Some(node) = self.targets.active().or(self.viewer.preview())
+            {
                 let changed = if let Some(selection) = self.selections.get_mut(&node) {
                     if command == Undo {
                         selection.undo_selection(self.viewer.gpu(), node)
@@ -883,6 +887,13 @@ impl Studio {
                 _ => tray.open = false,
             }
         }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn execute_shell_for_test(&mut self, command: Command) {
+        self.execute_shell(command);
+        self.sync_shell();
     }
 
     pub(super) fn tr(&self, key: &str) -> &'static str {
