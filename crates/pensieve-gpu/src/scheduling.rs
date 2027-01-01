@@ -105,6 +105,7 @@ pub struct Scheduler<T> {
     saves: VecDeque<u64>,
     background: VecDeque<u64>,
     in_flight: Option<Flight>,
+    camera_streak: u8,
 }
 
 impl<T> Default for Scheduler<T> {
@@ -123,6 +124,7 @@ impl<T> Default for Scheduler<T> {
             saves: VecDeque::new(),
             background: VecDeque::new(),
             in_flight: None,
+            camera_streak: 0,
         }
     }
 }
@@ -197,6 +199,29 @@ impl<T> Scheduler<T> {
         Some(dispatch)
     }
 
+    /// Admit only the newest camera request, leaving every structural queue
+    /// untouched.  Edit snapshots use this path while they are pausing,
+    /// paused, or locked so observation cannot consume Train, Edit, or Save.
+    pub fn dispatch_camera_ticket(&mut self) -> Option<Dispatch<T>> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        let token = self.next_token?;
+        let (sequence, pose) = self.pending_camera.take()?;
+        self.next_token = token.checked_add(1);
+        self.camera_streak = 0;
+        let dispatch = Dispatch {
+            work: Work::Render { sequence, pose },
+            token: DispatchToken {
+                scheduler_id: self.scheduler_id,
+                priority: Priority::Camera,
+                token,
+            },
+        };
+        self.in_flight = Some(Flight::Ticket(dispatch.token));
+        Some(dispatch)
+    }
+
     fn take_next(&mut self) -> Option<Dispatch<T>> {
         if self.in_flight.is_some() {
             return None;
@@ -218,18 +243,31 @@ impl<T> Scheduler<T> {
     /// Preserve the original camera/training probe API for callers that do
     /// not yet own completion callbacks. Product code uses `dispatch_boundary`.
     pub fn dispatch(&mut self, training_ready: bool) -> Work<T> {
-        if let Some((sequence, pose)) = self.pending_camera.take() {
+        let training_pending = training_ready || self.training;
+        let other_work_pending = training_pending
+            || !self.edits.is_empty()
+            || !self.saves.is_empty()
+            || !self.background.is_empty();
+        if (self.camera_streak < 2 || !other_work_pending)
+            && let Some((sequence, pose)) = self.pending_camera.take()
+        {
+            self.camera_streak += 1;
             Work::Render { sequence, pose }
         } else if let Some(sequence) = self.edits.pop_front() {
+            self.camera_streak = 0;
             Work::Edit { sequence }
-        } else if training_ready || self.training {
+        } else if training_pending {
             self.training = false;
+            self.camera_streak = 0;
             Work::Train
         } else if let Some(batch) = self.saves.pop_front() {
+            self.camera_streak = 0;
             Work::Save { batch }
         } else if let Some(task) = self.background.pop_front() {
+            self.camera_streak = 0;
             Work::Background { task }
         } else {
+            self.camera_streak = 0;
             Work::Idle
         }
     }
@@ -424,6 +462,46 @@ mod tests {
         assert!(!scheduler.complete_ticket(&first, true));
         assert!(scheduler.ticket_is_current(&second));
         assert!(scheduler.complete_ticket(&second, true));
+    }
+
+    #[test]
+    fn camera_burst_yields_to_training_without_dropping_latest_pose() {
+        let mut scheduler = Scheduler::default();
+        scheduler.request_training();
+        scheduler.request_camera(1, "first");
+        let first = scheduler.dispatch_boundary().unwrap();
+        assert_eq!(
+            first,
+            Work::Render {
+                sequence: 1,
+                pose: "first"
+            }
+        );
+        assert!(scheduler.complete(&first, true));
+
+        scheduler.request_camera(2, "second");
+        let second = scheduler.dispatch_boundary().unwrap();
+        assert_eq!(
+            second,
+            Work::Render {
+                sequence: 2,
+                pose: "second"
+            }
+        );
+        assert!(scheduler.complete(&second, true));
+
+        scheduler.request_camera(3, "latest");
+        let train = scheduler.dispatch_boundary().unwrap();
+        assert_eq!(train, Work::Train);
+        assert!(scheduler.complete(&train, true));
+        let latest = scheduler.dispatch_boundary().unwrap();
+        assert_eq!(
+            latest,
+            Work::Render {
+                sequence: 3,
+                pose: "latest"
+            }
+        );
     }
 
     #[test]

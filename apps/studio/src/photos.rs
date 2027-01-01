@@ -1,6 +1,6 @@
 //! Photo jobs share the application pipeline. The worker owns all GPU work
 //! until its final immutable asset is ready for the scene manager.
-use super::{AssetId, Handles, Studio, egui, egui_wgpu, shell::TrainingTaskState};
+use super::{AssetId, Handles, Studio, egui, egui_wgpu, preview, shell::TrainingTaskState};
 use pensieve_application::{
     offline_eval::MetricResult,
     pipeline::{
@@ -12,8 +12,8 @@ use pensieve_application::{
 use pensieve_core::Cancellation;
 use pensieve_ui::training::{TelemetryCurve, TrainingImage, telemetry_curve};
 use pensieve_viewport::{
-    NativeImage, Navigation,
-    live::{Completed, Latest, Telemetry},
+    Navigation,
+    live::{Completed, Latest, PreviewPolicy, PreviewQuality, Telemetry},
 };
 use std::{
     fs,
@@ -91,11 +91,16 @@ struct Mailbox {
     curve: TelemetryCurve,
     inspection: Option<InspectionSummary>,
     inspection_confirmed: bool,
+    viewport: [u32; 2],
+    camera_changed_at: std::time::Instant,
+    last_pool_request: Option<[u32; 2]>,
+    last_pool_size: Option<[u32; 2]>,
 }
 struct Preview {
     shared: Arc<Mutex<Mailbox>>,
     cancel: Cancellation,
-    pool: [Image; 3],
+    pool: preview::Pool,
+    gpu: Arc<pensieve_gpu::Gpu>,
     owner: Handles,
 }
 impl Observer for Preview {
@@ -107,23 +112,48 @@ impl Observer for Preview {
     }
     fn camera(&self) -> Option<Navigation> {
         self.pool
-            .iter()
-            .any(|p| Arc::strong_count(p) == 1)
+            .has_free()
             .then(|| self.shared.lock().unwrap().camera)
     }
-    fn preview(
+    fn preview_viewport(&self) -> [u32; 2] {
+        self.shared.lock().unwrap().viewport
+    }
+    fn preview_interacting(&self) -> bool {
+        self.shared.lock().unwrap().camera_changed_at.elapsed()
+            < pensieve_viewport::live::FINE_RENDER_DELAY
+    }
+    fn preview_plan(&self, gpu: &pensieve_gpu::Gpu) -> PreviewPolicy {
+        let mailbox = self.shared.lock().unwrap();
+        let mut plan = preview::policy(
+            gpu,
+            mailbox.viewport,
+            mailbox.camera_changed_at.elapsed() < pensieve_viewport::live::FINE_RENDER_DELAY,
+        );
+        if mailbox.last_pool_request == Some(plan.size)
+            && let Some(actual) = mailbox.last_pool_size
+            && actual != plan.size
+        {
+            plan.size = actual;
+            plan.quality = PreviewQuality::Interactive;
+            plan.downgraded = true;
+        }
+        plan
+    }
+    fn preview_with_plan(
         &mut self,
         trainer: &pensieve_brush::PhotoTrainer,
         session: u64,
         camera: Navigation,
         sample: Telemetry,
+        plan: PreviewPolicy,
     ) -> Result<(), Error> {
-        let slot = self
-            .pool
-            .iter()
-            .find(|p| Arc::strong_count(p) == 1)
-            .ok_or("no free preview attachment")?
-            .clone();
+        let actual = self.pool.ensure(&self.gpu, plan.size)?;
+        {
+            let mut mailbox = self.shared.lock().unwrap();
+            mailbox.last_pool_request = Some(plan.size);
+            mailbox.last_pool_size = Some(actual);
+        }
+        let slot = self.pool.free().ok_or("no free preview attachment")?;
         let request = self
             .shared
             .lock()
@@ -196,8 +226,6 @@ impl Worker {
         config.validate()?;
         let gpu = studio.viewer.share_gpu();
         let worker_gpu = gpu.clone();
-        let slot =
-            || NativeImage::new(&gpu, SIZE[0], SIZE[1]).map(|i| Arc::new(TrainingImage::new(i)));
         let initial_stage = if !config.photos.is_dir() && is_video_path(&config.photos) {
             Stage::ExtractingFrames
         } else {
@@ -211,13 +239,18 @@ impl Worker {
             curve: TelemetryCurve::default(),
             inspection: None,
             inspection_confirmed: false,
+            viewport: SIZE,
+            camera_changed_at: std::time::Instant::now(),
+            last_pool_request: None,
+            last_pool_size: None,
         }));
         let cancel = Cancellation::default();
         let mut preview = Preview {
             shared: shared.clone(),
             cancel: cancel.clone(),
             owner: studio.owner.clone(),
-            pool: [slot()?, slot()?, slot()?],
+            pool: preview::Pool::new(&gpu, preview::policy(&gpu, SIZE, false).size)?,
+            gpu: gpu.clone(),
         };
         let brush = studio.brush.clone();
         let asset = AssetId(studio.next);
@@ -770,7 +803,16 @@ impl Workspace {
                     area.center(),
                     size * (area.width() / size.x).min(area.height() / size.y),
                 );
-                mailbox.camera = self.controls.update(ui.ctx(), rect);
+                let view = self.controls.update(ui.ctx(), rect);
+                let viewport = [
+                    rect.width().round().max(1.) as u32,
+                    rect.height().round().max(1.) as u32,
+                ];
+                if mailbox.camera != view || mailbox.viewport != viewport {
+                    mailbox.camera_changed_at = std::time::Instant::now();
+                }
+                mailbox.camera = view;
+                mailbox.viewport = viewport;
                 drop(mailbox);
                 let image = frame.image.texture(state);
                 ui.painter().image(
@@ -1238,6 +1280,10 @@ mod tests {
             curve: TelemetryCurve::default(),
             inspection: None,
             inspection_confirmed: false,
+            viewport: SIZE,
+            camera_changed_at: std::time::Instant::now(),
+            last_pool_request: None,
+            last_pool_size: None,
         }));
         let cancel = Cancellation::default();
         let summary = InspectionSummary {

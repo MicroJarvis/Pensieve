@@ -17,7 +17,10 @@ use pensieve_engine::ModelRevision;
 use pensieve_gpu::{Gpu, Source};
 use pensieve_io::sog::{self, SogWriteOptions};
 use pensieve_scene::{AssetId, PointVersion};
-use pensieve_viewport::{Navigation, live::Telemetry};
+use pensieve_viewport::{
+    Navigation,
+    live::{self, PreviewPolicy, PreviewQuality, Telemetry},
+};
 use serde::Serialize;
 pub use solver::{LocalSolver, MAX_PHOTOS, MIN_PHOTOS, Solver, loopmap_preflight, stage_photos};
 use std::{
@@ -133,6 +136,33 @@ pub trait Observer {
         _: Telemetry,
     ) -> Result<(), Error> {
         Ok(())
+    }
+    /// Preview with the policy selected at this scheduling boundary. Existing
+    /// observers keep their synchronous preview hook, while Studio observers
+    /// can consume the actual size and quality used by their texture pool.
+    fn preview_with_plan(
+        &mut self,
+        trainer: &PhotoTrainer,
+        session: u64,
+        camera: Navigation,
+        sample: Telemetry,
+        _: PreviewPolicy,
+    ) -> Result<(), Error> {
+        self.preview(trainer, session, camera, sample)
+    }
+    fn preview_viewport(&self) -> [u32; 2] {
+        [1280, 720]
+    }
+    fn preview_interacting(&self) -> bool {
+        false
+    }
+    fn preview_plan(&self, gpu: &Gpu) -> PreviewPolicy {
+        live::preview_policy(
+            self.preview_viewport(),
+            gpu.ledger().snapshot(),
+            gpu.ledger().budget().bytes(),
+            self.preview_interacting(),
+        )
     }
     fn step(&mut self, sample: Telemetry) {
         if sample.step == 1 || sample.step.is_multiple_of(100) {
@@ -260,6 +290,7 @@ fn seed(model: &pensieve_reconstruction::Reconstruction) -> SplatFields {
 
 type Queue = TrainingScheduler<Navigation, ()>;
 fn train(
+    gpu: &Gpu,
     brush: &BrushViewer,
     data: &solver::Dataset,
     config: TrainingConfig,
@@ -271,8 +302,7 @@ fn train(
     session.start()?;
     let mut queue = Queue::new(session);
     let started = Instant::now();
-    let mut rendered = None;
-    let mut next = started;
+    let mut rendered: Option<(Telemetry, Navigation, [u32; 2], PreviewQuality)> = None;
     let mut last = None;
     let mut sequence = 0;
     // The validation slice is held out of every optimizer update.
@@ -308,16 +338,19 @@ fn train(
         }
         let paused = queue.session().state() == RunState::Paused;
         if let (Some(sample), Some(camera)) = (last, job.observer.camera()) {
-            let changed = rendered != Some((sample, camera));
-            if changed && (completed || paused || Instant::now() >= next) {
+            let plan = job.observer.preview_plan(gpu);
+            let changed = rendered != Some((sample, camera, plan.size, plan.quality));
+            if changed {
                 sequence += 1;
                 queue.request_camera(sequence, camera);
                 let work = queue.dispatch_boundary().ok_or("missing camera ticket")?;
-                let result = job.observer.preview(&trainer, id, camera, sample);
+                let result = job
+                    .observer
+                    .preview_with_plan(&trainer, id, camera, sample, plan);
                 queue.complete(&work, result.is_ok());
                 result?;
-                rendered = Some((sample, camera));
-                next = Instant::now() + Duration::from_millis(125);
+                let effective = job.observer.preview_plan(gpu);
+                rendered = Some((sample, camera, effective.size, effective.quality));
             }
         }
         if completed {
@@ -600,7 +633,7 @@ impl Pipeline<'_> {
             );
         }
         let data = data.confirm()?;
-        let (queue, trainer) = train(self.brush, &data, config, job)?;
+        let (queue, trainer) = train(self.gpu, self.brush, &data, config, job)?;
         job.check()?;
         let session = queue.session();
         if session.completed_steps() == 0 {

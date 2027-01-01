@@ -306,8 +306,11 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
     /// Structural work is consumed only by acquire(). Keep queued training
     /// intact across a pause; cameras can still preempt the pending edit.
     pub fn dispatch_boundary(&mut self) -> Option<ScheduledWork<T>> {
-        if self.phase() != EditPhase::Observing && !self.state().camera {
-            return None;
+        if self.phase() != EditPhase::Observing {
+            // A pause request, paused snapshot, and active lease may still
+            // repaint the camera. They must never consume queued Train, Edit,
+            // Save, or Background work through the ordinary fair scheduler.
+            return self.queue.dispatch_camera_only();
         }
         self.queue.dispatch_boundary()
     }
@@ -445,6 +448,24 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
         self.queue.request_edit(request.epoch);
         self.gate = Gate::Paused(request, snapshot.clone());
         Ok(snapshot)
+    }
+
+    /// Non-blocking pause handoff for UI callers. An in-flight optimizer or
+    /// camera keeps the request in `PauseRequested`, so the caller may cancel
+    /// immediately or poll again after the current boundary completes.
+    pub fn poll_pause(&mut self, request: PauseRequest) -> Result<Option<EditSnapshot>, EditError> {
+        if let Gate::Paused(r, snapshot) = &self.gate
+            && *r == request
+        {
+            return Ok(Some(snapshot.clone()));
+        }
+        if !matches!(self.gate, Gate::Requested(r) if r == request) {
+            return Err(EditError::StaleRequest);
+        }
+        if self.session().task_slot_occupied() || self.state().in_flight.is_some() {
+            return Ok(None);
+        }
+        self.confirm_pause(request).map(Some)
     }
 
     pub fn cancel_request(&mut self, request: PauseRequest) -> Result<(), EditError> {
@@ -790,5 +811,28 @@ mod tests {
         assert_eq!(run.points().unwrap().version(), snapshot.point_version);
         assert_eq!(run.phase(), EditPhase::Locked);
         run.stop().unwrap();
+    }
+
+    #[test]
+    fn pause_poll_is_nonblocking_and_cancel_releases_the_pending_gate() {
+        let model = PackedGaussians::from_parts(1, 1, vec![0.; 10], vec![0.; 3], vec![0.]).unwrap();
+        let mut run = EditScheduler::<(), u32, u32>::start(
+            TrainingConfig::default(),
+            AssetPoints::fresh(AssetId(2), model).unwrap(),
+            TrainingRows {
+                optimizer_generation: 0,
+                statistics_generation: 0,
+                rows: vec![TrainingRow::default()],
+            },
+        )
+        .unwrap();
+        run.request_training().unwrap();
+        let work = run.dispatch_boundary().unwrap();
+        let request = run.request_edit(EditKind::Delete).unwrap();
+        assert_eq!(run.poll_pause(request), Ok(None));
+        run.cancel_request(request).unwrap();
+        assert_eq!(run.phase(), EditPhase::Observing);
+        assert!(run.queue.state().in_flight.is_some());
+        assert!(run.queue.current_task(&work).is_ok());
     }
 }

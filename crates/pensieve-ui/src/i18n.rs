@@ -526,6 +526,11 @@ entries![
         "本地 synthetic-97 · 拖动旋转 · 滚轮缩放",
         "Local synthetic-97 · drag to orbit · scroll to zoom"
     ),
+    (
+        "training.session_readonly",
+        "训练会话 {id} · 只读预览",
+        "Training session {id} · read-only preview"
+    ),
     ("training.step", "步数", "Step"),
     ("training.loss", "损失", "Loss"),
     (
@@ -973,6 +978,16 @@ entries![
         "scene.select_points_before_hide",
         "请先选择点再隐藏",
         "Select points before hiding them"
+    ),
+    (
+        "scene.hide_selected_points",
+        "隐藏选中点",
+        "Hide selected points"
+    ),
+    (
+        "scene.edit_read_only",
+        "训练或编辑锁定期间为只读，请先取消等待或解锁快照。",
+        "The darkroom is read-only while training or an edit lock is active. Cancel waiting or unlock the snapshot first."
     ),
     (
         "scene.selected_instance_unavailable",

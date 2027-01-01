@@ -1,14 +1,14 @@
 //! Studio's asynchronous training attachment. One worker runs GPU operations
 //! serially. UI events only touch the mailbox, never wait on a training step.
-use super::{BrushViewer, Gpu, Handles, egui, egui_wgpu, shell::TrainingTaskState};
+use super::{BrushViewer, Gpu, Handles, egui, egui_wgpu, preview, shell::TrainingTaskState};
 use pensieve_application::{
     RunState, SessionError, StepOutcome, TrainingConfig, TrainingFailure, TrainingSession,
     scheduling::{Priority, ScheduledWork, TrainingScheduler, Work},
 };
 use pensieve_ui::training::{Action, TelemetryCurve, TrainingImage, panel, telemetry_curve};
 use pensieve_viewport::{
-    NativeImage, Navigation,
-    live::{Completed, Latest, Request, Telemetry},
+    Navigation,
+    live::{Completed, Latest, PreviewPolicy, PreviewQuality, Request, Telemetry},
 };
 use std::{
     sync::{Arc, Mutex},
@@ -20,7 +20,6 @@ type Image = Arc<TrainingImage>;
 type Ticket = Arc<ScheduledWork<Navigation>>;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const SIZE: [u32; 2] = [640, 360];
-const INTERVAL: Duration = Duration::from_millis(125);
 
 struct Run {
     // Asynchronous completion port. The optimizer itself stays thread-local.
@@ -30,8 +29,10 @@ struct Run {
     sample: Option<Telemetry>,
     curve: Arc<Mutex<TelemetryCurve>>,
     camera: Navigation,
-    rendered: Option<(Navigation, u32)>,
-    next_refresh: Instant,
+    rendered: Option<(Navigation, u32, [u32; 2], PreviewQuality)>,
+    requested_plan: Option<PreviewPolicy>,
+    camera_changed_at: Instant,
+    viewport: [u32; 2],
     sequence: u64,
     error: Option<String>,
     closed: bool,
@@ -50,7 +51,9 @@ impl Run {
             curve: Arc::new(Mutex::new(TelemetryCurve::default())),
             camera: Navigation::default(),
             rendered: None,
-            next_refresh: Instant::now(),
+            requested_plan: None,
+            camera_changed_at: Instant::now(),
+            viewport: SIZE,
             sequence: 0,
             error: None,
             closed: false,
@@ -90,7 +93,31 @@ impl Run {
         Ok(())
     }
 
+    fn set_camera(&mut self, camera: Navigation, viewport: [u32; 2]) {
+        if self.camera != camera || self.viewport != viewport {
+            self.camera_changed_at = Instant::now();
+        }
+        self.camera = camera;
+        self.viewport = viewport;
+    }
+
+    fn interacting(&self) -> bool {
+        self.camera_changed_at.elapsed() < pensieve_viewport::live::FINE_RENDER_DELAY
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn dispatch(&mut self, available: bool) -> Option<Ticket> {
+        let plan = PreviewPolicy {
+            requested: self.viewport,
+            size: self.viewport,
+            quality: PreviewQuality::Fine,
+            downgraded: false,
+        };
+        self.dispatch_with_plan(available, plan)
+    }
+
+    fn dispatch_with_plan(&mut self, available: bool, plan: PreviewPolicy) -> Option<Ticket> {
         if !self.running() || self.scheduler.state().in_flight.is_some() {
             return None;
         }
@@ -100,16 +127,18 @@ impl Run {
         } else {
             self.scheduler.cancel_pending(Priority::Training);
         }
-        if available && let Some(sample) = self.sample {
-            let changed = self.rendered.is_none_or(|(pose, _)| pose != self.camera);
-            let dirty = self.rendered != Some((self.camera, sample.step));
-            let due = Instant::now() >= self.next_refresh;
-            if dirty
-                && (due
-                    || (self.frames.error().is_none() && (changed || state != RunState::Running)))
-            {
+        if !available || self.sample.is_none() {
+            // A camera request without a validated telemetry sample cannot
+            // reach Latest::begin. Drop it here so the worker never dispatches
+            // a render that would need to unwrap a missing sample.
+            self.scheduler.cancel_pending(Priority::Camera);
+            self.requested_plan = None;
+        } else if let Some(sample) = self.sample {
+            let dirty = self.rendered != Some((self.camera, sample.step, plan.size, plan.quality));
+            if dirty || self.frames.error().is_some() {
                 self.sequence += 1;
                 self.scheduler.request_camera(self.sequence, self.camera);
+                self.requested_plan = Some(plan);
             }
         }
         let work = Arc::new(self.scheduler.dispatch_boundary()?);
@@ -160,15 +189,9 @@ impl Run {
     }
 
     fn complete_frame(&mut self, ticket: &Ticket, request: Request, result: Result<Image, String>) {
-        let Work::Render { sequence, pose } = *ticket.work() else {
+        let Work::Render { pose, .. } = *ticket.work() else {
             return;
         };
-        if sequence != request.id()
-            || pose != request.camera()
-            || request.session() != self.scheduler.session().session_id()
-        {
-            return;
-        }
         let Some(ok) = self.scheduler.complete_checked(ticket, result.is_ok()) else {
             return;
         };
@@ -176,20 +199,35 @@ impl Run {
         if !self.running() {
             return;
         }
+        // Scheduler sequence numbers and Latest request IDs are independent
+        // domains. The ticket proves scheduler ownership, while Latest::finish
+        // proves frame generation and publication order.
+        if pose != request.camera() || request.session() != self.scheduler.session().session_id() {
+            return;
+        }
         let sample = request.sample();
-        self.next_refresh = Instant::now() + INTERVAL;
+        let plan = self.requested_plan.take().unwrap_or(PreviewPolicy {
+            requested: self.viewport,
+            size: self.viewport,
+            quality: PreviewQuality::Fine,
+            downgraded: false,
+        });
+        #[cfg(test)]
+        let frame_id = request.id();
         if self.frames.finish(request, result) && ok {
-            self.rendered = Some((pose, sample.step));
+            self.rendered = Some((pose, sample.step, plan.size, plan.quality));
         }
         #[cfg(test)]
-        eprintln!(
-            "produced session={} frame={} step={} pending={} success={ok} error={:?}",
-            self.scheduler.session().session_id(),
-            sequence,
-            sample.step,
-            self.frames.pending(),
-            self.frames.error()
-        );
+        {
+            eprintln!(
+                "produced session={} frame={} step={} pending={} success={ok} error={:?}",
+                self.scheduler.session().session_id(),
+                frame_id,
+                sample.step,
+                self.frames.pending(),
+                self.frames.error()
+            );
+        }
     }
 
     fn fail(&mut self, message: String) {
@@ -226,7 +264,8 @@ fn produce(
     shared: &Mutex<Run>,
     brush: BrushViewer,
     owner: Handles,
-    pool: [Image; 3],
+    gpu: Arc<Gpu>,
+    mut pool: preview::Pool,
 ) -> Result<(), Error> {
     let (session, config) = {
         let run = shared.lock().unwrap();
@@ -236,14 +275,22 @@ fn produce(
     let mut trainer = brush.trainer(session, config.max_steps, config.rates)?;
     let start = Instant::now();
     loop {
-        // The pool is the sole source of leases. Never overwrite a displayed,
-        // ready or still-submitted attachment, even if the UI stalls.
-        let free = pool.iter().find(|slot| Arc::strong_count(slot) == 1);
         let mut run = shared.lock().unwrap();
         if !run.running() || (run.state() == RunState::Completed && run.sample.is_none()) {
             return Ok(());
         }
-        let Some(ticket) = run.dispatch(free.is_some()) else {
+        let mut plan = preview::policy(&gpu, run.viewport, run.interacting());
+        if run.sample.is_some() {
+            let actual = pool.ensure(&gpu, plan.size)?;
+            if actual != plan.size {
+                plan.size = actual;
+                plan.quality = PreviewQuality::Interactive;
+                plan.downgraded = true;
+            }
+        }
+        // The pool is the sole source of leases. Never overwrite a displayed,
+        // ready or still-submitted attachment, even if the UI stalls.
+        let Some(ticket) = run.dispatch_with_plan(pool.has_free(), plan) else {
             drop(run);
             thread::park_timeout(Duration::from_millis(16));
             continue;
@@ -266,12 +313,24 @@ fn produce(
                     .complete_step(&ticket, result, start.elapsed());
             }
             Work::Render { pose, .. } => {
-                let sample = run.sample.unwrap();
-                let request = run
-                    .frames
-                    .begin(session, pose, sample)
-                    .ok_or("invalid preview request")?;
-                let slot = free.unwrap().clone();
+                let Some(sample) = run.sample else {
+                    run.scheduler.cancel_pending(Priority::Camera);
+                    run.scheduler.complete_checked(&ticket, false);
+                    run.active = None;
+                    continue;
+                };
+                let Some(request) = run.frames.begin(session, pose, sample) else {
+                    run.scheduler.cancel_pending(Priority::Camera);
+                    run.scheduler.complete_checked(&ticket, false);
+                    run.active = None;
+                    continue;
+                };
+                let Some(slot) = pool.free() else {
+                    run.scheduler.cancel_pending(Priority::Camera);
+                    run.scheduler.complete_checked(&ticket, false);
+                    run.active = None;
+                    continue;
+                };
                 drop(run);
                 let result = render(&*trainer, &owner, &request, slot).map_err(|e| e.to_string());
                 let mut run = shared.lock().unwrap();
@@ -304,35 +363,23 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(gpu: &Gpu, brush: &BrushViewer) -> Result<Self, Error> {
+    fn start(gpu: Arc<Gpu>, brush: &BrushViewer) -> Result<Self, Error> {
         let run = Run::start(TrainingConfig {
             sample: pensieve_brush::SYNTHETIC_SAMPLE,
             max_steps: 30_000,
             ..Default::default()
         })?;
         let shared = Arc::new(Mutex::new(run));
-        let bytes = u64::from(SIZE[0])
-            .checked_mul(u64::from(SIZE[1]))
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or("training preview size overflow")?;
-        let mut textures = gpu.ledger().reserve_kind(
-            pensieve_gpu::AllocationKind::Textures,
-            bytes
-                .checked_mul(3)
-                .ok_or("training texture size overflow")?,
-        )?;
-        let mut slot = || {
-            NativeImage::new_reserved(gpu, SIZE[0], SIZE[1], textures.split_off(bytes))
-                .map(|image| Arc::new(TrainingImage::new(image)))
-        };
-        let pool = [slot()?, slot()?, slot()?];
+        let initial = preview::policy(&gpu, SIZE, false).size;
+        let pool = preview::Pool::new(&gpu, initial)?;
         let worker = shared.clone();
         let owner = gpu.handles().clone();
         let brush = brush.clone();
+        let worker_gpu = gpu.clone();
         let thread = thread::Builder::new()
             .name("training".into())
             .spawn(move || {
-                if let Err(error) = produce(&worker, brush, owner, pool) {
+                if let Err(error) = produce(&worker, brush, owner, worker_gpu, pool) {
                     worker.lock().unwrap().fail(error.to_string());
                 }
             })?;
@@ -408,7 +455,7 @@ impl Workspace {
         &mut self,
         ui: &mut egui::Ui,
         state: &egui_wgpu::RenderState,
-        gpu: &Gpu,
+        gpu: Arc<Gpu>,
         brush: &BrushViewer,
         language: pensieve_ui::i18n::Language,
     ) -> Result<Option<(egui::Rect, egui::TextureId, Image)>, ()> {
@@ -507,7 +554,14 @@ impl Workspace {
             telemetry_curve(ui, &mut curve.lock().unwrap(), language);
         }
         if let Some(id) = session_id {
-            ui.label(format!("Training session {id} · read-only preview"));
+            ui.label(
+                pensieve_ui::i18n::format(
+                    "training.session_readonly",
+                    language,
+                    &[("id", &id.to_string())],
+                )
+                .unwrap(),
+            );
         }
         let area = ui.available_rect_before_wrap();
         if !area.is_positive() {
@@ -521,8 +575,12 @@ impl Workspace {
         if let Some(worker) = &self.worker {
             let view = self.controls.update(ui.ctx(), rect);
             let mut run = worker.shared.lock().unwrap();
-            if view != run.camera {
-                run.camera = view;
+            let viewport = [
+                rect.width().round().max(1.) as u32,
+                rect.height().round().max(1.) as u32,
+            ];
+            if view != run.camera || viewport != run.viewport {
+                run.set_camera(view, viewport);
                 if let Some(thread) = &worker.thread {
                     thread.thread().unpark();
                 }
@@ -586,7 +644,6 @@ mod tests {
         assert_eq!(run.frames.error(), Some("retry"));
         assert_eq!(run.scheduler.state().in_flight, None);
         run.control(Action::Pause).unwrap();
-        run.next_refresh = Instant::now();
         let retry = run.dispatch(true).unwrap();
         assert!(matches!(retry.work(), Work::Render { sequence: 2, .. }));
         let req = run
@@ -742,7 +799,7 @@ mod tests {
         use super::*;
         use pensieve_engine::ModelRevision;
         let mut run = Run::start(TrainingConfig {
-            max_steps: 5,
+            max_steps: 32,
             ..Default::default()
         })
         .unwrap();
@@ -755,42 +812,47 @@ mod tests {
             }),
             Duration::ZERO,
         );
-        for round in 1..=16 {
+        let mut cameras = 0;
+        let mut trains = 0;
+        let mut last_sequence = 0;
+        let session = run.scheduler.session().session_id();
+        while cameras < 16 {
             for _ in 0..4 {
                 run.camera.orbit(0.01, 0.);
             }
             let work = run.dispatch(true).unwrap();
-            assert_eq!(
-                *work.work(),
-                Work::Render {
-                    sequence: round,
-                    pose: run.camera
+            match work.work() {
+                Work::Render { sequence, pose } => {
+                    cameras += 1;
+                    assert!(*sequence > last_sequence);
+                    last_sequence = *sequence;
+                    assert_eq!(*pose, run.camera);
+                    assert_eq!(run.scheduler.state().in_flight, Some(Priority::Camera));
+                    assert!(run.scheduler.state().training);
+                    let request = run
+                        .frames
+                        .begin(session, *pose, run.sample.unwrap())
+                        .expect("validated sample should produce a frame request");
+                    run.complete_frame(&work, request, Err("camera probe".into()));
+                    assert_eq!(run.scheduler.state().in_flight, None);
                 }
-            );
-            assert_eq!(run.scheduler.state().in_flight, Some(Priority::Camera));
-            assert!(run.scheduler.state().training);
-            assert!(run.scheduler.complete(&work, true));
-            run.rendered = Some((run.camera, 1));
-            run.next_refresh = Instant::now() + INTERVAL;
-            println!(
-                "simulated boundary={round} camera={} step=1 training_pending=true",
-                round * 4
-            );
+                Work::Train => {
+                    trains += 1;
+                    let step = run.sample.map_or(1, |sample| sample.step + 1);
+                    run.complete_step(
+                        &work,
+                        Ok(StepOutcome {
+                            revision: Some(ModelRevision(step.into())),
+                            ..StepOutcome::empty()
+                        }),
+                        Duration::from_secs(step.into()),
+                    );
+                }
+                _ => panic!("unexpected scheduling work"),
+            }
+            assert!(cameras <= 16);
         }
-        for step in 2u32..=5 {
-            let work = run.dispatch(true).unwrap();
-            assert_eq!(*work.work(), Work::Train);
-            run.complete_step(
-                &work,
-                Ok(StepOutcome {
-                    revision: Some(ModelRevision(step.into())),
-                    ..StepOutcome::empty()
-                }),
-                Duration::from_secs(step.into()),
-            );
-        }
-        assert_eq!(run.state(), RunState::Completed);
-        assert_eq!(run.sample.unwrap().step, 5);
-        assert!(!run.scheduler.session().resources_held());
+        assert!(trains > 0, "camera stream starved training");
+        println!("camera_frames={cameras} training_steps={trains} fair_window=2");
     }
 }

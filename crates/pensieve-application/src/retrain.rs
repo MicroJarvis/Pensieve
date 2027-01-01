@@ -4,7 +4,7 @@ mod checkpoint;
 use crate::{
     TrainingConfig,
     delivery::{self, Error, Format},
-    editing::{EditFrame, EditKind, EditLease, EditScheduler, EditSnapshot},
+    editing::{EditError, EditFrame, EditKind, EditLease, EditScheduler, EditSnapshot},
     offline_eval::parameter_digest,
 };
 use pensieve_brush::{BrushViewer, FixedTrainer};
@@ -673,10 +673,16 @@ impl<'a> RunEdit<'a> {
     pub fn pause(&mut self) -> Result<crate::editing::PauseRequest, Error> {
         let request = self.scheduler.request_edit(EditKind::Select)?;
         if let Err(error) = self.scheduler.confirm_pause(request) {
+            if matches!(error, EditError::InFlight) {
+                return Ok(request);
+            }
             self.scheduler.cancel_request(request)?;
             return Err(error.into());
         }
         Ok(request)
+    }
+    pub fn poll_pause(&mut self, request: crate::editing::PauseRequest) -> Result<bool, Error> {
+        Ok(self.scheduler.poll_pause(request)?.is_some())
     }
     pub fn cancel_pause(&mut self, request: crate::editing::PauseRequest) -> Result<(), Error> {
         Ok(self.scheduler.cancel_request(request)?)

@@ -100,6 +100,16 @@ impl<T, W> TrainingScheduler<T, W> {
         })
     }
 
+    /// Admit observation without allowing queued Train, Edit, or Save work to
+    /// cross an active edit pause or lock boundary.
+    pub fn dispatch_camera_only(&mut self) -> Option<ScheduledWork<T>> {
+        let dispatch = self.scheduler.dispatch_camera_ticket()?;
+        Some(ScheduledWork {
+            dispatch,
+            training_task: None,
+        })
+    }
+
     pub fn complete(&mut self, work: &ScheduledWork<T>, success: bool) -> bool {
         self.complete_checked(work, success).unwrap_or(false)
     }

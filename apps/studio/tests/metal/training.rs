@@ -355,6 +355,9 @@ pub fn run() -> eframe::Result {
         "PASS live Metal sessions={session},{} ledger={initial}",
         next.session()
     );
+    drop(ui);
+    owner.wait(None).unwrap();
+    super::verify_zero_ledgers(&owner, "training");
     Ok(())
 }
 
