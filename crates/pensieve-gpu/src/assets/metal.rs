@@ -1,6 +1,6 @@
 //! One registered device per process. The fixture is one synthetic SH0 point.
 use super::*;
-use crate::{Budget, Source, label};
+use crate::{AllocationFault, AllocationKind, Budget, Source, label};
 use pensieve_scene::{LocalTransform, ObjectId};
 use std::{sync::mpsc, time::Duration};
 
@@ -261,6 +261,64 @@ fn shared_parameters_on_metal() {
     assert_eq!(handles.adapter().get_info().backend, wgpu::Backend::Metal);
     assert!(handles.current_allocated_size().is_some());
     let mut gpu = Gpu::register_with_budget(handles.clone(), Budget::Custom(4 * BYTES)).unwrap();
+    let faults = gpu.fault_scope();
+    let sorting_bytes = BYTES * 2;
+    faults.inject_next_fault(AllocationKind::Sorting, AllocationFault::Allocation);
+    let sorting = gpu.create_buffer_kind(
+        AllocationKind::Sorting,
+        &BufferDescriptor {
+            label: Some("viewport depth sorting keys"),
+            size: sorting_bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        },
+    );
+    assert!(matches!(
+        sorting,
+        Err(AllocationError::Injected(AllocationFault::Allocation))
+    ));
+
+    let densification_bytes = crate::GaussianLayout::estimate(1, 0).unwrap().total;
+    faults.inject_next_fault(AllocationKind::Densification, AllocationFault::DeviceLost);
+    let densification = gpu.create_buffer_kind(
+        AllocationKind::Densification,
+        &BufferDescriptor {
+            label: Some("densification replacement topology"),
+            size: densification_bytes,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        },
+    );
+    assert!(matches!(
+        densification,
+        Err(AllocationError::Injected(AllocationFault::DeviceLost))
+    ));
+
+    faults.inject_next_fault(AllocationKind::SaveStaging, AllocationFault::Allocation);
+    let staging = gpu.asset_store().begin(OTHER, 2, 1, 1);
+    assert!(matches!(
+        staging,
+        Err(AssetError::Allocation(AllocationError::Injected(
+            AllocationFault::Allocation
+        )))
+    ));
+
+    faults.inject_next_fault(AllocationKind::Textures, AllocationFault::DeviceLost);
+    let textures = gpu.create_target(7, 8);
+    assert!(matches!(
+        textures,
+        Err(AllocationError::Injected(AllocationFault::DeviceLost))
+    ));
+    assert_eq!(
+        (
+            gpu.ledger().snapshot().reserved,
+            gpu.ledger().snapshot().active,
+            gpu.asset_store().cpu_ledger().snapshot().reserved,
+            gpu.asset_store().cpu_ledger().snapshot().active,
+        ),
+        (0, 0, 0, 0)
+    );
+    drop(faults);
     let shader = handles
         .device()
         .create_shader_module(wgpu::ShaderModuleDescriptor {

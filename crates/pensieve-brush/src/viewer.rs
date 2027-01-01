@@ -221,8 +221,7 @@ impl BrushViewer {
                     let bytes = model.n as u64 * (11 + 3 * model.k as u64) * 4;
                     let charge = gpu
                         .ledger()
-                        .reserve_kind(pensieve_gpu::AllocationKind::Sorting, bytes * 2)?
-                        .commit();
+                        .reserve_kind(pensieve_gpu::AllocationKind::Sorting, bytes * 2)?;
                     let _order = store.cpu_ledger().reserve_kind(
                         pensieve_gpu::AllocationKind::Sorting,
                         model.n as u64 * 4 + if transformed { bytes } else { 0 },
@@ -237,6 +236,7 @@ impl BrushViewer {
                     };
                     let max = image.device().limits().max_storage_buffer_binding_size;
                     let preview = Model::new(&self.device, model.n, model.k, max)?;
+                    let charge = charge.commit_checked()?;
                     preview.finish(p)?;
                     let fields = [p.transforms(), p.sh(), p.opacity_logits()];
                     preview.write(
@@ -595,7 +595,7 @@ impl Model {
             (
                 create_tensor_from_slice(&ids, device, uint),
                 ids.len() as u32,
-                Some(charge.commit()),
+                Some(charge.commit_checked()?),
             )
         };
         self.project(

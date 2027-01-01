@@ -80,6 +80,18 @@ pub(super) fn advance(
     let (camera, img_packed) =
         synthetic::unpack(id, batch).map_err(|_| Rejection::Configuration)?;
     let model = fixed.trainer.model.clone();
+    // Admit the largest legal replacement before any staged trainer, step or
+    // trace allocation. The reservation is narrowed after the real event is
+    // known, and every failure before publication drops it without touching
+    // the resident trainer.
+    let reserved_points = model.num_splats() as u64 + u64::from(!replace);
+    let mut densification = fixed.reserve_densification(reserved_points).map_err(|e| {
+        if e == StepError::DeviceLost {
+            Rejection::DeviceLost
+        } else {
+            Rejection::Budget
+        }
+    })?;
     // Upstream requires a real differentiable pass to initialize visibility,
     // screen size and its private optimizer. Only this view drives the cap.
     let mut config = synthetic::config();
@@ -161,10 +173,26 @@ pub(super) fn advance(
         p.values = vec![0.; event.rows.len()];
     }
     state.model = observed.after().parameters.clone();
+    let degree = state.model.sh_count().isqrt().saturating_sub(1) as u32;
+    let bytes = GaussianLayout::estimate(event.rows.len() as u64, degree)
+        .ok_or(Rejection::Upload)?
+        .total;
+    let exact = densification
+        .try_split_off(bytes)
+        .map_err(|_| Rejection::Budget)?;
+    drop(densification);
     let mut replacement = viewer
         .restore_fixed(state, fixed.schedule)
         .map_err(|_| Rejection::Readback)?;
     replacement.trainer.bounds = fixed.trainer.bounds;
+    let densification = exact.commit_checked().map_err(|error| {
+        if error.is_device_lost() {
+            Rejection::DeviceLost
+        } else {
+            Rejection::Budget
+        }
+    })?;
     *fixed = replacement;
+    drop(densification);
     Ok((report, observed))
 }

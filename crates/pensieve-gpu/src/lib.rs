@@ -33,8 +33,10 @@ pub use color_select::{
 pub use layout::GaussianLayout;
 pub use ledger::{
     Allocation, AllocationBreakdown, AllocationKind, AllocationLedger, Budget, BudgetError,
-    OverBudget, Reservation, Snapshot,
+    OverBudget, Reservation, ReservationError, Snapshot,
 };
+#[cfg(any(test, feature = "fault-injection"))]
+pub use ledger::{AllocationFault, FaultScope};
 pub use managed::{AllocationError, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
 pub use opacity_select::{OpacityReplay, OpacitySelectError, OpacitySelectQuery, OpacitySelection};
 pub use scheduling::{Dispatch, DispatchToken, Priority, Scheduler, Work};
@@ -253,6 +255,7 @@ pub struct Gpu {
 }
 
 static OWNER: OnceLock<(Handles, AllocationLedger)> = OnceLock::new();
+static HOST_OWNER: OnceLock<AllocationLedger> = OnceLock::new();
 
 impl Gpu {
     pub fn register(handles: Handles) -> Result<Self, Rejection> {
@@ -277,13 +280,17 @@ impl Gpu {
             OWNER.get().unwrap().0.verify(&other)?;
             return Err(Rejection::AlreadyRegistered);
         }
+        let host = AllocationLedger::host(host_bytes);
+        HOST_OWNER
+            .set(host.clone())
+            .expect("host ledger must be registered with the GPU owner");
         let (owner, _) = OWNER.get().unwrap();
         owner.record("init registered GPU");
         eprintln!("adapter_info={:?}", owner.adapter().get_info());
         Ok(Self {
             handles: owner,
             assets: Default::default(),
-            host: AllocationLedger::host(host_bytes),
+            host,
             picking: OnceLock::new(),
             scene_pipeline: OnceLock::new(),
             rectangle: OnceLock::new(),
@@ -306,8 +313,17 @@ impl Gpu {
         Self::global_ledger().expect("registered GPU")
     }
 
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn fault_scope(&self) -> FaultScope {
+        self.ledger().fault_scope()
+    }
+
     pub fn global_ledger() -> Option<&'static AllocationLedger> {
         OWNER.get().map(|(_, ledger)| ledger)
+    }
+
+    pub fn global_cpu_ledger() -> Option<&'static AllocationLedger> {
+        HOST_OWNER.get()
     }
 
     pub fn handles(&self) -> &Handles {

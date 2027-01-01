@@ -20,6 +20,14 @@ fn error(e: StepError) -> Error {
     format!("fixed training: {e:?}").into()
 }
 
+fn densification_commit(error: pensieve_gpu::AllocationError) -> StepError {
+    if error.is_device_lost() {
+        StepError::DeviceLost
+    } else {
+        StepError::Budget
+    }
+}
+
 impl BrushViewer {
     pub fn fixed_trainer(
         &self,
@@ -139,6 +147,30 @@ impl FixedTrainer {
         }
     }
 
+    /// Admit the next model image before Burn creates replacement tensors. The
+    /// charge is transient because the resulting model owns its normal
+    /// parameter/gradient/optimizer charges after the update commits.
+    fn reserve_densification(&self, points: u64) -> Result<pensieve_gpu::Reservation, StepError> {
+        let degree = self
+            .trainer
+            .model
+            .sh_coeffs
+            .val()
+            .dims()
+            .get(1)
+            .copied()
+            .ok_or(StepError::InvalidModel)?
+            .isqrt()
+            .saturating_sub(1) as u32;
+        let bytes = GaussianLayout::estimate(points, degree)
+            .ok_or(StepError::InvalidModel)?
+            .total;
+        Gpu::global_ledger()
+            .ok_or(StepError::InvalidModel)?
+            .reserve_kind(pensieve_gpu::AllocationKind::Densification, bytes)
+            .map_err(|_| StepError::Budget)
+    }
+
     pub fn checkpoint(&self) -> Result<Checkpoint, StepError> {
         self.validate_layout()?;
         let t = &self.trainer;
@@ -229,6 +261,7 @@ impl FixedTrainer {
             return Err(StepError::InvalidModel);
         }
         let mut observed = None;
+        let densification = self.reserve_densification(n as u64)?;
         let (model, adam) = t.adam.update::<false>(
             t.model.clone(),
             grads,
@@ -237,6 +270,9 @@ impl FixedTrainer {
             step,
             capture.as_ref().map(|_| &mut observed),
         )?;
+        let densification = densification
+            .commit_checked()
+            .map_err(densification_commit)?;
         if let (Some(slot), Some(parameters), Some((gradients, sh_square))) =
             (capture, parameters, observed)
         {
@@ -261,6 +297,7 @@ impl FixedTrainer {
         self.trainer.adam = adam;
         self.stats_step = step;
         self.trainer.step = step;
+        drop(densification);
         Ok(StepReport {
             step,
             sample,

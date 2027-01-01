@@ -2,7 +2,7 @@
 //! mutations or filesystem calls on the dispatching thread.
 use pensieve_core::Cancellation;
 use pensieve_engine::PackedGaussians;
-use pensieve_gpu::{AssetPin, Holder, HostPoints};
+use pensieve_gpu::{Allocation, AllocationKind, AssetPin, Gpu, Holder, HostPoints};
 use pensieve_io::{
     ply_export::{self, PlyExportOptions},
     sog::{self, SogVersion, SogWriteOptions},
@@ -304,6 +304,7 @@ pub struct Progress {
 struct Shared {
     cancel: Cancellation,
     progress: Mutex<Progress>,
+    _staging: Option<Allocation>,
 }
 
 #[derive(Clone, Debug)]
@@ -486,6 +487,28 @@ impl Export {
         path: PathBuf,
         publication: Publication,
     ) -> Result<Self, Failure> {
+        let staging = Gpu::global_cpu_ledger()
+            .map(|ledger| {
+                let bytes = match format {
+                    Format::Ply(_) => {
+                        ply_export::estimated_bytes(source.model.len(), source.model.sh_count())
+                    }
+                    Format::Sog(version) => {
+                        version.estimated_bytes(source.model.len(), source.model.sh_count())
+                    }
+                };
+                ledger
+                    .reserve_kind(AllocationKind::SaveStaging, bytes)
+                    .map_err(|error| {
+                        Failure::Io(format!("Host SaveStaging budget exceeded: {error}"))
+                    })
+                    .and_then(|reservation| {
+                        reservation.commit_checked().map_err(|error| {
+                            Failure::Io(format!("Host SaveStaging allocation failed: {error}"))
+                        })
+                    })
+            })
+            .transpose()?;
         let shared = Arc::new(Shared {
             cancel: Cancellation::default(),
             progress: Mutex::new(Progress {
@@ -493,6 +516,7 @@ impl Export {
                 percent: 0,
                 result: None,
             }),
+            _staging: staging,
         });
         let worker = shared.clone();
         std::thread::Builder::new()

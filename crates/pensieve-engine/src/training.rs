@@ -35,6 +35,8 @@ pub struct StepReport {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StepError {
     Finished,
+    Budget,
+    DeviceLost,
     InvalidBatch,
     InvalidModel,
     MissingGradient,

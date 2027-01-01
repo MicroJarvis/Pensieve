@@ -95,6 +95,19 @@ impl AssetStore {
         if p.retiring { None } else { p.host.clone() }
     }
 
+    /// Drop detached, unpinned uploads before a background admission retry.
+    /// Scene-owned assets never set `detached`, and in-flight submissions keep
+    /// their storage alive through `pending`.
+    pub fn reclaim_for_admission(&self) -> usize {
+        let mut table = self.table.lock().unwrap();
+        let before = table.len();
+        table.retain(|_, p| {
+            let reclaim = p.detached && p.holders().total() == 0 && p.pending() == 0;
+            !reclaim
+        });
+        before - table.len()
+    }
+
     /// Admit one destination and one batch of transient queue writes together.
     pub fn begin(
         &self,
@@ -148,11 +161,24 @@ impl AssetStore {
         };
         let model = PackedGaussians::from_parts(0, k, empty(10)?, empty(3 * k)?, empty(1)?)
             .map_err(|_| AssetError::InvalidSize(size))?;
-        HOST_SOURCES.fetch_add(1, Ordering::Relaxed);
         let mut host = host;
         let order = host.split_off_kind(order_bytes, AllocationKind::Parameters);
         let scratch = Arc::new(reservation.split_off_kind(staging, AllocationKind::SaveStaging));
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Some(fault) = Gpu::global_ledger()
+            .expect("registered GPU")
+            .take_fault(AllocationKind::SaveStaging)
+        {
+            return Err(AssetError::Allocation(AllocationError::Injected(fault)));
+        }
         let buffer = if let Some(factory) = &self.factory {
+            #[cfg(any(test, feature = "fault-injection"))]
+            if let Some(fault) = Gpu::global_ledger()
+                .expect("registered GPU")
+                .take_fault(AllocationKind::Parameters)
+            {
+                return Err(AssetError::Allocation(AllocationError::Injected(fault)));
+            }
             Storage::Adapter {
                 data: factory(count, k)?,
                 bytes: size,
@@ -173,6 +199,7 @@ impl AssetStore {
                 .map_err(AssetError::Allocation)?,
             )
         };
+        HOST_SOURCES.fetch_add(1, Ordering::Relaxed);
         Ok(PendingUpload {
             store: self.clone(),
             buffer: Arc::new(buffer),
@@ -202,6 +229,10 @@ pub struct PendingUpload {
 }
 
 impl PendingUpload {
+    pub fn batch_size(&self) -> usize {
+        self.batch
+    }
+
     /// Each batch has at most one submission in flight. A failed wait leaves
     /// both charges with the actual completion, never with a timeout.
     pub fn write(

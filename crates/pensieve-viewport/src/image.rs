@@ -1,4 +1,6 @@
-use pensieve_gpu::{AllocationError, Gpu, Handles, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
+use pensieve_gpu::{
+    AllocationError, Gpu, Handles, Managed, Reservation, VIEWPORT_FORMAT, VIEWPORT_USAGE,
+};
 use wgpu::{Texture, TextureAspect, TextureView, TextureViewDescriptor, TextureViewDimension};
 
 /// A single full-size attachment and its one sampling view. Keep this owner
@@ -12,6 +14,18 @@ pub struct NativeImage {
 impl NativeImage {
     pub fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Self, AllocationError> {
         Ok(Self::from_target(gpu, gpu.create_target(width, height)?))
+    }
+
+    pub fn new_reserved(
+        gpu: &Gpu,
+        width: u32,
+        height: u32,
+        pending: Reservation,
+    ) -> Result<Self, AllocationError> {
+        Ok(Self::from_target(
+            gpu,
+            gpu.create_target_reserved(width, height, pending)?,
+        ))
     }
 
     pub fn export(gpu: &Gpu, width: u32, height: u32) -> Result<Self, AllocationError> {

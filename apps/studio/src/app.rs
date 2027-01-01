@@ -3739,8 +3739,15 @@ impl Studio {
                     return;
                 }
                 Err(e) => {
-                    ui.label(e.to_string());
-                    return;
+                    self.notice = Some(format!(
+                        "Viewport budget fallback: keeping the last valid frame at its previous resolution ({e})"
+                    ));
+                    if let Some(sample) = self.viewport.fallback(&request) {
+                        sample
+                    } else {
+                        ui.label(e.to_string());
+                        return;
+                    }
                 }
             };
             #[cfg(test)]
@@ -4452,6 +4459,10 @@ impl Viewport {
             .clone()
             .zip(self.shown_request.clone())
             .filter(|(_, shown_request)| *shown_request == request))
+    }
+
+    fn fallback(&self, _request: &ModelRequest) -> Option<Sample> {
+        self.shown.clone().zip(self.shown_request.clone())
     }
 }
 

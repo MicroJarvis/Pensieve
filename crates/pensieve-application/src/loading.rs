@@ -357,6 +357,34 @@ impl Job<'_> {
             })
     }
 
+    fn begin_upload(
+        &self,
+        count: usize,
+        k: usize,
+        batch: usize,
+    ) -> Result<PendingUpload, LoadError> {
+        let mut batch = batch.max(1);
+        let mut retried_after_single_reclaim = false;
+        loop {
+            match self.store.begin(self.id, count, k, batch) {
+                Ok(upload) => return Ok(upload),
+                Err(error @ AssetError::Allocation(AllocationError::Budget(_))) => {
+                    self.store.reclaim_for_admission();
+                    if batch == 1 {
+                        if retried_after_single_reclaim {
+                            return Err(error.into());
+                        }
+                        retried_after_single_reclaim = true;
+                    } else {
+                        batch = batch.div_ceil(2);
+                        retried_after_single_reclaim = false;
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     fn prepare(
         &self,
         path: PathBuf,
@@ -435,16 +463,15 @@ impl Job<'_> {
         drop(read_charge);
         self.state.check()?;
         self.state.progress.lock().unwrap().points = decoded.count;
-        let mut upload =
-            self.store
-                .begin(self.id, decoded.count, decoded.model.sh_count(), BATCH_ROWS)?;
+        let mut upload = self.begin_upload(decoded.count, decoded.model.sh_count(), BATCH_ROWS)?;
+        let upload_batch = upload.batch_size().max(1);
         let stride = (11 + 3 * decoded.model.sh_count()) as u64 * 4;
         self.state.progress.lock().unwrap().gpu_reserved =
-            decoded.count as u64 * stride + BATCH_ROWS.min(decoded.count) as u64 * stride;
+            decoded.count as u64 * stride + upload_batch.min(decoded.count) as u64 * stride;
         self.state.progress.lock().unwrap().stage = Stage::Uploading;
-        for first in (0..decoded.count).step_by(BATCH_ROWS) {
+        for first in (0..decoded.count).step_by(upload_batch) {
             self.state.check()?;
-            let end = (first + BATCH_ROWS).min(decoded.count);
+            let end = (first + upload_batch).min(decoded.count);
             let indexes: Vec<usize> = (first..end).collect();
             let rows = decoded
                 .model
@@ -500,9 +527,10 @@ impl Job<'_> {
             CHUNK as u64
                 + n.min(BATCH_ROWS as u64) * ((QUEUE as u64 + 1) * stride + 2 * 4 * (stride + 12)),
         )?;
-        let upload = self.store.begin(self.id, count, k, BATCH_ROWS)?;
+        let upload = self.begin_upload(count, k, BATCH_ROWS)?;
+        let upload_batch = upload.batch_size();
         self.state.progress.lock().unwrap().gpu_reserved =
-            n * stride + BATCH_ROWS.min(count) as u64 * stride;
+            n * stride + upload_batch.min(count) as u64 * stride;
         bytes
             .try_reserve_exact(length - bytes.len())
             .map_err(|e| LoadError::Read(e.to_string()))?;
@@ -564,18 +592,26 @@ impl Job<'_> {
             });
             // Move the receiver into the consumer. All early returns disconnect
             // a blocked send *before* scope joins the Rayon producer.
+            let upload_batch = upload.batch_size().max(1);
             for rows in rx {
                 self.state.check()?;
                 self.state.progress.lock().unwrap().stage = Stage::Uploading;
-                let mut observed = Ok(());
-                upload.write(&rows, || {
-                    self.state.progress.lock().unwrap().in_flight = true;
-                    observed = (self.observe)(Event::Submitted);
-                })?;
-                self.state.progress.lock().unwrap().in_flight = false;
-                observed?;
-                self.state.check()?;
-                self.state.progress.lock().unwrap().uploaded += rows.len();
+                for first in (0..rows.len()).step_by(upload_batch) {
+                    let end = (first + upload_batch).min(rows.len());
+                    let indexes: Vec<usize> = (first..end).collect();
+                    let batch = rows.gather(&indexes).map_err(|e| {
+                        LoadError::Upload(format!("PLY upload batch {first}..{end}: {e:?}"))
+                    })?;
+                    let mut observed = Ok(());
+                    upload.write(&batch, || {
+                        self.state.progress.lock().unwrap().in_flight = true;
+                        observed = (self.observe)(Event::Submitted);
+                    })?;
+                    self.state.progress.lock().unwrap().in_flight = false;
+                    observed?;
+                    self.state.check()?;
+                    self.state.progress.lock().unwrap().uploaded += batch.len();
+                }
             }
             producer
                 .join()

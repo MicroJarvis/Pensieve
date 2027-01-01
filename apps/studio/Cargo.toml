@@ -7,6 +7,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+fault-injection = [
+    "pensieve-application/fault-injection",
+    "pensieve-gpu/fault-injection",
+    "pensieve-viewport/fault-injection",
+]
+
 [dependencies]
 pensieve-cli = { path = "../cli" }
 pensieve-project = { path = "../../crates/pensieve-project" }
