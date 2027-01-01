@@ -11,6 +11,7 @@ use pensieve_editor::{
     document::{Document, Instance, Kind, Node, Scene},
 };
 use pensieve_engine::PackedGaussians;
+use pensieve_gpu::Gpu;
 use pensieve_scene::{AssetId, AssetPoints, DVec3, modifiers::*};
 use pensieve_ui::i18n::{self, Language};
 use pensieve_viewport::{
@@ -790,4 +791,11 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
         assert!(!desktop.has("Task failed"));
         assert!(desktop.native.app.phase2_error().is_none());
     });
+    let host = Gpu::global_cpu_ledger().unwrap().snapshot();
+    let gpu = Gpu::global_ledger().unwrap().snapshot();
+    assert_eq!(
+        (host.active, host.reserved, gpu.active, gpu.reserved),
+        (0, 0, 0, 0),
+        "Host/GPU four-ledger did not drain"
+    );
 }
