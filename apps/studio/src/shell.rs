@@ -924,6 +924,8 @@ impl Studio {
         self.toast = None;
         self.result = None;
         self.document = Default::default();
+        self.read_only_override = false;
+        self.last_dispatched_read_only = false;
         self.shell.clear_filter();
         self.shell.collapsed_groups.clear();
         self.shell.page = Page::Scene;
@@ -1578,6 +1580,27 @@ impl Studio {
                 }
                 if let Some(asset) = self.viewer.selected_asset() {
                     ui.strong(asset.name);
+                    if !asset.sources.is_empty() {
+                        let sources = asset
+                            .sources
+                            .iter()
+                            .map(|version| {
+                                format!(
+                                    "#{} v{}.{}",
+                                    version.asset.0, version.topology, version.data
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.monospace(
+                            i18n::format(
+                                "asset.lineage_sources",
+                                self.preferences.language,
+                                &[("sources", &sources)],
+                            )
+                            .unwrap(),
+                        );
+                    }
                     for (key, arg, value) in [
                         ("scene.points", "count", asset.points.to_string()),
                         (
@@ -1616,6 +1639,27 @@ impl Studio {
                         .find(|asset| asset.version == version)
                 {
                     ui.strong(asset.name);
+                    if !asset.sources.is_empty() {
+                        let sources = asset
+                            .sources
+                            .iter()
+                            .map(|version| {
+                                format!(
+                                    "#{} v{}.{}",
+                                    version.asset.0, version.topology, version.data
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.monospace(
+                            i18n::format(
+                                "asset.lineage_sources",
+                                self.preferences.language,
+                                &[("sources", &sources)],
+                            )
+                            .unwrap(),
+                        );
+                    }
                     for (key, arg, value) in [
                         ("scene.points", "count", asset.points.to_string()),
                         ("asset.sh", "count", asset.sh_degree.to_string()),

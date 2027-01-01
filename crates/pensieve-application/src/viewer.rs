@@ -72,6 +72,7 @@ pub struct AssetInfo<'a> {
     pub points: usize,
     pub sh_count: usize,
     pub bytes: u64,
+    pub sources: Vec<PointVersion>,
 }
 
 impl Viewer {
@@ -627,6 +628,14 @@ impl Viewer {
             points: points.parameters().len(),
             sh_count: points.parameters().sh_count(),
             bytes: self.gpu.asset_status(id).ok()?.bytes,
+            sources: self
+                .versions
+                .get(&id)
+                .map(|record| match &record.origin {
+                    Origin::Merge { sources } => sources.clone(),
+                    _ => record.parent_version.into_iter().collect(),
+                })
+                .unwrap_or_default(),
         })
     }
 

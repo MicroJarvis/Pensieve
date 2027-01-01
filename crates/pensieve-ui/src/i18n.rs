@@ -652,8 +652,18 @@ entries![
     ("asset.lineage", "血缘", "Lineage"),
     (
         "asset.lineage_hint",
-        "血缘树将在 G6 开放",
-        "The lineage tree will be available in G6."
+        "查看此版本的直接来源资产与版本血缘",
+        "Inspect the direct source assets and version lineage for this version."
+    ),
+    (
+        "asset.replace_cleared",
+        "替换完成：保留 {modifiers} 个全局修改器，清理 {cleared} 个局部修改器和 {selection} 个旧选区。新拓扑未迁移 StablePointId。",
+        "Replacement complete: kept {modifiers} global modifiers and cleared {cleared} local modifiers plus {selection} old selections. StablePointId values were not migrated to the new topology."
+    ),
+    (
+        "asset.lineage_sources",
+        "来源版本：{sources}",
+        "Source versions: {sources}"
     ),
     (
         "asset.metadata_hint",

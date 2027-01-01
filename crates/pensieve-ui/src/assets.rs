@@ -45,6 +45,14 @@ fn label(v: PointVersion) -> String {
     format!("#{} v{}.{}", v.asset.0, v.topology, v.data)
 }
 
+fn lineage_label(sources: &[PointVersion]) -> String {
+    sources
+        .iter()
+        .map(|version| label(*version))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn badge(state: AssetState) -> (&'static str, egui::Color32) {
     match state {
         AssetState::InUse => ("asset.in_use", theme::SUCCESS),
@@ -74,7 +82,9 @@ impl AssetPanel {
     ) -> Option<AssetAction> {
         let response = ui.add_enabled(disabled.is_none(), Button::new(title));
         if let Some(reason) = disabled {
-            response.on_disabled_hover_text(reason);
+            response
+                .on_disabled_hover_text(reason)
+                .on_hover_text(reason);
             return None;
         }
         if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
@@ -100,6 +110,7 @@ impl AssetPanel {
         let (status, color) = badge(card.state);
         let version = card.version;
         let details = label(version);
+        let sources = lineage_label(&card.sources);
         let tr = |key| i18n::text(key, language).unwrap();
         let title = prefixed_highlighted_job(
             ui,
@@ -120,6 +131,11 @@ impl AssetPanel {
             )
             .unwrap(),
         );
+        if !sources.is_empty() {
+            ui.monospace(
+                i18n::format("asset.lineage_sources", language, &[("sources", &sources)]).unwrap(),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 Label::new(prefixed_highlighted_job(
@@ -183,7 +199,7 @@ impl AssetPanel {
             let version = card.version;
             let details = label(version);
             let (status, _) = badge(card.state);
-            let lineage = card.parent.map(label).unwrap_or_default();
+            let lineage = lineage_label(&card.sources);
             if !query.trim().is_empty()
                 && ![&card.name, &details, &lineage, tr(status)]
                     .into_iter()
@@ -203,11 +219,11 @@ impl AssetPanel {
                 AssetState::Training => Some("asset.lock"),
                 _ => None,
             });
-            let replace_hint = unavailable.or(match target {
+            let replace_hint = match target {
                 None => Some("asset.need_instance"),
                 Some(t) if t.expected == version => Some("asset.same"),
-                _ => None,
-            });
+                Some(_) => unavailable,
+            };
             let card_id = (version.asset.0, version.topology, version.data);
             let frame = Frame::new()
                 .inner_margin(7)

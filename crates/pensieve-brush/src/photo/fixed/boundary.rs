@@ -134,10 +134,6 @@ impl<'a> StepBoundary<'a> {
     ) -> Result<Self, Rejection> {
         let info = gpu.handles().adapter().get_info();
         let t = source.trainer();
-        // A legacy partial checkpoint cannot supply the original sampler or bounds.
-        if t.step != 0 || t.adam.updates != 0 {
-            return Err(Rejection::OutOfSync);
-        }
         let (path, seed, split) = match &source {
             Source::Fixed(_, stream) => (
                 if cfg!(feature = "internal-training") {
@@ -190,13 +186,21 @@ impl<'a> StepBoundary<'a> {
         &self.contract
     }
 
+    /// Read-only access to the last committed trainer state. The boundary
+    /// remains the exclusive mutable owner, so callers cannot observe an
+    /// optimizer update between admission and commit.
+    pub fn preview_trainer(&self) -> Result<&PhotoTrainer, Rejection> {
+        self.ready()?;
+        Ok(self.source.trainer())
+    }
+
     fn consistent(&self) -> Result<(), Rejection> {
         let t = self.source.trainer();
         let step = t.step;
         if t.model.min_scale.is_some() || t.model.render_mip {
             return Err(Rejection::Filter);
         }
-        if t.adam.updates != step || self.report.map_or(0, |r| r.step) != step {
+        if t.adam.updates != step {
             return Err(Rejection::OutOfSync);
         }
         if let Source::Fixed(f, stream) = &self.source {
@@ -209,7 +213,9 @@ impl<'a> StepBoundary<'a> {
             }
         }
         if let Some(r) = self.report
-            && (r.sample != self.sample_at(step - 1)
+            && (step == 0
+                || r.step != step
+                || r.sample != self.sample_at(step - 1)
                 || self.contract.schedule.rates(step - 1) != Ok(r.rates))
         {
             return Err(Rejection::OutOfSync);
@@ -342,39 +348,128 @@ impl<'a> StepBoundary<'a> {
     /// alone would not submit pending moments and statistic reductions.
     pub fn flush(&mut self) -> Result<(), Rejection> {
         self.committed()?;
-        self.phase = Phase::Pending;
+        let previous = std::mem::replace(&mut self.phase, Phase::Pending);
+        let result = (|| {
+            let t = self.source.trainer();
+            let (Some(a), Some(b), Some(c)) = (&t.adam.transform, &t.adam.color, &t.adam.opacity)
+            else {
+                return Err(Rejection::OutOfSync);
+            };
+            let mut tensors = vec![
+                resolve_to_cube_float(t.model.transforms.val().inner()),
+                resolve_to_cube_float(t.model.sh_coeffs.val().inner()),
+                resolve_to_cube_float(t.model.raw_opacities.val().inner()),
+                resolve_to_cube_float(a.first.clone()),
+                resolve_to_cube_float(a.second.clone()),
+                resolve_to_cube_float(b.first.clone()),
+                resolve_to_cube_float(b.second.clone()),
+                resolve_to_cube_float(c.first.clone()),
+                resolve_to_cube_float(c.second.clone()),
+            ];
+            if let Source::Fixed(f, _) = &self.source {
+                tensors.extend(f.stats.clone().map(resolve_to_cube_float));
+            }
+            let client = t.device.client();
+            if tensors
+                .iter()
+                .any(|v| v.device != t.device || v.client.service_id() != client.service_id())
+            {
+                return Err(Rejection::Synchronization);
+            }
+            block_on(client.sync_buffers(tensors.iter().map(|v| &v.handle)))
+                .map_err(|_| Rejection::Synchronization)?;
+            self.owner
+                .wait(None)
+                .map_err(|_| Rejection::Synchronization)?;
+            Ok(())
+        })();
+        if result.is_ok() {
+            self.phase = Phase::Ready;
+        } else {
+            self.phase = previous;
+        }
+        result
+    }
+
+    /// Flush and capture a read-only lock while reserving transient staging
+    /// budget. A failed admission or readback drops the reservation and keeps
+    /// the live trainer at its last committed step.
+    pub fn lock_snapshot(&mut self) -> Result<Snapshot, Rejection> {
         let t = self.source.trainer();
-        let (Some(a), Some(b), Some(c)) = (&t.adam.transform, &t.adam.color, &t.adam.opacity)
-        else {
-            return Err(Rejection::OutOfSync);
+        let [n, k, channels] = t.model.sh_coeffs.val().dims();
+        if channels != 3 || t.model.transforms.val().dims() != [n, 10] {
+            return Err(Rejection::Dimensions);
+        }
+        let model_floats = 10usize
+            .checked_add(3usize.checked_mul(k).ok_or(Rejection::Dimensions)?)
+            .and_then(|v| v.checked_add(1))
+            .and_then(|v| n.checked_mul(v))
+            .ok_or(Rejection::Dimensions)?;
+        let transient_floats = 10usize
+            .checked_add(3usize.checked_mul(k).ok_or(Rejection::Dimensions)?)
+            .and_then(|v| v.checked_add(1 + 10 + 1 + 1))
+            .and_then(|v| n.checked_mul(v))
+            .ok_or(Rejection::Dimensions)?;
+        let floats = model_floats
+            .checked_add(transient_floats)
+            .ok_or(Rejection::Dimensions)?;
+        let bytes = u64::try_from(floats)
+            .ok()
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(Rejection::Dimensions)?;
+        let reservation = Gpu::global_ledger()
+            .ok_or(Rejection::Budget)?
+            .reserve_kind(AllocationKind::Editing, bytes)
+            .map_err(|_| Rejection::Budget)?;
+        self.flush()?;
+        let snapshot = self.capture();
+        drop(reservation);
+        snapshot
+    }
+
+    /// Recheck a snapshot against the still-paused live trainer. Contract
+    /// validation covers shape and policy, while this fence compares every
+    /// model and Adam plane bit-for-bit so a caller cannot resume from a
+    /// torn or stale lock payload.
+    pub fn verify_snapshot(&mut self, incoming: &Snapshot) -> Result<(), Rejection> {
+        self.ready()?;
+        self.contract.validate(incoming)?;
+        let current = self.capture()?;
+        let same_model = |a: &PackedGaussians, b: &PackedGaussians| {
+            a.len() == b.len()
+                && a.sh_count() == b.sh_count()
+                && a.transforms()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(b.transforms().iter().map(|v| v.to_bits()))
+                && a.sh()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(b.sh().iter().map(|v| v.to_bits()))
+                && a.opacity_logits()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(b.opacity_logits().iter().map(|v| v.to_bits()))
         };
-        let mut tensors = vec![
-            resolve_to_cube_float(t.model.transforms.val().inner()),
-            resolve_to_cube_float(t.model.sh_coeffs.val().inner()),
-            resolve_to_cube_float(t.model.raw_opacities.val().inner()),
-            resolve_to_cube_float(a.first.clone()),
-            resolve_to_cube_float(a.second.clone()),
-            resolve_to_cube_float(b.first.clone()),
-            resolve_to_cube_float(b.second.clone()),
-            resolve_to_cube_float(c.first.clone()),
-            resolve_to_cube_float(c.second.clone()),
-        ];
-        if let Source::Fixed(f, _) = &self.source {
-            tensors.extend(f.stats.clone().map(resolve_to_cube_float));
-        }
-        let client = t.device.client();
-        if tensors
-            .iter()
-            .any(|v| v.device != t.device || v.client.service_id() != client.service_id())
+        let same_manifest = current.manifest.version == incoming.manifest.version
+            && current.manifest.contract == incoming.manifest.contract
+            && current.manifest.fields == incoming.manifest.fields
+            && current.manifest.dtype == incoming.manifest.dtype
+            && current.manifest.step == incoming.manifest.step
+            && current.manifest.cursor == incoming.manifest.cursor
+            && current.manifest.adam_count == incoming.manifest.adam_count
+            && current.manifest.split_parent == incoming.manifest.split_parent
+            && current.manifest.topology == incoming.manifest.topology
+            && current.manifest.data == incoming.manifest.data
+            && current.manifest.ids == incoming.manifest.ids
+            && current.manifest.last_issued == incoming.manifest.last_issued;
+        if !same_manifest
+            || !same_model(&current.model, &incoming.model)
+            || current.adam != incoming.adam
+            || current.statistics != incoming.statistics
         {
-            return Err(Rejection::Synchronization);
+            return Err(Rejection::OutOfSync);
         }
-        block_on(client.sync_buffers(tensors.iter().map(|v| &v.handle)))
-            .map_err(|_| Rejection::Synchronization)?;
-        self.owner
-            .wait(None)
-            .map_err(|_| Rejection::Synchronization)?;
-        self.phase = Phase::Ready;
         Ok(())
     }
 

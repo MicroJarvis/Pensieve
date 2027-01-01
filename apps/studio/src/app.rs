@@ -272,7 +272,7 @@ pub(crate) fn launch<A: eframe::App + 'static>(
 type Renderer = Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>;
 type WorldBounds = ([f64; 3], [f64; 3]);
 
-use pensieve_editor::document::{Document, Instance, Kind, Node, Scene};
+use pensieve_editor::document::{Document, Instance, Kind, Node, ReplaceReport, Scene};
 use pensieve_project::{Project, ProjectError, Workflow};
 use pensieve_ui::chrome::ProjectStatus;
 use std::path::Path;
@@ -340,6 +340,7 @@ impl Mounted {
                     bytes: (p.len() * (11 + 3 * p.sh_count()) * 4) as u64,
                     state: AssetState::Metadata,
                     parent: None,
+                    sources: Vec::new(),
                     source: None,
                 })
             })
@@ -834,6 +835,8 @@ pub(crate) struct Studio {
     >,
     training: Option<training::Workspace>,
     pub(crate) input: Option<pensieve_studio::input::Dispatcher>,
+    read_only_override: bool,
+    last_dispatched_read_only: bool,
     pub(crate) exit_guard: pensieve_ui::exit::ExitGuard,
     close_approved: bool,
     save_in_flight: bool,
@@ -915,12 +918,13 @@ impl StudioDocument {
         &mut self,
         scene: Scene,
         points: impl IntoIterator<Item = Arc<pensieve_scene::AssetPoints>>,
-    ) -> Result<(), String> {
-        self.document
-            .sync_scene(scene, points)
+    ) -> Result<ReplaceReport, String> {
+        let report = self
+            .document
+            .sync_scene_report(scene, points)
             .map_err(|error| error.to_string())?;
         self.refresh_history_bytes();
-        Ok(())
+        Ok(report)
     }
 
     fn history_bytes(&self) -> usize {
@@ -1016,6 +1020,8 @@ impl Studio {
             evaluated_instances: Default::default(),
             training: None,
             input: None,
+            read_only_override: false,
+            last_dispatched_read_only: false,
             exit_guard: Default::default(),
             close_approved: false,
             save_in_flight: false,
@@ -1174,7 +1180,24 @@ impl Studio {
             .editor_document
             .as_mut()
             .ok_or("Studio document is unavailable")?;
-        bridge.sync_viewer(scene, points)?;
+        let replacement = bridge.sync_viewer(scene, points)?;
+        if replacement.cleared_modifiers > 0 || replacement.cleared_selection > 0 {
+            self.notice = Some(
+                pensieve_ui::i18n::format(
+                    "asset.replace_cleared",
+                    self.preferences.language,
+                    &[
+                        (
+                            "modifiers",
+                            &replacement.preserved_global_modifiers.to_string(),
+                        ),
+                        ("cleared", &replacement.cleared_modifiers.to_string()),
+                        ("selection", &replacement.cleared_selection.to_string()),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
         let evaluated = bridge
             .document
             .evaluate_instances(nodes.iter().map(|node| node.0))
@@ -1377,10 +1400,10 @@ impl Studio {
     }
 
     fn asset_blocked(&self) -> Option<&'static str> {
-        if self.scene_read_only() {
-            Some("project.readonly_hint")
-        } else if self.viewer.training_unlocked() {
+        if self.viewer.training_unlocked() {
             Some("asset.lock")
+        } else if self.scene_read_only() {
+            Some("project.readonly_hint")
         } else if self.document.saving.is_some() {
             Some("project.busy")
         } else if self.shell.busy || self.dialog_active || !self.pending.is_empty() {
@@ -2831,7 +2854,7 @@ impl eframe::App for Studio {
         }
         let document = self.has_document();
         let populated = self.populated();
-        let read_only = self.scene_read_only();
+        let base_read_only = self.base_scene_read_only();
         let fit_bounds = self.focus_bounds(None);
         let work_panel_active = self.active_work_panel();
         if let Some(dispatch) = &mut self.input {
@@ -2856,7 +2879,12 @@ impl eframe::App for Studio {
                 );
                 dispatch.context.project = document;
                 dispatch.context.assets = populated;
+                if dispatch.context.read_only != self.last_dispatched_read_only {
+                    self.read_only_override = dispatch.context.read_only;
+                }
+                let read_only = base_read_only || self.read_only_override;
                 dispatch.context.read_only = read_only;
+                self.last_dispatched_read_only = read_only;
                 dispatch.context.busy |= self.document.saving.is_some();
                 dispatch.context.selected_nodes = self.targets.selected().len();
                 let search_id = egui::Id::new("studio.filter");
@@ -4058,15 +4086,22 @@ impl Studio {
         self.shell.rename.as_ref().map(|(_, name)| name.as_str())
     }
 
-    fn scene_read_only(&self) -> bool {
+    fn base_scene_read_only(&self) -> bool {
         self.document.mounted.as_ref().is_some_and(|m| m.reader)
-            || self.input.as_ref().is_some_and(|d| d.context.read_only)
             || self.viewer.training_unlocked()
             || self
                 .project
                 .as_ref()
                 .and_then(|project| project.report())
                 .is_some_and(|report| report.read_only())
+    }
+
+    fn scene_read_only(&self) -> bool {
+        let explicit = self.input.as_ref().and_then(|dispatch| {
+            (dispatch.context.read_only != self.last_dispatched_read_only)
+                .then_some(dispatch.context.read_only)
+        });
+        self.base_scene_read_only() || explicit.unwrap_or(self.read_only_override)
     }
 
     fn scene_error(&mut self, error: scene_bridge::SceneBridgeError) {

@@ -12,7 +12,7 @@ use burn::{
 };
 use glam::{DVec3, Vec3};
 use pensieve_engine::{LearningRates, ModelRevision, PackedGaussians, StepMetrics};
-use pensieve_gpu::{Allocation, GaussianLayout, Gpu, Handles};
+use pensieve_gpu::{Allocation, AllocationKind, GaussianLayout, Gpu, Handles};
 use pensieve_io::dataset::View;
 use pensieve_viewport::{NativeImage, live::Request};
 use pollster::block_on;
