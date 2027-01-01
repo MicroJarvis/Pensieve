@@ -11,7 +11,7 @@ pub use color::ColorCorrection;
 pub use crop::{CropKeep, CropShape, CropVolume};
 pub use opacity::OpacityAdjustment;
 pub use outlier::OutlierQuery;
-pub use transform::Transform;
+pub use transform::{Transform, rotate_sh_coefficients, transform_matrix_preview};
 
 use crate::{AssetPoints, EvaluatedScene, Mask, PointSnapshot, PointVersion, StablePointId};
 use glam::DVec3;

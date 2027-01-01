@@ -2,7 +2,7 @@
 //! when confirmed. Training results already carry their own version.
 use super::{NodeKind, Studio, egui};
 use pensieve_application::{
-    export::{self, Export, Failure, Source},
+    export::{self, DestinationIdentity, Export, Failure, Source},
     viewer::PointVersion,
 };
 use pensieve_io::{ply_export, sog::SogVersion};
@@ -13,19 +13,25 @@ use std::{fs, io::ErrorKind, path::Path};
 #[derive(Default)]
 pub(super) struct ScopeInfo {
     pub sources: Sources,
-    scene: Vec<PointVersion>,
-    selected: Vec<PointVersion>,
+    scene: Vec<InstanceRef>,
+    current: Vec<InstanceRef>,
+    selected: Vec<InstanceRef>,
+}
+
+#[derive(Clone, Copy)]
+struct InstanceRef {
+    node: pensieve_application::viewer::SceneNodeId,
+    version: PointVersion,
+    points: usize,
+    sh_count: usize,
 }
 
 impl ScopeInfo {
-    pub(super) fn single(&self, scope: Scope) -> Option<PointVersion> {
-        let instances = match scope {
+    fn instances(&self, scope: Scope) -> &[InstanceRef] {
+        match scope {
             Scope::Scene => &self.scene,
+            Scope::Current => &self.current,
             Scope::Selected => &self.selected,
-        };
-        match instances.as_slice() {
-            [version] => Some(*version),
-            _ => None,
         }
     }
 }
@@ -38,6 +44,7 @@ impl Studio {
     pub(super) fn export_scope(&self) -> ScopeInfo {
         let mut info = ScopeInfo::default();
         let mut selected_group = None;
+        let current = self.targets.active();
         // Depth-first rows count each instance once, including two instances
         // of the same asset. Selecting a group and its child never doubles it.
         for row in self.viewer.rows() {
@@ -51,6 +58,9 @@ impl Studio {
             let NodeKind::Instance(asset) = row.node.kind else {
                 continue;
             };
+            if !row.effective {
+                continue;
+            }
             let Some(record) = self.viewer.versions().get(&asset) else {
                 continue;
             };
@@ -58,15 +68,25 @@ impl Studio {
                 continue;
             };
             let params = host.points().parameters();
+            let instance = InstanceRef {
+                node: row.id,
+                version: record.version,
+                points: params.len(),
+                sh_count: params.sh_count(),
+            };
             let include = |stats: &mut Stats| {
-                stats.points = stats.points.saturating_add(params.len());
-                stats.sh_count = stats.sh_count.max(params.sh_count());
+                stats.points = stats.points.saturating_add(instance.points);
+                stats.sh_count = stats.sh_count.max(instance.sh_count);
             };
             include(&mut info.sources.scene);
-            info.scene.push(record.version);
+            info.scene.push(instance);
+            if current == Some(row.id) {
+                include(&mut info.sources.current);
+                info.current.push(instance);
+            }
             if selected || selected_group.is_some() {
                 include(&mut info.sources.selected);
-                info.selected.push(record.version);
+                info.selected.push(instance);
             }
         }
         info
@@ -89,44 +109,124 @@ impl Studio {
             axis: "-Y".into(),
             ..Default::default()
         };
-        self.start_export(version, draft, ctx);
+        if self.export_active() {
+            return;
+        }
+        let path = Path::new(&draft.path);
+        let host = match self.viewer.resolve(version) {
+            Ok(host) => host,
+            Err(_) => {
+                self.notice = Some(self.tr("export.unavailable").into());
+                return;
+            }
+        };
+        let source = match Source::published(&host, version) {
+            Ok(source) => source,
+            Err(_) => {
+                self.notice = Some(self.tr("export.unavailable").into());
+                return;
+            }
+        };
+        match DestinationIdentity::capture(path) {
+            Ok(DestinationIdentity::Missing) => {
+                self.start_export_source(version, draft, source, None, ctx)
+            }
+            Ok(identity) => {
+                self.overwrite = Some(super::PendingExport {
+                    version,
+                    draft,
+                    source,
+                    identity,
+                });
+                ctx.request_repaint();
+            }
+            Err(Failure::TargetSymlink) => {
+                self.notice = Some(self.tr("export.target_symlink").into());
+            }
+            Err(_) => {
+                self.notice = Some(self.tr("export.unavailable").into());
+            }
+        }
     }
 
-    pub(super) fn start_export(
+    pub(super) fn capture_export(
+        &self,
+        scope: &ScopeInfo,
+        selected: Scope,
+    ) -> Result<(PointVersion, Source), Failure> {
+        let instances = scope.instances(selected);
+        let first = instances.first().ok_or(Failure::Empty)?;
+        let mut frozen = Vec::with_capacity(instances.len());
+        for instance in instances {
+            let host = self
+                .viewer
+                .resolve(instance.version)
+                .map_err(|_| Failure::Source)?;
+            let state = self
+                .viewer
+                .project()
+                .and_then(|project| project.instance(instance.node).ok())
+                .copied()
+                .ok_or(Failure::Source)?;
+            let world = self
+                .viewer
+                .world_matrix(instance.node)
+                .ok_or(Failure::Source)?;
+            frozen.push(Source::published(&host, instance.version)?.instance(
+                world,
+                state.tint,
+                state.opacity,
+            ));
+        }
+        Ok((first.version, Source::compose(frozen)?))
+    }
+
+    pub(super) fn start_export_source(
         &mut self,
         version: PointVersion,
         draft: Draft,
+        source: Source,
+        identity: Option<DestinationIdentity>,
         ctx: &egui::Context,
     ) {
         if self.export_active() {
             return;
         }
-        let request = || {
-            let host = self.viewer.resolve(version).map_err(|_| Failure::Source)?;
-            let source = Source::published(&host, version)?;
-            let format = match draft.format {
-                Format::Ply => export::Format::Ply(ply_export::PlyExportOptions {
-                    units_per_meter: draft
-                        .units
-                        .trim()
-                        .parse()
-                        .map_err(|_| Failure::Encode("units".into()))?,
-                    up_axis: match draft.axis.as_str() {
-                        "+Y" => ply_export::UpAxis::Y,
-                        "-Y" => ply_export::UpAxis::NegY,
-                        "+Z" => ply_export::UpAxis::Z,
-                        _ => return Err(Failure::Encode("axis".into())),
-                    },
-                    ..Default::default()
-                }),
-                Format::SogV2 => export::Format::Sog(SogVersion::V2),
-                Format::SogV3 => export::Format::Sog(SogVersion::V3),
-            };
-            Export::start(source, format, draft.path.clone().into())
-        };
-        let task = request();
+        let task = self.export_task(source, &draft, identity);
         self.enqueue_export(version, draft, task);
         ctx.request_repaint();
+    }
+
+    fn export_task(
+        &self,
+        source: Source,
+        draft: &Draft,
+        identity: Option<DestinationIdentity>,
+    ) -> Result<Export, Failure> {
+        let format = match draft.format {
+            Format::Ply => export::Format::Ply(ply_export::PlyExportOptions {
+                units_per_meter: draft
+                    .units
+                    .trim()
+                    .parse()
+                    .map_err(|_| Failure::Encode("units".into()))?,
+                up_axis: match draft.axis.as_str() {
+                    "+Y" => ply_export::UpAxis::Y,
+                    "-Y" => ply_export::UpAxis::NegY,
+                    "+Z" => ply_export::UpAxis::Z,
+                    _ => return Err(Failure::Encode("axis".into())),
+                },
+                ..Default::default()
+            }),
+            Format::SogV2 => export::Format::Sog(SogVersion::V2),
+            Format::SogV3 => export::Format::Sog(SogVersion::V3),
+        };
+        match identity {
+            Some(identity) => {
+                Export::start_overwrite(source, format, draft.path.clone().into(), identity)
+            }
+            None => Export::start(source, format, draft.path.clone().into()),
+        }
     }
 }
 

@@ -27,6 +27,7 @@ impl Format {
 pub enum Scope {
     #[default]
     Scene,
+    Current,
     Selected,
 }
 
@@ -40,6 +41,7 @@ pub struct Stats {
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Sources {
     pub scene: Stats,
+    pub current: Stats,
     pub selected: Stats,
 }
 
@@ -73,6 +75,7 @@ impl Draft {
     pub fn output(&self, sources: Sources) -> Stats {
         match self.scope {
             Scope::Scene => sources.scene,
+            Scope::Current => sources.current,
             Scope::Selected => sources.selected,
         }
     }
@@ -97,10 +100,10 @@ impl Draft {
     pub fn preflight(&self, sources: Sources) -> Preflight {
         let mut check = Preflight::default();
         if self.output(sources).points == 0 {
-            check.errors.push(if self.scope == Scope::Selected {
-                "export.no_selection"
-            } else {
-                "export.zero"
+            check.errors.push(match self.scope {
+                Scope::Selected => "export.no_selection",
+                Scope::Current => "export.no_current",
+                Scope::Scene => "export.zero",
             });
         }
         if self.format == Format::Ply {
@@ -150,7 +153,6 @@ pub fn wizard(
     language: Language,
     draft: &mut Draft,
     sources: Sources,
-    single: impl Fn(Scope) -> bool,
     inspect: impl FnOnce(&Draft, Sources) -> Preflight,
 ) -> Option<Action> {
     let tr = |key: &str| i18n::text(key, language).unwrap();
@@ -223,6 +225,20 @@ pub fn wizard(
                 let right = &mut columns[1];
                 right.strong(tr("export.scope"));
                 right.radio_value(&mut draft.scope, Scope::Scene, tr("export.scene"));
+                let current = sources.current.points > 0;
+                if right
+                    .add_enabled(
+                        current,
+                        egui::RadioButton::new(draft.scope == Scope::Current, tr("export.current")),
+                    )
+                    .on_disabled_hover_text(tr("export.no_current"))
+                    .clicked()
+                {
+                    draft.scope = Scope::Current;
+                }
+                if !current {
+                    right.weak(tr("export.no_current"));
+                }
                 let available = sources.selected.points > 0;
                 if right
                     .add_enabled(
@@ -290,16 +306,11 @@ pub fn wizard(
                 tr("export.contract_notice"),
             );
         });
-    let publish = single(draft.scope);
-    ui.weak(tr(if publish {
-        "export.no_replace"
-    } else {
-        "export.draft_only"
-    }));
+    ui.weak(tr("export.snapshot"));
     ui.horizontal(|ui| {
         let confirm = ui.add_enabled(
             errors.is_empty(),
-            Button::new(tr(if publish && errors.is_empty() {
+            Button::new(tr(if errors.is_empty() {
                 "export.publish"
             } else {
                 "export.start"

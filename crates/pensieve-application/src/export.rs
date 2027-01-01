@@ -7,12 +7,13 @@ use pensieve_io::{
     ply_export::{self, PlyExportOptions},
     sog::{self, SogVersion, SogWriteOptions},
 };
-use pensieve_scene::{AssetPoints, PointVersion};
+use pensieve_scene::{AssetPoints, InstanceState, Mat4, PointVersion, modifiers};
 use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::UNIX_EPOCH,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -26,7 +27,7 @@ pub enum Format {
 pub struct Source {
     version: PointVersion,
     model: PackedGaussians,
-    pin: Option<AssetPin>,
+    pins: Vec<AssetPin>,
 }
 
 impl Source {
@@ -37,15 +38,105 @@ impl Source {
         Ok(Self {
             version,
             model: points.parameters().clone(),
-            pin: None,
+            pins: Vec::new(),
         })
     }
 
     pub fn published(host: &HostPoints, version: PointVersion) -> Result<Self, Failure> {
         let mut source = Self::capture(host.points(), version)?;
-        source.pin = Some(host.pin(Holder::Snapshot).map_err(|_| Failure::Source)?);
+        source
+            .pins
+            .push(host.pin(Holder::Snapshot).map_err(|_| Failure::Source)?);
         Ok(source)
     }
+
+    /// Freeze one instance's source and complete world transform. The source
+    /// model remains copy-on-write and the residency pin is carried into the
+    /// asynchronous export worker.
+    pub fn instance(self, world: Mat4, tint: [u8; 3], opacity: u8) -> InstanceSource {
+        InstanceSource {
+            source: self,
+            world,
+            tint,
+            opacity,
+        }
+    }
+
+    /// Compose frozen instances without touching their source assets. Every
+    /// instance gets its own world transform before rows are appended, and SH
+    /// degree promotion is done once for the output model.
+    pub fn compose(instances: Vec<InstanceSource>) -> Result<Self, Failure> {
+        if instances.is_empty() {
+            return Err(Failure::Empty);
+        }
+        let version = instances[0].source.version;
+        let sh_count = instances
+            .iter()
+            .map(|item| item.source.model.sh_count())
+            .max()
+            .ok_or(Failure::Empty)?;
+        let mut output: Option<PackedGaussians> = None;
+        let mut pins = Vec::new();
+        for instance in instances {
+            if instance.source.model.is_empty() {
+                continue;
+            }
+            let mut model = instance.source.model.clone();
+            modifiers::transform_matrix_preview(instance.world, &mut model)
+                .map_err(|error| Failure::Encode(error.to_string()))?;
+            let state = InstanceState {
+                tint: instance.tint,
+                opacity: instance.opacity,
+                ..Default::default()
+            };
+            if state.tint != [255; 3] || state.opacity != 255 {
+                state
+                    .bake_instance(&mut model)
+                    .map_err(|error| Failure::Encode(error.to_string()))?;
+            }
+            if model.sh_count() != sh_count {
+                model = promote(model, sh_count)?;
+            }
+            if let Some(target) = &mut output {
+                target
+                    .append(&model)
+                    .map_err(|error| Failure::Encode(format!("append failed: {error:?}")))?;
+            } else {
+                output = Some(model);
+            }
+            pins.extend(instance.source.pins);
+        }
+        let model = output.ok_or(Failure::Empty)?;
+        Ok(Self {
+            version,
+            model,
+            pins,
+        })
+    }
+}
+
+pub struct InstanceSource {
+    source: Source,
+    world: Mat4,
+    tint: [u8; 3],
+    opacity: u8,
+}
+
+fn promote(model: PackedGaussians, sh_count: usize) -> Result<PackedGaussians, Failure> {
+    if model.sh_count() == sh_count {
+        return Ok(model);
+    }
+    let mut sh = vec![0.; model.len() * sh_count * 3];
+    for (source, target) in model
+        .sh()
+        .chunks_exact(model.sh_count() * 3)
+        .zip(sh.chunks_exact_mut(sh_count * 3))
+    {
+        target[..source.len()].copy_from_slice(source);
+    }
+    let (transforms, _, opacity) = model.into_parts();
+    PackedGaussians::from_parts(opacity.len(), sh_count, transforms, sh, opacity)
+        .map_err(|error| Failure::Encode(format!("SH promotion failed: {error:?}")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,12 +151,137 @@ pub enum Stage {
 pub enum Failure {
     Cancelled,
     Source,
+    Empty,
     Extension,
     Exists,
+    TargetChanged,
+    TargetSymlink,
+    TargetAppeared,
+    AtomicUnsupported,
     V2Sh4,
     Encode(String),
     Io(String),
     Worker,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DestinationIdentity {
+    Missing,
+    File {
+        device: u64,
+        inode: u64,
+        modified_ns: u128,
+        size: u64,
+    },
+}
+
+impl DestinationIdentity {
+    pub fn capture(path: &Path) -> Result<Self, Failure> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(error) => return Err(Failure::Io(error.to_string())),
+        };
+        if metadata.file_type().is_symlink() {
+            return Err(Failure::TargetSymlink);
+        }
+        if !metadata.is_file() {
+            return Err(Failure::TargetChanged);
+        }
+        Ok(Self::File {
+            device: device_id(&metadata),
+            inode: inode_id(&metadata),
+            modified_ns: modified_ns(&metadata),
+            size: metadata.len(),
+        })
+    }
+
+    fn matches(&self, path: &Path) -> Result<(), Failure> {
+        let current = Self::capture(path)?;
+        match (self, current) {
+            (Self::Missing, Self::Missing) => Ok(()),
+            (Self::Missing, Self::File { .. }) => Err(Failure::TargetAppeared),
+            (
+                Self::File {
+                    device,
+                    inode,
+                    modified_ns,
+                    size,
+                },
+                Self::File {
+                    device: current_device,
+                    inode: current_inode,
+                    modified_ns: current_modified,
+                    size: current_size,
+                },
+            ) if (*device, *inode, *modified_ns, *size)
+                == (
+                    current_device,
+                    current_inode,
+                    current_modified,
+                    current_size,
+                ) =>
+            {
+                Ok(())
+            }
+            (Self::File { .. }, Self::Missing) => Err(Failure::TargetChanged),
+            (Self::File { .. }, Self::File { .. }) => Err(Failure::TargetChanged),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Missing => "missing".into(),
+            Self::File {
+                device,
+                inode,
+                modified_ns,
+                size,
+            } => format!("dev={device} ino={inode} mtime_ns={modified_ns} size={size}"),
+        }
+    }
+}
+
+fn modified_ns(metadata: &fs::Metadata) -> u128 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos())
+}
+
+#[cfg(unix)]
+fn device_id(metadata: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.dev()
+}
+
+#[cfg(unix)]
+fn inode_id(metadata: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    metadata.ino()
+}
+
+#[cfg(windows)]
+fn device_id(metadata: &fs::Metadata) -> u64 {
+    use std::os::windows::fs::MetadataExt;
+    metadata.volume_serial_number().unwrap_or_default() as u64
+}
+
+#[cfg(windows)]
+fn inode_id(metadata: &fs::Metadata) -> u64 {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_index().unwrap_or_default()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn device_id(_: &fs::Metadata) -> u64 {
+    0
+}
+
+#[cfg(not(any(unix, windows)))]
+fn inode_id(_: &fs::Metadata) -> u64 {
+    0
 }
 
 impl From<io::Error> for Failure {
@@ -90,6 +306,12 @@ struct Shared {
     progress: Mutex<Progress>,
 }
 
+#[derive(Clone, Debug)]
+enum Publication {
+    NoReplace,
+    Replace(DestinationIdentity),
+}
+
 /// Lock only for small state transitions, never across encoding, IO or drop
 /// of the pinned source. Claiming Publishing closes the cancellation window.
 impl Shared {
@@ -105,7 +327,13 @@ impl Shared {
         self.cancel.check().map_err(|_| Failure::Cancelled)
     }
 
-    fn run(&self, source: &Source, format: Format, path: &Path) -> Result<(), Failure> {
+    fn run(
+        &self,
+        source: &Source,
+        format: Format,
+        path: &Path,
+        publication: &Publication,
+    ) -> Result<(), Failure> {
         self.check()?;
         let model = &source.model;
         let extension = match format {
@@ -126,11 +354,13 @@ impl Shared {
         {
             return Err(Failure::Extension);
         }
-        // Fast rejection is advisory. Publication itself is always no-replace.
-        match fs::symlink_metadata(path) {
-            Ok(_) => return Err(Failure::Exists),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+        match publication {
+            Publication::NoReplace => match fs::symlink_metadata(path) {
+                Ok(_) => return Err(Failure::Exists),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            },
+            Publication::Replace(identity) => identity.matches(path)?,
         }
         let parent = path
             .parent()
@@ -157,8 +387,32 @@ impl Shared {
         encoded?;
         self.update(Stage::Publishing, 99);
         self.check()?;
-        crate::pipeline::publish_export(temp.into_temp_path(), path)
-            .map_err(|e| Failure::from(e.error))
+        let temp = temp.into_temp_path();
+        match publication {
+            Publication::NoReplace => {
+                crate::pipeline::publish_export(temp, path).map_err(|e| Failure::from(e.error))
+            }
+            Publication::Replace(identity) => {
+                identity.matches(path)?;
+                if !cfg!(any(unix, windows)) {
+                    return Err(Failure::AtomicUnsupported);
+                }
+                let temporary = temp.to_path_buf();
+                match fs::rename(&temporary, path) {
+                    Ok(()) => {
+                        let _ = temp.keep();
+                        Ok(())
+                    }
+                    Err(error) if cfg!(windows) && error.kind() == io::ErrorKind::AlreadyExists => {
+                        Err(Failure::AtomicUnsupported)
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                        Err(Failure::AtomicUnsupported)
+                    }
+                    Err(error) => Err(Failure::Io(error.to_string())),
+                }
+            }
+        }
     }
 
     fn encode(
@@ -214,6 +468,24 @@ pub struct Export(Arc<Shared>);
 
 impl Export {
     pub fn start(source: Source, format: Format, path: PathBuf) -> Result<Self, Failure> {
+        Self::start_with_publication(source, format, path, Publication::NoReplace)
+    }
+
+    pub fn start_overwrite(
+        source: Source,
+        format: Format,
+        path: PathBuf,
+        identity: DestinationIdentity,
+    ) -> Result<Self, Failure> {
+        Self::start_with_publication(source, format, path, Publication::Replace(identity))
+    }
+
+    fn start_with_publication(
+        source: Source,
+        format: Format,
+        path: PathBuf,
+        publication: Publication,
+    ) -> Result<Self, Failure> {
         let shared = Arc::new(Shared {
             cancel: Cancellation::default(),
             progress: Mutex::new(Progress {
@@ -227,7 +499,7 @@ impl Export {
             .name("asset-export".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    worker.run(&source, format, &path)
+                    worker.run(&source, format, &path, &publication)
                 }))
                 .unwrap_or(Err(Failure::Worker));
                 drop(source);
@@ -262,5 +534,152 @@ impl Export {
 impl Drop for Export {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pensieve_engine::PackedGaussians;
+    use pensieve_scene::{AssetId, AssetPoints};
+    use std::{fs, path::Path, time::Duration};
+
+    fn source() -> AssetPoints {
+        AssetPoints::fresh(
+            AssetId(901),
+            PackedGaussians::from_parts(
+                1,
+                4,
+                vec![1., 2., 3., 1., 0., 0., 0., 0., 0., 0.],
+                (0..12).map(|value| value as f32 * 0.1).collect(),
+                vec![0.],
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn wait(export: &Export) -> Result<(), Failure> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(result) = export.progress().result {
+                return result;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn overwrite_requires_the_confirmed_identity_and_preserves_external_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.sog");
+        fs::write(&path, b"old-bytes").unwrap();
+        let asset = source();
+        let identity = DestinationIdentity::capture(&path).unwrap();
+        fs::write(&path, b"external-change").unwrap();
+        let export = Export::start_overwrite(
+            Source::capture(&asset, asset.version()).unwrap(),
+            Format::Sog(SogVersion::V3),
+            path.clone(),
+            identity,
+        )
+        .unwrap();
+        assert_eq!(wait(&export), Err(Failure::TargetChanged));
+        assert_eq!(fs::read(&path).unwrap(), b"external-change");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn overwrite_atomically_replaces_an_unchanged_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.sog");
+        fs::write(&path, b"old-bytes").unwrap();
+        let asset = source();
+        let identity = DestinationIdentity::capture(&path).unwrap();
+        let export = Export::start_overwrite(
+            Source::capture(&asset, asset.version()).unwrap(),
+            Format::Sog(SogVersion::V3),
+            path.clone(),
+            identity,
+        )
+        .unwrap();
+        wait(&export).unwrap();
+        assert_ne!(fs::read(&path).unwrap(), b"old-bytes");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn missing_confirmed_target_rejects_a_file_that_appears_before_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.sog");
+        let asset = source();
+        let identity = DestinationIdentity::capture(&path).unwrap();
+        fs::write(&path, b"foreign").unwrap();
+        let export = Export::start_overwrite(
+            Source::capture(&asset, asset.version()).unwrap(),
+            Format::Sog(SogVersion::V3),
+            path.clone(),
+            identity,
+        )
+        .unwrap();
+        assert_eq!(wait(&export), Err(Failure::TargetAppeared));
+        assert_eq!(fs::read(&path).unwrap(), b"foreign");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_target_that_becomes_a_symlink_is_rejected_without_following_it() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.sog");
+        let outside = dir.path().join("outside.sog");
+        fs::write(&path, b"old-bytes").unwrap();
+        fs::write(&outside, b"outside").unwrap();
+        let asset = source();
+        let identity = DestinationIdentity::capture(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&outside, &path).unwrap();
+        let export = Export::start_overwrite(
+            Source::capture(&asset, asset.version()).unwrap(),
+            Format::Sog(SogVersion::V3),
+            path.clone(),
+            identity,
+        )
+        .unwrap();
+        assert_eq!(wait(&export), Err(Failure::TargetSymlink));
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        assert!(
+            fs::read_link(path)
+                .unwrap()
+                .ends_with(Path::new("outside.sog"))
+        );
+    }
+
+    #[test]
+    fn composing_shared_instances_freezes_each_world_transform_without_source_mutation() {
+        let asset = source();
+        let original = asset.parameters().clone();
+        let first = Source::capture(&asset, asset.version()).unwrap().instance(
+            Mat4::from_translation([10., 0., 0.].into()),
+            [255; 3],
+            255,
+        );
+        let second = Source::capture(&asset, asset.version()).unwrap().instance(
+            Mat4::from_scale_rotation_translation(
+                [2., 3., 4.].into(),
+                pensieve_scene::Quat::from_rotation_z(0.5),
+                [-5., 1., 0.].into(),
+            ),
+            [255; 3],
+            255,
+        );
+        let composed = Source::compose(vec![first, second]).unwrap();
+        assert_eq!(composed.model.len(), 2);
+        assert_eq!(composed.model.sh_count(), 4);
+        assert_eq!(composed.model.transforms()[0..3], [11., 2., 3.]);
+        assert_ne!(&composed.model.transforms()[10..13], &[11., 2., 3.]);
+        assert_eq!(asset.parameters().transforms(), original.transforms());
+        assert_eq!(asset.parameters().sh(), original.sh());
     }
 }

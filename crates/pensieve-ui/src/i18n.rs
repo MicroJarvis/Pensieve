@@ -604,6 +604,12 @@ entries![
     ("export.axis", "世界竖直轴", "World up axis"),
     ("export.scope", "导出范围", "Export scope"),
     ("export.scene", "合并完整场景", "Entire scene"),
+    ("export.current", "当前资产实例", "Current asset instance"),
+    (
+        "export.no_current",
+        "当前未选中可导出的资产实例。",
+        "No exportable current asset instance is selected."
+    ),
     ("export.selected", "仅导出选中模型", "Selected models only"),
     (
         "export.no_selection",
@@ -693,6 +699,11 @@ entries![
         "仅导出该资产的原始版本，不合并场景变换。已有文件将保留，请使用新文件名。",
         "Exports the asset in its own frame. Choose a new name to preserve existing files."
     ),
+    (
+        "export.snapshot",
+        "导出发起时冻结的实例快照，包含当前范围中的可见性与世界变换。",
+        "Exports the instance snapshot frozen at start, including visibility and world transforms in the selected range."
+    ),
     ("export.busy", "导出中 {percent}%", "Exporting {percent}%"),
     (
         "export.busy_hint",
@@ -709,8 +720,45 @@ entries![
     ),
     (
         "export.exists",
-        "目标文件已存在。请改用新文件名。",
-        "File already exists. Choose a new name."
+        "目标文件已存在。请确认是否覆盖。",
+        "File already exists. Confirm overwrite to continue."
+    ),
+    (
+        "export.overwrite_title",
+        "确认覆盖目标文件",
+        "Confirm target overwrite"
+    ),
+    (
+        "export.overwrite_detail",
+        "确认前不会写入目标。目标指纹：{identity}",
+        "The target is untouched before confirmation. Target fingerprint: {identity}"
+    ),
+    ("export.overwrite_confirm", "确认覆盖", "Confirm overwrite"),
+    ("export.overwrite_cancel", "取消", "Cancel"),
+    (
+        "export.target_changed",
+        "目标文件在确认后发生变化，已拒绝发布，外部内容未被覆盖。",
+        "The target changed after confirmation. Publication was rejected and external content was preserved."
+    ),
+    (
+        "export.target_symlink",
+        "目标在发布前变为符号链接，已拒绝发布。",
+        "The target became a symbolic link before publication. Publication was rejected."
+    ),
+    (
+        "export.target_appeared",
+        "确认时目标不存在，但发布前出现了外部文件，已拒绝发布。",
+        "The target was absent at confirmation but appeared before publication. Publication was rejected."
+    ),
+    (
+        "export.atomic_unsupported",
+        "当前平台不支持安全的同卷原子覆盖，旧文件已保留。",
+        "This platform cannot safely perform same-volume atomic replacement. The old file was preserved."
+    ),
+    (
+        "export.empty_output",
+        "导出范围没有有效点，已拒绝生成空文件。",
+        "The export range has no valid points. No empty file was generated."
     ),
     (
         "export.unavailable",
