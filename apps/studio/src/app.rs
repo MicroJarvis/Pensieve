@@ -1035,8 +1035,15 @@ impl Studio {
         if let Some((message, until)) = &self.toast
             && Instant::now() < *until
         {
+            // Only the scoped workspace has the orientation gizmo. The
+            // diagnostic inspector reserves its toolbar for notices.
+            let (anchor, offset) = if self.input.is_some() && !self.shell.diagnostic {
+                (egui::Align2::CENTER_TOP, egui::vec2(0., 152.))
+            } else {
+                (egui::Align2::RIGHT_TOP, egui::vec2(-16., 48.))
+            };
             egui::Area::new(egui::Id::new("studio-import-toast"))
-                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0., 152.))
+                .anchor(anchor, offset)
                 .order(egui::Order::Foreground)
                 .interactable(false)
                 .show(ui.ctx(), |ui| {
@@ -2133,6 +2140,20 @@ impl Studio {
                     "Left drag to orbit when Select is off, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop."
                 });
             });
+                // Standalone inspector embedders have no command dispatcher.
+                // Use their native binding with the same grid preference.
+                if self.input.is_none()
+                    && self.export.is_none()
+                    && !ui.ctx().egui_wants_keyboard_input()
+                    && !egui::Popup::is_any_open(ui.ctx())
+                    && !ui.ctx().memory(|m| m.top_modal_layer().is_some())
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::G))
+                {
+                    self.update_overlays(pensieve_ui::hud::Overlays {
+                        grid: !self.preferences.overlays.grid,
+                        ..self.preferences.overlays
+                    });
+                }
                 let read_only = self.scene_read_only();
                 let actions = pensieve_ui::scene::scene_panels_with_state(
                     ui,
@@ -2334,7 +2355,7 @@ impl Studio {
             } else {
                 self.focus_bounds(None)
             };
-            if !diagnostic && (overlays.grid || overlays.axes) {
+            if overlays.grid || overlays.axes {
                 let frustum = if editing.is_some() {
                     // Selection owns its own frame queue. Reconstruct from the
                     // displayed navigation, never from a pending gesture.
