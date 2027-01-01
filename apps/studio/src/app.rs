@@ -6,7 +6,9 @@ use pensieve_application::{
     export::{DestinationIdentity, Source},
     loading::Load,
     scheduling::{Scheduler, Work},
-    viewer::{AssetAction, AssetCard, AssetState, MergeHistory, NodeKind, Target, Viewer},
+    viewer::{
+        AssetAction, AssetCard, AssetState, MergeHistory, NodeKind, PersistedAsset, Target, Viewer,
+    },
 };
 use pensieve_brush::{BrushPly, BrushViewer, Preview};
 use pensieve_core::AssetId;
@@ -19,7 +21,7 @@ use pensieve_viewport::{DoubleBuffer, ModelRequest, Navigation, ReadFrame};
 use std::collections::VecDeque;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::{
     path::PathBuf,
@@ -277,7 +279,11 @@ type Renderer = Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>;
 type WorldBounds = ([f64; 3], [f64; 3]);
 
 use pensieve_editor::document::{Document, Instance, Kind, Node, ReplaceReport, Scene};
-use pensieve_project::{Project, ProjectError, Workflow};
+use pensieve_project::{GaussianAsset, Project, ProjectError, Workflow, Workspace};
+use pensieve_scene::{
+    InstanceState, LocalTransform, NodeKind as SceneNodeKind, Project as SceneProject, SceneId,
+    SceneNode,
+};
 use pensieve_ui::chrome::ProjectStatus;
 use std::path::Path;
 
@@ -291,6 +297,7 @@ struct Mounted {
     // model viewer cannot reconstruct. Never overwrite it with a viewer snapshot.
     external: bool,
     catalog: Option<Result<Vec<AssetCard>, ProjectError>>,
+    workspace: Option<Workspace>,
 }
 
 impl Mounted {
@@ -362,9 +369,12 @@ impl Mounted {
     }
 
     fn open(path: PathBuf) -> Result<Self, ProjectError> {
-        let (lease, reader) = match Project::open(&path) {
-            Ok(project) => (project, false),
-            Err(ProjectError::Busy) => (Project::open_read_only(&path)?, true),
+        let (lease, workspace, reader) = match Project::open_workspace(&path) {
+            Ok((project, workspace)) => (project, workspace, false),
+            Err(ProjectError::Busy) => {
+                let (project, workspace) = Project::open_workspace_read_only(&path)?;
+                (project, workspace, true)
+            }
             Err(e) => return Err(e),
         };
         if lease.metadata().format_version != pensieve_project::FORMAT_VERSION {
@@ -379,6 +389,7 @@ impl Mounted {
             reader,
             external: true,
             catalog: None,
+            workspace,
         })
     }
 }
@@ -390,8 +401,20 @@ struct ProjectState {
     source: Option<PathBuf>,
     saved: Option<Scene>,
     announced: bool,
-    saving: Option<std::thread::JoinHandle<Result<(Mounted, Scene), ProjectError>>>,
+    saving: Option<std::thread::JoinHandle<Result<SaveResult, ProjectError>>>,
     failure: Option<&'static str>,
+    save_serial: u64,
+    save_cancel: Option<Arc<AtomicBool>>,
+    committed_generation: Option<i64>,
+}
+
+struct SaveResult {
+    mounted: Mounted,
+    scene: Scene,
+    /// A published generation is the only receipt allowed to clear its
+    /// matching frozen scene. Save As has no prior generation and uses zero.
+    generation: i64,
+    serial: u64,
 }
 
 // Immutable host versions stay pinned for the duration of the background write.
@@ -399,10 +422,14 @@ struct ProjectState {
 struct FrozenScene {
     scene: Scene,
     assets: Vec<Arc<pensieve_gpu::HostPoints>>,
+    document_snapshot: Option<Document>,
 }
 
 impl FrozenScene {
     fn document(&self, project: &Project) -> Result<Document, ProjectError> {
+        if let Some(document) = &self.document_snapshot {
+            return Ok(document.clone());
+        }
         let points = self
             .assets
             .iter()
@@ -413,6 +440,33 @@ impl FrozenScene {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Document::new(self.scene.clone(), points).map_err(ProjectError::Invalid)
+    }
+
+    fn write_missing_assets(&self, project: &mut Project) -> Result<(), ProjectError> {
+        let mut versions = project.gaussian_versions()?;
+        for host in &self.assets {
+            let version = host.points().version();
+            if versions.contains(&version) {
+                continue;
+            }
+            let parent_version = versions
+                .iter()
+                .copied()
+                .filter(|candidate| {
+                    candidate.asset == version.asset && candidate.data < version.data
+                })
+                .max_by_key(|candidate| candidate.data);
+            project.save_gaussian_asset(
+                host.points(),
+                pensieve_project::AssetLineage {
+                    parent_version,
+                    sources: Vec::new(),
+                },
+                65_536,
+            )?;
+            versions.push(version);
+        }
+        Ok(())
     }
 
     fn create(&self, path: &Path, original: Option<&Project>) -> Result<Project, ProjectError> {
@@ -428,7 +482,66 @@ impl FrozenScene {
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or(ProjectError::Invalid("name"))?;
-        Project::create_populated(path, &id, name, |p| {
+        let destination = if path.exists() {
+            // Confirm the destination's system lock before touching its tree.
+            // A busy or malformed destination is left byte-for-byte intact.
+            let _existing = Project::open(path)?;
+            let parent = path
+                .parent()
+                .ok_or(ProjectError::Invalid("save-as parent"))?;
+            let temporary = parent.join(format!(
+                ".pensieve-save-as-{}-{}.pensieve",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let created = Project::create_populated(&temporary, &id, name, |p| {
+                if let Some(source) = original {
+                    // Never silently drop training data or reconstruct lineage from guessed IDs.
+                    if !source.dataset_ids()?.is_empty() || !source.run_ids()?.is_empty() {
+                        return Err(ProjectError::Invalid("project tools required"));
+                    }
+                    for version in source.gaussian_versions()? {
+                        let asset = source.gaussian_asset(version)?;
+                        p.save_gaussian_asset(
+                            &asset.points,
+                            asset.index.lineage,
+                            asset.index.chunk_size,
+                        )?;
+                    }
+                    self.write_missing_assets(p)?;
+                    let workflow = source
+                        .load_scene()?
+                        .map_or_else(Workflow::default, |ws| ws.workflow);
+                    p.save_scene(&self.document(p)?, &workflow)?;
+                } else {
+                    self.write_missing_assets(p)?;
+                    p.save_scene(&self.document(p)?, &Workflow::default())?;
+                }
+                Ok(())
+            })?;
+            drop(created);
+            let backup = parent.join(format!(
+                ".pensieve-save-as-old-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::rename(path, &backup)?;
+            if let Err(error) = std::fs::rename(&temporary, path) {
+                let _ = std::fs::rename(&backup, path);
+                return Err(error.into());
+            }
+            let _ = std::fs::remove_dir_all(backup);
+            return Project::open(path);
+        } else {
+            path.to_owned()
+        };
+        Project::create_populated(&destination, &id, name, |p| {
             if let Some(source) = original {
                 // Never silently drop training data or reconstruct lineage from guessed IDs.
                 if !source.dataset_ids()?.is_empty() || !source.run_ids()?.is_empty() {
@@ -442,33 +555,366 @@ impl FrozenScene {
                         asset.index.chunk_size,
                     )?;
                 }
-                if let Some(ws) = source.load_scene()? {
-                    p.save_scene(&ws.document, &ws.workflow)?;
-                }
+                self.write_missing_assets(p)?;
+                let workflow = source
+                    .load_scene()?
+                    .map_or_else(Workflow::default, |ws| ws.workflow);
+                p.save_scene(&self.document(p)?, &workflow)?;
             } else {
-                for host in &self.assets {
-                    p.save_gaussian_asset(host.points(), Default::default(), 65536)?;
-                }
+                self.write_missing_assets(p)?;
                 p.save_scene(&self.document(p)?, &Workflow::default())?;
             }
             Ok(())
         })
     }
 
-    fn publish(&self, project: Project, external: bool) -> Result<(), ProjectError> {
-        let (doc, workflow) = if external && let Some(ws) = project.load_scene()? {
-            (ws.document, ws.workflow)
+    fn publish(
+        &self,
+        project: Project,
+        external: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<i64, ProjectError> {
+        let existing_versions = project.gaussian_versions()?;
+        let workflow = if external {
+            project
+                .load_scene()?
+                .map_or_else(Workflow::default, |workspace| workspace.workflow)
         } else {
-            (self.document(&project)?, Workflow::default())
+            Workflow::default()
         };
+        let doc = self.document(&project)?;
         let mut writer = project.into_save_session(doc, workflow)?;
-        writer.start(4096, |_| true)?;
+        for host in &self.assets {
+            let version = host.points().version();
+            if existing_versions.contains(&version) {
+                continue;
+            }
+            let points = pensieve_scene::AssetPoints::restore(
+                host.points()
+                    .snapshot_at(version)
+                    .map_err(|_| ProjectError::Invalid("Gaussian asset history missing"))?,
+            )
+            .map_err(|_| ProjectError::Invalid("Gaussian asset snapshot invalid"))?;
+            let parent_version = existing_versions
+                .iter()
+                .copied()
+                .filter(|candidate| {
+                    candidate.asset == version.asset && candidate.data < version.data
+                })
+                .max_by_key(|candidate| candidate.data);
+            writer.queue_asset(
+                Arc::new(points),
+                pensieve_project::AssetLineage {
+                    parent_version,
+                    sources: Vec::new(),
+                },
+                65_536,
+            )?;
+        }
+        let worker_cancel = cancel.clone();
+        writer.start(4096, move |_| !worker_cancel.load(Ordering::Acquire))?;
+        if cancel.load(Ordering::Acquire) {
+            writer.cancel();
+            return Err(ProjectError::Invalid("save cancelled"));
+        }
         let receipt = writer.finish()?;
-        writer.publish(&receipt)
+        if cancel.load(Ordering::Acquire) {
+            return Err(ProjectError::Invalid("save cancelled"));
+        }
+        let generation = receipt.progress.generation;
+        writer.publish(&receipt)?;
+        Ok(generation)
     }
 }
 
 impl Studio {
+    #[allow(clippy::type_complexity)]
+    fn scene_graph(
+        scene: &Scene,
+        asset_names: &std::collections::BTreeMap<AssetId, String>,
+    ) -> Result<
+        (
+            SceneProject,
+            Option<pensieve_application::viewer::SceneNodeId>,
+            Option<pensieve_application::viewer::SceneNodeId>,
+            std::collections::BTreeSet<pensieve_application::viewer::SceneNodeId>,
+            std::collections::BTreeMap<pensieve_application::viewer::SceneNodeId, String>,
+            std::collections::BTreeMap<pensieve_application::viewer::SceneNodeId, LocalTransform>,
+            u64,
+        ),
+        ProjectError,
+    > {
+        let mut graph = SceneProject::new(SceneId(scene.id));
+        let mut hidden = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeMap::new();
+        let mut transforms = std::collections::BTreeMap::new();
+        let mut next_node = 3;
+        for (&asset, name) in asset_names {
+            graph
+                .add_asset(asset, name.clone())
+                .map_err(|_| ProjectError::Invalid("duplicate persisted asset"))?;
+        }
+        for node in &scene.nodes {
+            let id = pensieve_application::viewer::SceneNodeId(node.id);
+            next_node = next_node.max(node.id.saturating_add(1));
+            let parent = node.parent.map(pensieve_application::viewer::SceneNodeId);
+            let kind = match &node.kind {
+                Kind::Group => SceneNodeKind::Group,
+                Kind::Instance(instance) => {
+                    if !asset_names.contains_key(&instance.version.asset) {
+                        return Err(ProjectError::Invalid(
+                            "scene references missing Gaussian asset",
+                        ));
+                    }
+                    SceneNodeKind::Instance(instance.version.asset)
+                }
+                Kind::Camera(_) | Kind::CropVolume => {
+                    return Err(ProjectError::Invalid("unsupported persisted scene node"));
+                }
+            };
+            graph
+                .add_node(
+                    id,
+                    SceneNode {
+                        name: node.name.clone(),
+                        parent,
+                        kind,
+                    },
+                )
+                .map_err(|_| ProjectError::Invalid("invalid persisted scene graph"))?;
+            names.insert(id, node.name.clone());
+            let local = LocalTransform::from_trs(
+                node.local.translation,
+                node.local.rotation_xyzw,
+                node.local.scale,
+            )
+            .ok_or(ProjectError::Invalid("invalid persisted node transform"))?;
+            if kind == SceneNodeKind::Group {
+                transforms.insert(id, local);
+                if !node.visible {
+                    hidden.insert(id);
+                }
+            } else if let Kind::Instance(instance) = &node.kind {
+                graph
+                    .set_instance(
+                        id,
+                        InstanceState {
+                            local,
+                            visible: node.visible,
+                            tint: instance.tint,
+                            opacity: instance.opacity,
+                        },
+                    )
+                    .map_err(|_| ProjectError::Invalid("invalid persisted instance"))?;
+            }
+        }
+        Ok((
+            graph,
+            scene
+                .selected
+                .map(pensieve_application::viewer::SceneNodeId),
+            scene.preview.map(pensieve_application::viewer::SceneNodeId),
+            hidden,
+            names,
+            transforms,
+            next_node,
+        ))
+    }
+
+    fn upload_persisted_asset(&self, asset: &GaussianAsset) -> Result<(), ProjectError> {
+        let snapshot = asset
+            .points
+            .snapshot_at(asset.index.version)
+            .map_err(|_| ProjectError::Invalid("Gaussian asset history missing"))?;
+        self.upload_persisted_snapshot(asset.index.version, snapshot)
+    }
+
+    fn upload_persisted_snapshot(
+        &self,
+        version: pensieve_application::viewer::PointVersion,
+        snapshot: pensieve_scene::PointSnapshot,
+    ) -> Result<(), ProjectError> {
+        let points = snapshot.parameters();
+        if points.is_empty() {
+            return Err(ProjectError::Invalid("empty Gaussian asset"));
+        }
+        let batch = points.len().min(65_536);
+        let mut upload = self
+            .assets
+            .begin(version.asset, points.len(), points.sh_count(), batch)
+            .map_err(|_| ProjectError::Invalid("GPU asset admission failed"))?;
+        for start in (0..points.len()).step_by(batch) {
+            let end = (start + batch).min(points.len());
+            let rows = points
+                .gather(&(start..end).collect::<Vec<_>>())
+                .map_err(|_| ProjectError::Invalid("Gaussian asset copy failed"))?;
+            upload
+                .write(&rows, || {})
+                .map_err(|_| ProjectError::Invalid("GPU asset upload failed"))?;
+        }
+        upload
+            .finish_snapshot(snapshot)
+            .map_err(|_| ProjectError::Invalid("Gaussian asset snapshot invalid"))?
+            .publish()
+            .map_err(|_| ProjectError::Invalid("GPU asset publication failed"))?;
+        Ok(())
+    }
+
+    fn restore_scene_backup(
+        &mut self,
+        state: pensieve_application::viewer::SceneState,
+        old_assets: Vec<(PersistedAsset, pensieve_scene::PointSnapshot)>,
+    ) -> Result<(), ProjectError> {
+        let old_records = old_assets
+            .iter()
+            .map(|(record, _)| record.clone())
+            .collect::<Vec<_>>();
+        for (record, snapshot) in old_assets {
+            self.upload_persisted_snapshot(record.version, snapshot)?;
+        }
+        self.viewer
+            .mount_persisted(
+                state.project,
+                old_records,
+                state.selected,
+                state.preview,
+                state.hidden_groups,
+                state.names,
+                state.node_transforms,
+                state.next_node,
+            )
+            .map_err(|_| ProjectError::Changed)
+    }
+
+    fn mount_workspace(
+        &mut self,
+        mounted: &Mounted,
+    ) -> Result<Option<StudioDocument>, ProjectError> {
+        let Some(workspace) = mounted.workspace.as_ref() else {
+            return Ok(None);
+        };
+        let project = mounted
+            .lease
+            .as_ref()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        let scene = workspace.document.live().scene().clone();
+        let versions = scene.versions().collect::<std::collections::BTreeSet<_>>();
+        let mut records = Vec::new();
+        let mut names = std::collections::BTreeMap::new();
+        let mut disk_assets = Vec::new();
+        for version in versions {
+            let asset = project.gaussian_asset(version)?;
+            names.insert(version.asset, format!("asset-{}", version.asset.0));
+            records.push(PersistedAsset {
+                version,
+                parent: asset.index.lineage.parent_version,
+                sources: asset
+                    .index
+                    .lineage
+                    .sources
+                    .iter()
+                    .map(|source| source.version)
+                    .collect(),
+            });
+            disk_assets.push(asset);
+        }
+        for node in &scene.nodes {
+            if let Some(instance) = node.instance() {
+                names
+                    .entry(instance.version.asset)
+                    .or_insert_with(|| node.name.clone());
+            }
+        }
+        let (graph, selected, preview, hidden, node_names, transforms, next_node) =
+            Self::scene_graph(&scene, &names)?;
+
+        let backup = self.viewer.scene_state().map(|state| {
+            // Metadata-only versions remain in the asset library after their
+            // last scene reference is released. They have no GPU payload to
+            // preserve, so the rollback snapshot must follow the live scene
+            // references instead of iterating every catalog card.
+            let assets = state
+                .project
+                .referenced_assets()
+                .map(|asset| {
+                    let record = self
+                        .viewer
+                        .versions()
+                        .get(&asset)
+                        .ok_or(ProjectError::Invalid("current GPU asset missing"))?;
+                    let snapshot = self
+                        .viewer
+                        .resolve(record.version)
+                        .map_err(|_| ProjectError::Invalid("current GPU asset missing"))?
+                        .points()
+                        .snapshot_at(record.version)
+                        .map_err(|_| ProjectError::Invalid("current GPU history missing"))?;
+                    Ok((
+                        PersistedAsset {
+                            version: record.version,
+                            parent: record.parent_version,
+                            sources: self.viewer.asset_lineage(record.version).map_err(|_| {
+                                ProjectError::Invalid("current asset lineage missing")
+                            })?,
+                        },
+                        snapshot,
+                    ))
+                })
+                .collect::<Result<Vec<_>, ProjectError>>();
+            assets.map(|assets| (state, assets))
+        });
+        let backup = match backup {
+            Some(Ok(backup)) => Some(backup),
+            Some(Err(error)) => return Err(error),
+            None => None,
+        };
+        if self.viewer.scene_state().is_some() {
+            self.viewer
+                .close_scene()
+                .map_err(|_| ProjectError::Changed)?;
+            self.viewer.collect_released_assets();
+        }
+        let mut uploaded = Vec::new();
+        for asset in &disk_assets {
+            if let Err(error) = self.upload_persisted_asset(asset) {
+                for id in uploaded {
+                    let _ = self.viewer.gpu().release_asset(id);
+                }
+                self.viewer.collect_released_assets();
+                if let Some((state, old_assets)) = backup.clone() {
+                    self.restore_scene_backup(state, old_assets)?;
+                }
+                return Err(error);
+            }
+            uploaded.push(asset.index.version.asset);
+        }
+        if self
+            .viewer
+            .mount_persisted(
+                graph, records, selected, preview, hidden, node_names, transforms, next_node,
+            )
+            .is_err()
+        {
+            for id in uploaded {
+                let _ = self.viewer.gpu().release_asset(id);
+            }
+            self.viewer.collect_released_assets();
+            if let Some((state, old_assets)) = backup {
+                self.restore_scene_backup(state, old_assets)?;
+            }
+            return Err(ProjectError::Invalid("GPU scene assembly failed"));
+        }
+        self.viewer.collect_released_assets();
+        let document = workspace.document.clone();
+        let (history_bytes_cache, history_entry_bytes) =
+            StudioDocument::calculate_history_bytes(&document);
+        Ok(Some(StudioDocument {
+            document,
+            history_bytes_cache,
+            history_entry_bytes,
+        }))
+    }
+
     fn viewer_scene(&self) -> Scene {
         use pensieve_application::viewer::NodeKind;
         let Some(graph) = self.viewer.project() else {
@@ -642,6 +1088,9 @@ impl Studio {
             || self.shell.busy
             || (destination.is_none() && self.scene_read_only())
         {
+            if self.document.saving.is_some() {
+                self.document.failure = Some("project.save_busy");
+            }
             if for_exit {
                 self.document.failure = Some("project.save_failed");
                 self.save_in_flight = false;
@@ -664,7 +1113,16 @@ impl Studio {
             }
             return false;
         };
-        let frozen = FrozenScene { scene, assets };
+        let document_snapshot = self
+            .editor_document
+            .as_ref()
+            .filter(|document| document.document.live().scene() == &scene)
+            .map(|document| document.document.clone());
+        let frozen = FrozenScene {
+            scene,
+            assets,
+            document_snapshot,
+        };
         let current = self.document.mounted.as_mut();
         let Some(path) = destination
             .as_ref()
@@ -690,34 +1148,50 @@ impl Studio {
         };
         self.document.failure = None;
         self.document.announced = false;
+        self.document.save_serial = self.document.save_serial.saturating_add(1);
+        let save_serial = self.document.save_serial;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.document.save_cancel = Some(cancel.clone());
         self.save_in_flight = for_exit;
         self.document.saving = Some(std::thread::spawn(move || {
-            let project = if destination.is_some() {
+            let (project, generation) = if destination.is_some() {
                 if external && source.is_none() {
                     return Err(ProjectError::Changed);
                 }
-                frozen.create(&path, source.as_deref())?
+                (frozen.create(&path, source.as_deref())?, 0)
             } else {
-                frozen.publish(
+                let generation = frozen.publish(
                     lease
                         .and_then(Arc::into_inner)
                         .ok_or(ProjectError::Changed)?,
                     external,
+                    cancel.clone(),
                 )?;
-                Project::open(&path)?
+                (Project::open(&path)?, generation)
             };
-            Ok((
-                Mounted {
+            Ok(SaveResult {
+                mounted: Mounted {
                     path,
                     metadata: project.metadata().clone(),
                     lease: Some(Arc::new(project)),
                     reader: false,
                     external,
                     catalog: None,
+                    workspace: None,
                 },
-                frozen.scene,
-            ))
+                scene: frozen.scene,
+                generation,
+                serial: save_serial,
+            })
         }));
+        true
+    }
+
+    fn cancel_save(&mut self) -> bool {
+        let Some(cancel) = &self.document.save_cancel else {
+            return false;
+        };
+        cancel.store(true, Ordering::Release);
         true
     }
 
@@ -733,11 +1207,19 @@ impl Studio {
             return;
         }
         match self.document.saving.take().unwrap().join() {
-            Ok(Ok((mounted, scene))) => {
+            Ok(Ok(result)) => {
                 let save_for_exit = self.save_in_flight;
                 self.save_in_flight = false;
-                self.document.mounted = Some(mounted);
-                self.document.saved = Some(scene);
+                self.document.save_cancel = None;
+                self.document.failure = None;
+                if result.serial == self.document.save_serial {
+                    self.document.mounted = Some(result.mounted);
+                    self.document.committed_generation = Some(result.generation);
+                }
+                if result.serial == self.document.save_serial && self.viewer_scene() == result.scene
+                {
+                    self.document.saved = Some(result.scene);
+                }
                 self.document.untitled = false;
                 self.input.as_mut().unwrap().context.read_only = false;
                 if save_for_exit && let Some(pending) = self.exit_guard.take() {
@@ -747,6 +1229,7 @@ impl Studio {
             error => {
                 let save_for_exit = self.save_in_flight;
                 self.save_in_flight = false;
+                self.document.save_cancel = None;
                 self.recent_relocation = None;
                 if let Some(m) = &mut self.document.mounted
                     && m.lease.is_none()
@@ -760,16 +1243,25 @@ impl Studio {
                 if save_for_exit && self.exit_guard.pending().is_some() {
                     self.exit_guard.set_error("exit.save_failed");
                 }
-                self.document.failure = Some(
-                    if matches!(
-                        error,
-                        Ok(Err(ProjectError::Invalid("project tools required")))
-                    ) {
+                self.document.failure = Some(match &error {
+                    Ok(Err(ProjectError::Invalid("project tools required"))) => {
                         "project.unsupported"
-                    } else {
-                        "project.save_failed"
-                    },
-                );
+                    }
+                    Ok(Err(ProjectError::Invalid("save cancelled"))) => "project.save_cancelled",
+                    Ok(Err(ProjectError::Io(error)))
+                        if error.kind() == std::io::ErrorKind::StorageFull =>
+                    {
+                        "project.disk_full"
+                    }
+                    Ok(Err(ProjectError::PublishedSyncFailed(error)))
+                        if error.kind() == std::io::ErrorKind::StorageFull =>
+                    {
+                        "project.disk_full"
+                    }
+                    Ok(Err(ProjectError::Io(_))) => "project.write_failed",
+                    Ok(Err(ProjectError::PublishedSyncFailed(_))) => "project.durability_unknown",
+                    _ => "project.save_failed",
+                });
             }
         }
     }
@@ -843,6 +1335,7 @@ pub(crate) struct Studio {
     leaving: Option<pensieve_ui::exit::PendingExit>,
     pub(crate) export: Option<export::Session>,
     pub(crate) overwrite: Option<PendingExport>,
+    save_as_confirmation: Option<PathBuf>,
     editor: Option<pensieve_studio::editor::Workspace>,
     editor_document: Option<StudioDocument>,
     editor_escape: bool,
@@ -886,6 +1379,7 @@ pub(crate) struct Studio {
     fit_after_load: bool,
     welcome_action: Option<pensieve_ui::WelcomeAction>,
     recent_relocation: Option<PathBuf>,
+    migration_candidate: Option<PathBuf>,
     image: egui::TextureId,
     completed: Arc<AtomicUsize>,
     pub(crate) preferences: pensieve_studio::preferences::UiPreferences,
@@ -1034,6 +1528,7 @@ impl Studio {
             leaving: None,
             export: None,
             overwrite: None,
+            save_as_confirmation: None,
             editor: None,
             editor_document: None,
             editor_escape: false,
@@ -1074,6 +1569,7 @@ impl Studio {
             fit_after_load: false,
             welcome_action: None,
             recent_relocation: None,
+            migration_candidate: None,
             image,
             completed: Arc::default(),
             preferences: Default::default(),
@@ -2103,6 +2599,50 @@ impl Studio {
     #[allow(dead_code)]
     pub(crate) fn test_prepare_harness(&mut self) {
         self.input = Some(Default::default());
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_open_project(&mut self, path: PathBuf) {
+        self.open_document(path, &egui::Context::default());
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_begin_project_save(&mut self, path: Option<PathBuf>) -> bool {
+        self.begin_save(path, false)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_cancel_project_save(&mut self) -> bool {
+        self.cancel_save()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_project_saving(&self) -> bool {
+        self.document.saving.is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_project_failure(&self) -> Option<&'static str> {
+        self.document.failure
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_project_status(&self) -> ProjectStatus {
+        self.project_status()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_project_ledger(&self) -> [u64; 4] {
+        let host = self.assets.cpu_ledger().snapshot();
+        let gpu = self.viewer.gpu().ledger().snapshot();
+        [host.active, host.reserved, gpu.active, gpu.reserved]
     }
 
     #[cfg(test)]
