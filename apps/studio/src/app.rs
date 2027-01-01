@@ -807,6 +807,7 @@ pub(crate) struct Studio {
         )>,
     >,
     compact_scene: bool,
+    crop_wireframe: bool,
     actions: Option<pensieve_studio::project_actions::Panel>,
     project: Option<pensieve_ui::project::Desktop<pensieve_project::Project>>,
     pub(crate) asset_panel: pensieve_ui::AssetPanel,
@@ -1046,6 +1047,7 @@ impl Studio {
             presented: Default::default(),
             presented_scene: None,
             compact_scene: false,
+            crop_wireframe: true,
             actions: None,
             project: std::env::args_os()
                 .skip(1)
@@ -1253,6 +1255,37 @@ impl Studio {
             }
         }
         Ok(())
+    }
+
+    fn apply_active_preview_instances(&mut self) {
+        let active = self
+            .viewport_drag
+            .as_ref()
+            .map(|drag| match drag {
+                ViewportDrag::Gizmo {
+                    node,
+                    modifier,
+                    current,
+                    ..
+                }
+                | ViewportDrag::Crop {
+                    node,
+                    modifier,
+                    current,
+                    ..
+                } => (*node, *modifier, current.clone()),
+            })
+            .or_else(|| {
+                self.modifier_preview
+                    .as_ref()
+                    .map(|preview| (preview.node, preview.modifier, preview.value.clone()))
+            });
+        let Some((node, modifier, value)) = active else {
+            return;
+        };
+        if let Some(scene) = self.preview_modifier_evaluation(node, modifier, &value) {
+            self.evaluated_instances.insert(node, Arc::new(scene));
+        }
     }
 
     fn sync_editor_selection(
@@ -3609,23 +3642,44 @@ impl Studio {
         let Some(node) = self.targets.active().or(self.viewer.preview()) else {
             return;
         };
-        let Some(transform) = self
+        let Some((transform_modifier, mut transform)) = self
             .editor_document
             .as_ref()
             .and_then(|document| document.document.live().editor(node.0).ok())
             .and_then(|state| {
-                state
-                    .modifiers
-                    .nodes()
-                    .iter()
-                    .find_map(|entry| match entry.modifier {
-                        pensieve_scene::modifiers::Modifier::Transform(value) => Some(value),
+                state.modifiers.nodes().iter().find_map(|entry| {
+                    if !entry.enabled {
+                        return None;
+                    }
+                    match entry.modifier {
+                        pensieve_scene::modifiers::Modifier::Transform(value) => {
+                            Some((entry.id, value))
+                        }
                         _ => None,
-                    })
+                    }
+                })
             })
         else {
             return;
         };
+        if let Some(ViewportDrag::Gizmo {
+            node: drag_node,
+            modifier,
+            current: pensieve_scene::modifiers::Modifier::Transform(value),
+            ..
+        }) = &self.viewport_drag
+            && *drag_node == node
+            && *modifier == transform_modifier
+        {
+            transform = *value;
+        }
+        if let Some(preview) = &self.modifier_preview
+            && preview.node == node
+            && preview.modifier == transform_modifier
+            && let pensieve_scene::modifiers::Modifier::Transform(value) = preview.value
+        {
+            transform = value;
+        }
         let Some((lo, hi)) = bounds else {
             return;
         };
@@ -3655,19 +3709,39 @@ impl Studio {
             egui::Color32::from_rgb(80, 205, 110),
             egui::Color32::from_rgb(80, 145, 235),
         ];
-        for (axis, color) in [
+        let axes = [
             pensieve_viewport::gizmo::Axis::X,
             pensieve_viewport::gizmo::Axis::Y,
             pensieve_viewport::gizmo::Axis::Z,
-        ]
-        .into_iter()
-        .zip(colors)
-        {
-            let handle = match self.gizmo_tool {
-                GizmoTool::Translate => pensieve_viewport::gizmo::Handle::Translate(axis),
-                GizmoTool::Rotate => pensieve_viewport::gizmo::Handle::Rotate(axis),
-                GizmoTool::Scale => pensieve_viewport::gizmo::Handle::Scale(axis),
-            };
+        ];
+        let mut handles = Vec::new();
+        match self.gizmo_tool {
+            GizmoTool::Translate => {
+                handles.extend(
+                    axes.into_iter()
+                        .map(pensieve_viewport::gizmo::Handle::Translate),
+                );
+                handles.extend(
+                    axes.into_iter()
+                        .map(pensieve_viewport::gizmo::Handle::TranslatePlane),
+                );
+            }
+            GizmoTool::Rotate => {
+                handles.extend(
+                    axes.into_iter()
+                        .map(pensieve_viewport::gizmo::Handle::Rotate),
+                );
+            }
+            GizmoTool::Scale => {
+                handles.extend(
+                    axes.into_iter()
+                        .map(pensieve_viewport::gizmo::Handle::Scale),
+                );
+                handles.push(pensieve_viewport::gizmo::Handle::UniformScale);
+            }
+        }
+        for (index, handle) in handles.into_iter().enumerate() {
+            let color = colors[index % colors.len()];
             let Ok(geometry) = handle.geometry_in_space(transform, 1., self.gizmo_space) else {
                 continue;
             };
@@ -3682,16 +3756,26 @@ impl Studio {
                     normal,
                     radius,
                 } => {
-                    let Some(center) = project(center) else {
+                    let Some(u) = normal
+                        .cross(pensieve_scene::DVec3::X)
+                        .try_normalize()
+                        .or_else(|| normal.cross(pensieve_scene::DVec3::Y).try_normalize())
+                    else {
                         continue;
                     };
-                    let edge_world =
-                        pensieve_scene::DVec3::from_array(transform.translation.map(f64::from))
-                            + normal * radius;
-                    let Some(edge) = project(edge_world) else {
-                        continue;
-                    };
-                    painter.circle_stroke(center, center.distance(edge), (2., color));
+                    let v = normal.cross(u).normalize();
+                    let points = (0..64)
+                        .filter_map(|step| {
+                            let angle = std::f64::consts::TAU * f64::from(step) / 64.;
+                            project(center + radius * (u * angle.cos() + v * angle.sin()))
+                        })
+                        .collect::<Vec<_>>();
+                    for pair in points.windows(2) {
+                        painter.line_segment([pair[0], pair[1]], (2., color));
+                    }
+                    if let (Some(first), Some(last)) = (points.first(), points.last()) {
+                        painter.line_segment([*last, *first], (2., color));
+                    }
                 }
                 pensieve_viewport::gizmo::Geometry::Plane { origin, u, v, .. } => {
                     let points = [origin, origin + u, origin + u + v, origin + v];
@@ -3831,21 +3915,62 @@ impl Studio {
             .ok()?;
         let mut best: Option<(f32, PointerHit)> = None;
         for entry in state.modifiers.nodes() {
+            if !entry.enabled {
+                continue;
+            }
             match entry.modifier {
                 pensieve_scene::modifiers::Modifier::Transform(transform) => {
-                    let handles = [
+                    let axes = [
                         pensieve_viewport::gizmo::Axis::X,
                         pensieve_viewport::gizmo::Axis::Y,
                         pensieve_viewport::gizmo::Axis::Z,
                     ];
-                    for axis in handles {
-                        let handle = match self.gizmo_tool {
-                            GizmoTool::Translate => {
-                                pensieve_viewport::gizmo::Handle::Translate(axis)
-                            }
-                            GizmoTool::Rotate => pensieve_viewport::gizmo::Handle::Rotate(axis),
-                            GizmoTool::Scale => pensieve_viewport::gizmo::Handle::Scale(axis),
-                        };
+                    let mut handles = Vec::new();
+                    match self.gizmo_tool {
+                        GizmoTool::Translate => {
+                            handles.extend(
+                                axes.into_iter()
+                                    .map(pensieve_viewport::gizmo::Handle::Translate),
+                            );
+                            handles.extend(
+                                axes.into_iter()
+                                    .map(pensieve_viewport::gizmo::Handle::TranslatePlane),
+                            );
+                        }
+                        GizmoTool::Rotate => {
+                            handles.extend(
+                                axes.into_iter()
+                                    .map(pensieve_viewport::gizmo::Handle::Rotate),
+                            );
+                        }
+                        GizmoTool::Scale => {
+                            handles.extend(
+                                axes.into_iter()
+                                    .map(pensieve_viewport::gizmo::Handle::Scale),
+                            );
+                            handles.push(pensieve_viewport::gizmo::Handle::UniformScale);
+                        }
+                    }
+                    let mut transform = transform;
+                    if let Some(ViewportDrag::Gizmo {
+                        node: drag_node,
+                        modifier,
+                        current: pensieve_scene::modifiers::Modifier::Transform(value),
+                        ..
+                    }) = &self.viewport_drag
+                        && *drag_node == node
+                        && *modifier == entry.id
+                    {
+                        transform = *value;
+                    }
+                    if let Some(preview) = &self.modifier_preview
+                        && preview.node == node
+                        && preview.modifier == entry.id
+                        && let pensieve_scene::modifiers::Modifier::Transform(value) = preview.value
+                    {
+                        transform = value;
+                    }
+                    for handle in handles {
                         let Ok(geometry) =
                             handle.geometry_in_space(transform, 1., self.gizmo_space)
                         else {
@@ -3866,13 +3991,30 @@ impl Studio {
                                 normal,
                                 radius,
                             } => {
-                                let (Some(center), Some(edge)) = (
-                                    self.viewport_screen_point(center),
-                                    self.viewport_screen_point(center + normal * radius),
-                                ) else {
+                                let Some(u) = normal
+                                    .cross(pensieve_scene::DVec3::X)
+                                    .try_normalize()
+                                    .or_else(|| {
+                                        normal.cross(pensieve_scene::DVec3::Y).try_normalize()
+                                    })
+                                else {
                                     continue;
                                 };
-                                (position.distance(center) - center.distance(edge)).abs()
+                                let v = normal.cross(u).normalize();
+                                let points = (0..64)
+                                    .filter_map(|step| {
+                                        let angle = std::f64::consts::TAU * f64::from(step) / 64.;
+                                        self.viewport_screen_point(
+                                            center + radius * (u * angle.cos() + v * angle.sin()),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
+                                points
+                                    .windows(2)
+                                    .map(|pair| {
+                                        Self::point_segment_distance(position, pair[0], pair[1])
+                                    })
+                                    .fold(f32::MAX, f32::min)
                             }
                             pensieve_viewport::gizmo::Geometry::Plane { origin, u, v, .. } => {
                                 let (Some(center), Some(edge_u), Some(edge_v)) = (
@@ -4023,10 +4165,10 @@ impl Studio {
                 modifier,
                 handle,
                 start,
-                current,
+                initial,
                 ..
             } => {
-                let pensieve_scene::modifiers::Modifier::Crop(volume) = current else {
+                let pensieve_scene::modifiers::Modifier::Crop(volume) = initial else {
                     return;
                 };
                 if let Ok(value) = pensieve_viewport::crop::CropGeometry::resize_from_rays(
@@ -4446,11 +4588,22 @@ impl Studio {
                             dispatch.projection() == pensieve_viewport::ProjectionMode::Orthographic
                         })))
             });
+            let origin = egui::pos2(
+                (rect.left() * ppp).round() / ppp,
+                (rect.top() * ppp).round() / ppp,
+            );
+            let rect =
+                egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32) / ppp);
+            if !local_tool {
+                self.viewport_rect = Some(rect);
+                self.process_viewport_pointer_events(ui.ctx());
+            }
             let request_result = if local_tool {
                 Ok(self.viewer.request(size))
             } else {
                 self.refresh_evaluated_instances(nodes.iter().copied())
                     .and_then(|()| {
+                        self.apply_active_preview_instances();
                         self.viewer
                             .scene_request_with_evaluated_map_strict(
                                 size,
@@ -4485,14 +4638,10 @@ impl Studio {
                     return;
                 }
             };
-            let origin = egui::pos2(
-                (rect.left() * ppp).round() / ppp,
-                (rect.top() * ppp).round() / ppp,
-            );
-            let rect =
-                egui::Rect::from_min_size(origin, egui::vec2(size[0] as f32, size[1] as f32) / ppp);
-            self.viewport_rect = Some(rect);
-            self.process_viewport_pointer_events(ui.ctx());
+            if local_tool {
+                self.viewport_rect = Some(rect);
+                self.process_viewport_pointer_events(ui.ctx());
+            }
             if !diagnostic {
                 self.position_loading_card(ui.ctx(), rect);
             }
@@ -4566,7 +4715,7 @@ impl Studio {
                     self.preferences.overlays.centers,
                     self.preferences.overlays.centers_opacity(),
                 )
-                .with_crop_overlay(self.shell.is_edit_mode());
+                .with_crop_overlay(self.shell.is_edit_mode() && self.crop_wireframe);
             let presented_instances = request
                 .instances()
                 .map(|instances| {

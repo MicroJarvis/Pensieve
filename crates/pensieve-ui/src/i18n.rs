@@ -965,6 +965,7 @@ entries![
     ("edit.modifier_contrast", "对比度", "Contrast"),
     ("edit.modifier_offset", "偏移", "Offset"),
     ("edit.modifier_k", "K", "K"),
+    ("edit.crop_wireframe", "裁剪线框", "Crop wireframe"),
     ("edit.modifier_new_asset", "新资产", "New asset"),
     ("edit.modifier_bake", "烘焙", "Bake"),
     ("edit.modifier_ply", "PLY", "PLY"),

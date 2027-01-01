@@ -328,6 +328,8 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
             .phase2_pointer_handles(node)
             .expect("default Studio gizmo and crop handles");
         let history = desktop.native.app.phase2_editor_history_cursor().unwrap();
+        desktop.native.app.mark_scene_saved();
+        assert!(!desktop.native.app.exit_dirty());
         let transform_before = desktop
             .native
             .app
@@ -361,6 +363,7 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
                 .phase2_preview_modifier_value(node, ModifierId(1)),
             Some(transform_before.clone())
         );
+        assert!(!desktop.native.app.exit_dirty());
         desktop.draw(vec![Event::PointerButton {
             pos: gizmo_end,
             pressed: false,
@@ -384,6 +387,8 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
             .phase2_modifier_value(node, ModifierId(1))
             .unwrap();
         assert_ne!(transform_after, transform_before);
+        desktop.native.app.mark_scene_saved();
+        assert!(!desktop.native.app.exit_dirty());
         assert!(!desktop.has("Task failed"));
         assert!(desktop.native.app.phase2_error().is_none());
 
@@ -447,6 +452,18 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
             },
         ]);
         desktop.draw(vec![Event::PointerMoved(crop_end)]);
+        let crop_preview_once = desktop
+            .native
+            .app
+            .phase2_preview_modifier_value(node, ModifierId(2));
+        desktop.draw(vec![Event::PointerMoved(crop_end)]);
+        assert_eq!(
+            desktop
+                .native
+                .app
+                .phase2_preview_modifier_value(node, ModifierId(2)),
+            crop_preview_once
+        );
         assert_eq!(
             desktop.native.app.phase2_editor_history_cursor(),
             Some(crop_history)
@@ -458,6 +475,7 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
                 .phase2_preview_modifier_value(node, ModifierId(2)),
             Some(crop_before.clone())
         );
+        assert!(!desktop.native.app.exit_dirty());
         desktop.draw(vec![Event::PointerButton {
             pos: crop_end,
             pressed: false,
