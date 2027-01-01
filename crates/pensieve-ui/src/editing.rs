@@ -63,29 +63,29 @@ fn integer(ui: &mut Ui, label: &str, value: &mut u64, min: u64) {
     }
 }
 const TOOLS: [&str; 9] = [
-    "Click",
-    "Rectangle",
-    "Lasso",
-    "Brush",
-    "Sphere",
-    "Box",
-    "Color",
-    "Opacity",
-    "Outlier",
+    "edit.tool_click",
+    "edit.tool_rectangle",
+    "edit.tool_lasso",
+    "edit.tool_brush",
+    "edit.tool_sphere",
+    "edit.tool_box",
+    "edit.tool_color",
+    "edit.tool_opacity",
+    "edit.tool_outlier",
 ];
 const NODES: [&str; 7] = [
-    "Transform",
-    "Crop Volume",
-    "Hide",
-    "LogicalDelete",
-    "NoiseRemoval",
-    "ColorCorrection",
-    "OpacityAdjustment",
+    "edit.modifier_transform",
+    "edit.modifier_crop",
+    "edit.modifier_hide",
+    "edit.modifier_delete",
+    "edit.modifier_noise",
+    "edit.modifier_color",
+    "edit.modifier_opacity",
 ];
-fn choices(ui: &mut Ui, labels: &[&str], index: &mut usize) {
+fn choices(ui: &mut Ui, labels: &[&str], language: Language, index: &mut usize) {
     ui.horizontal_wrapped(|ui| {
-        for (i, label) in labels.iter().enumerate() {
-            ui.selectable_value(index, i, *label);
+        for (i, key) in labels.iter().enumerate() {
+            ui.selectable_value(index, i, i18n::text(key, language).unwrap_or(key));
         }
     });
 }
@@ -112,13 +112,33 @@ impl Default for CheckpointForm {
 }
 impl CheckpointForm {
     pub fn show(&mut self, ui: &mut Ui) {
-        integer(ui, "Run ", &mut self.run, 1);
-        integer(ui, "Saved step ", &mut self.step, 1);
-        integer(ui, "Instance ", &mut self.instance, 1);
-        number(ui, "Focal length (px) ", &mut self.focal, 1.0..=1e6);
+        integer(
+            ui,
+            i18n::text("edit.form_run", Language::En).unwrap(),
+            &mut self.run,
+            1,
+        );
+        integer(
+            ui,
+            i18n::text("edit.form_saved_step", Language::En).unwrap(),
+            &mut self.step,
+            1,
+        );
+        integer(
+            ui,
+            i18n::text("edit.form_instance", Language::En).unwrap(),
+            &mut self.instance,
+            1,
+        );
+        number(
+            ui,
+            i18n::text("edit.form_focal", Language::En).unwrap(),
+            &mut self.focal,
+            1.0..=1e6,
+        );
         triple(
             ui,
-            "World to camera translation",
+            i18n::text("edit.form_translation", Language::En).unwrap(),
             &mut self.translation,
             -1e6,
             1e6,
@@ -209,7 +229,7 @@ impl Panel {
         self.language = language;
     }
     fn parameters(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
-        choices(ui, &TOOLS, &mut self.tool);
+        choices(ui, &TOOLS, self.language, &mut self.tool);
         if self.tool < 4 {
             ui.horizontal_wrapped(|ui| {
                 for m in [
@@ -217,7 +237,12 @@ impl Panel {
                     Mode::DepthFiltered,
                     Mode::AllProjected,
                 ] {
-                    ui.selectable_value(&mut self.mode, m, format!("{m:?}"));
+                    let key = match m {
+                        Mode::VisibleFrontmost => "edit.mode_visible_frontmost",
+                        Mode::DepthFiltered => "edit.mode_depth_filtered",
+                        Mode::AllProjected => "edit.mode_all_projected",
+                    };
+                    ui.selectable_value(&mut self.mode, m, i18n::text(key, self.language).unwrap());
                 }
             });
         }
@@ -229,27 +254,77 @@ impl Panel {
                 SelectionOp::Intersect,
                 SelectionOp::Toggle,
             ] {
-                ui.selectable_value(&mut self.op, op, format!("{op:?}"));
+                let key = match op {
+                    SelectionOp::Replace => "edit.op_replace",
+                    SelectionOp::Add => "edit.op_add",
+                    SelectionOp::Subtract => "edit.op_subtract",
+                    SelectionOp::Intersect => "edit.op_intersect",
+                    SelectionOp::Toggle => "edit.op_toggle",
+                };
+                ui.selectable_value(&mut self.op, op, i18n::text(key, self.language).unwrap());
             }
         });
         ui.push_id(self.tool, |ui| match self.tool {
-            3 => number(ui, "Brush px ", &mut self.brush, 0.1..=512.),
+            3 => number(
+                ui,
+                i18n::text("edit.brush_px", self.language).unwrap(),
+                &mut self.brush,
+                0.1..=512.,
+            ),
             4 | 5 => {
-                triple(ui, "XYZ", &mut self.center, -1e6, 1e6);
+                triple(
+                    ui,
+                    i18n::text("edit.xyz", self.language).unwrap(),
+                    &mut self.center,
+                    -1e6,
+                    1e6,
+                );
                 if self.tool == 4 {
-                    number(ui, "Radius ", &mut self.radius, 0.0001..=1e6);
+                    number(
+                        ui,
+                        i18n::text("edit.radius", self.language).unwrap(),
+                        &mut self.radius,
+                        0.0001..=1e6,
+                    );
                 } else {
-                    triple(ui, "Other corner", &mut self.corner, -1e6, 1e6);
+                    triple(
+                        ui,
+                        i18n::text("edit.other_corner", self.language).unwrap(),
+                        &mut self.corner,
+                        -1e6,
+                        1e6,
+                    );
                 }
             }
             6 => {
-                triple(ui, "Linear RGB", &mut self.rgb, 0., 1.);
-                number(ui, "Distance ", &mut self.threshold, 0.0..=1.73205);
+                triple(
+                    ui,
+                    i18n::text("edit.linear_rgb", self.language).unwrap(),
+                    &mut self.rgb,
+                    0.,
+                    1.,
+                );
+                number(
+                    ui,
+                    i18n::text("edit.distance", self.language).unwrap(),
+                    &mut self.threshold,
+                    0.0..=1.73205,
+                );
             }
             7 => {
                 let [mut low, mut high] = self.opacity;
-                number(ui, "Min opacity ", &mut low, 0.0..=1.);
-                number(ui, "Max opacity ", &mut high, 0.0..=1.);
+                number(
+                    ui,
+                    i18n::text("edit.min_opacity", self.language).unwrap(),
+                    &mut low,
+                    0.0..=1.,
+                );
+                number(
+                    ui,
+                    i18n::text("edit.max_opacity", self.language).unwrap(),
+                    &mut high,
+                    0.0..=1.,
+                );
                 if low <= high {
                     self.opacity = [low, high];
                 }
@@ -257,7 +332,11 @@ impl Panel {
             8 => self.noise(ui),
             _ => {}
         });
-        if self.tool >= 4 && ui.button("Apply selection").clicked() {
+        if self.tool >= 4
+            && ui
+                .button(i18n::text("edit.apply_selection", self.language).unwrap())
+                .clicked()
+        {
             let tool = match self.tool {
                 4 => Tool::Sphere {
                     center: self.center,
@@ -284,12 +363,22 @@ impl Panel {
         OutlierQuery::new(self.radius, self.neighbors as f32)
     }
     fn noise(&mut self, ui: &mut Ui) {
-        number(ui, "Neighborhood ", &mut self.radius, 0.0001..=1e6);
-        integer(ui, "Neighbors ", &mut self.neighbors, 0);
+        number(
+            ui,
+            i18n::text("edit.neighborhood", self.language).unwrap(),
+            &mut self.radius,
+            0.0001..=1e6,
+        );
+        integer(
+            ui,
+            i18n::text("edit.neighbors", self.language).unwrap(),
+            &mut self.neighbors,
+            0,
+        );
         self.neighbors = self.neighbors.min(1 << 24);
     }
     fn stack(&mut self, ui: &mut Ui, state: &Value, action: &mut Option<Action>) {
-        ui.heading("Modifiers");
+        ui.heading(i18n::text("edit.modifiers", self.language).unwrap());
         for node in state["nodes"].as_array().unwrap() {
             let id = node["id"].as_u64().unwrap();
             let mut enabled = node["enabled"] == true;
@@ -306,9 +395,25 @@ impl Panel {
                             .next()
                             .map(String::as_str)
                     })
-                    .unwrap_or("Node");
+                    .unwrap_or(i18n::text("edit.modifier_unknown", self.language).unwrap());
                 if ui
-                    .selectable_label(id == self.id, kind)
+                    .selectable_label(
+                        id == self.id,
+                        i18n::text(
+                            match kind {
+                                "Transform" => "edit.modifier_transform",
+                                "Crop" => "edit.modifier_crop",
+                                "Hide" => "edit.modifier_hide",
+                                "LogicalDelete" => "edit.modifier_delete",
+                                "NoiseRemoval" => "edit.modifier_noise",
+                                "ColorCorrection" => "edit.modifier_color",
+                                "OpacityAdjustment" => "edit.modifier_opacity",
+                                _ => "edit.modifier_unknown",
+                            },
+                            self.language,
+                        )
+                        .unwrap(),
+                    )
                     .on_hover_text(node.to_string())
                     .clicked()
                 {
@@ -317,80 +422,143 @@ impl Panel {
                         self.load(node.modifier);
                     }
                 }
-                if ui.button("Remove").clicked() {
+                if ui
+                    .button(i18n::text("edit.modifier_remove", self.language).unwrap())
+                    .clicked()
+                {
                     *action = Some(Action::Remove { id });
                 }
             });
         }
         let mut enabled = state["enabled"] == true;
-        if ui.checkbox(&mut enabled, "Stack enabled").changed() {
+        if ui
+            .checkbox(
+                &mut enabled,
+                i18n::text("edit.modifier_stack_enabled", self.language).unwrap(),
+            )
+            .changed()
+        {
             *action = Some(Action::Stack { enabled });
         }
-        if ui.button("Sort by stage (§6.1)").clicked() {
+        if ui
+            .button(i18n::text("edit.modifier_sort", self.language).unwrap())
+            .clicked()
+        {
             *action = Some(Action::SortDefault);
         }
-        integer(ui, "Node ID ", &mut self.id, 1);
-        integer(ui, "Index ", &mut self.index, 0);
+        integer(
+            ui,
+            i18n::text("edit.modifier_node_id", self.language).unwrap(),
+            &mut self.id,
+            1,
+        );
+        integer(
+            ui,
+            i18n::text("edit.modifier_index", self.language).unwrap(),
+            &mut self.index,
+            0,
+        );
         let id = self.id;
-        if ui.button("Move to index").clicked() {
+        if ui
+            .button(i18n::text("edit.modifier_move", self.language).unwrap())
+            .clicked()
+        {
             *action = Some(Action::Reorder {
                 id,
                 index: self.index as usize,
             });
         }
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.scope, Scope::All, "All");
-            ui.selectable_value(&mut self.scope, Scope::Selected, "Selected");
-            if ui.button("Set scope").clicked() {
+            ui.selectable_value(
+                &mut self.scope,
+                Scope::All,
+                i18n::text("edit.modifier_scope_all", self.language).unwrap(),
+            );
+            ui.selectable_value(
+                &mut self.scope,
+                Scope::Selected,
+                i18n::text("edit.modifier_scope_selected", self.language).unwrap(),
+            );
+            if ui
+                .button(i18n::text("edit.modifier_set_scope", self.language).unwrap())
+                .clicked()
+            {
                 *action = Some(Action::Scope {
                     id,
                     scope: self.scope.clone(),
                 });
             }
         });
-        choices(ui, &NODES, &mut self.node);
+        choices(ui, &NODES, self.language, &mut self.node);
         let value = ui
             .push_id(("modifier", self.node), |ui| match self.node {
                 0 => {
                     triple(
                         ui,
-                        "Translation",
+                        i18n::text("edit.modifier_translation", self.language).unwrap(),
                         &mut self.transform.translation,
                         -1e6,
                         1e6,
                     );
-                    triple(ui, "Scale", &mut self.transform.scale, 1e-6, 1e6);
+                    triple(
+                        ui,
+                        i18n::text("edit.modifier_scale", self.language).unwrap(),
+                        &mut self.transform.scale,
+                        1e-6,
+                        1e6,
+                    );
                     Modifier::Transform(self.transform)
                 }
                 1 => {
                     triple(
                         ui,
-                        "Center",
+                        i18n::text("edit.modifier_center", self.language).unwrap(),
                         &mut self.crop.transform.translation,
                         -1e6,
                         1e6,
                     );
                     match &mut self.crop.shape {
-                        pensieve_editor::CropShape::Box { half_extents } => {
-                            triple(ui, "Half extents", half_extents, 1e-6, 1e6)
-                        }
-                        pensieve_editor::CropShape::Sphere { radius } => {
-                            number(ui, "Crop radius ", radius, 1e-6..=1e6)
-                        }
+                        pensieve_editor::CropShape::Box { half_extents } => triple(
+                            ui,
+                            i18n::text("edit.modifier_half_extents", self.language).unwrap(),
+                            half_extents,
+                            1e-6,
+                            1e6,
+                        ),
+                        pensieve_editor::CropShape::Sphere { radius } => number(
+                            ui,
+                            i18n::text("edit.modifier_radius", self.language).unwrap(),
+                            radius,
+                            1e-6..=1e6,
+                        ),
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Box crop").clicked() {
+                        if ui
+                            .button(i18n::text("edit.modifier_box", self.language).unwrap())
+                            .clicked()
+                        {
                             self.crop.shape = pensieve_editor::CropShape::Box {
                                 half_extents: [1.; 3],
                             };
                         }
-                        if ui.button("Sphere crop").clicked() {
+                        if ui
+                            .button(i18n::text("edit.modifier_sphere", self.language).unwrap())
+                            .clicked()
+                        {
                             self.crop.shape = pensieve_editor::CropShape::Sphere { radius: 1. };
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.crop.keep, CropKeep::KeepInside, "Inside");
-                        ui.selectable_value(&mut self.crop.keep, CropKeep::KeepOutside, "Outside");
+                        ui.selectable_value(
+                            &mut self.crop.keep,
+                            CropKeep::KeepInside,
+                            i18n::text("edit.modifier_inside", self.language).unwrap(),
+                        );
+                        ui.selectable_value(
+                            &mut self.crop.keep,
+                            CropKeep::KeepOutside,
+                            i18n::text("edit.modifier_outside", self.language).unwrap(),
+                        );
                     });
                     Modifier::Crop(self.crop)
                 }
@@ -401,28 +569,75 @@ impl Panel {
                     Modifier::NoiseRemoval(self.query())
                 }
                 5 => {
-                    triple(ui, "Gain", &mut self.color.gain, 0., 8.);
-                    number(ui, "Bias ", &mut self.color.bias, -1.0..=1.);
-                    number(ui, "Saturation ", &mut self.color.saturation, 0.0..=8.);
-                    number(ui, "Contrast ", &mut self.color.contrast, 0.0..=8.);
+                    triple(
+                        ui,
+                        i18n::text("edit.modifier_gain", self.language).unwrap(),
+                        &mut self.color.gain,
+                        0.,
+                        8.,
+                    );
+                    number(
+                        ui,
+                        i18n::text("edit.modifier_bias", self.language).unwrap(),
+                        &mut self.color.bias,
+                        -1.0..=1.,
+                    );
+                    number(
+                        ui,
+                        i18n::text("edit.modifier_saturation", self.language).unwrap(),
+                        &mut self.color.saturation,
+                        0.0..=8.,
+                    );
+                    number(
+                        ui,
+                        i18n::text("edit.modifier_contrast", self.language).unwrap(),
+                        &mut self.color.contrast,
+                        0.0..=8.,
+                    );
                     Modifier::ColorCorrection(self.color)
                 }
                 _ => {
-                    number(ui, "Scale ", &mut self.adjust.scale, 0.0..=8.);
-                    number(ui, "Offset ", &mut self.adjust.offset, -1.0..=1.);
+                    number(
+                        ui,
+                        i18n::text("edit.modifier_scale", self.language).unwrap(),
+                        &mut self.adjust.scale,
+                        0.0..=8.,
+                    );
+                    number(
+                        ui,
+                        i18n::text("edit.modifier_offset", self.language).unwrap(),
+                        &mut self.adjust.offset,
+                        -1.0..=1.,
+                    );
                     Modifier::OpacityAdjustment(self.adjust)
                 }
             })
             .inner;
         ui.horizontal(|ui| {
-            if ui.button("Add node").clicked() {
+            let at_limit = state["nodes"]
+                .as_array()
+                .is_some_and(|nodes| nodes.len() >= pensieve_editor::MAX_MODIFIER_NODES);
+            let mut add = ui.add_enabled(
+                !at_limit,
+                egui::Button::new(i18n::text("edit.modifier_add", self.language).unwrap()),
+            );
+            if at_limit {
+                add = add.on_disabled_hover_text(
+                    i18n::text("edit.modifier_limit_hint", self.language).unwrap(),
+                );
+                ui.label(i18n::text("edit.modifier_limit", self.language).unwrap());
+            }
+            if add.clicked() {
                 *action = Some(Action::Add {
                     id,
                     value: value.clone(),
                     scope: self.scope.clone(),
                 });
             }
-            if ui.button("Update").clicked() {
+            if ui
+                .button(i18n::text("edit.modifier_update", self.language).unwrap())
+                .clicked()
+            {
                 *action = Some(Action::Update { id, value });
             }
         });
@@ -455,13 +670,50 @@ impl Panel {
             _ => 0,
         };
     }
+
+    fn cancel_modifier_preview(&mut self, state: &Value) {
+        let restored = state["nodes"]
+            .as_array()
+            .and_then(|nodes| {
+                nodes
+                    .iter()
+                    .find(|node| node["id"].as_u64() == Some(self.id))
+            })
+            .and_then(|node| serde_json::from_value::<ModifierNode>(node.clone()).ok())
+            .map(|node| self.load(node.modifier));
+        if restored.is_none() {
+            self.transform = Transform::default();
+            self.crop = CropVolume::boxed(Transform::default(), [1.; 3], CropKeep::KeepInside)
+                .expect("default crop volume");
+            self.color = Default::default();
+            self.adjust = Default::default();
+        }
+    }
     fn delivery(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
-        ui.heading("Delivery");
-        integer(ui, "New asset ", &mut self.asset, 1);
-        choices(ui, &["Bake", "PLY", "SOG v2", "SOG v3"], &mut self.format);
-        ui.label("New folder");
+        ui.heading(i18n::text("edit.delivery", self.language).unwrap());
+        integer(
+            ui,
+            i18n::text("edit.modifier_new_asset", self.language).unwrap(),
+            &mut self.asset,
+            1,
+        );
+        choices(
+            ui,
+            &[
+                "edit.modifier_bake",
+                "edit.modifier_ply",
+                "edit.modifier_sog2",
+                "edit.modifier_sog3",
+            ],
+            self.language,
+            &mut self.format,
+        );
+        ui.label(i18n::text("edit.modifier_new_folder", self.language).unwrap());
         ui.text_edit_singleline(&mut self.name);
-        if ui.button("Publish").clicked() {
+        if ui
+            .button(i18n::text("edit.modifier_publish", self.language).unwrap())
+            .clicked()
+        {
             let format = [
                 Format::Bake { asset: self.asset },
                 Format::Ply,
@@ -473,9 +725,22 @@ impl Panel {
                 name: self.name.clone(),
             });
         }
-        integer(ui, "New Run ", &mut self.run, 1);
-        integer(ui, "Steps ", &mut self.steps, 1);
-        if ui.button("Retrain").clicked() {
+        integer(
+            ui,
+            i18n::text("edit.modifier_new_run", self.language).unwrap(),
+            &mut self.run,
+            1,
+        );
+        integer(
+            ui,
+            i18n::text("edit.modifier_steps", self.language).unwrap(),
+            &mut self.steps,
+            1,
+        );
+        if ui
+            .button(i18n::text("edit.modifier_retrain", self.language).unwrap())
+            .clicked()
+        {
             *action = Some(Action::Retrain {
                 run: self.run,
                 asset: self.asset,
@@ -605,6 +870,11 @@ impl Panel {
             || state.get("epoch").and_then(Value::as_u64).is_none()
         {
             ui.label(i18n::text("editor.not_ready", self.language).unwrap());
+            return None;
+        }
+        if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.cancel_modifier_preview(state);
+            self.path.clear();
             return None;
         }
         let mut action = None;

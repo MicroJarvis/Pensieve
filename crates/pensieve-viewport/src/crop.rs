@@ -9,6 +9,104 @@ pub struct CropGeometry {
     pub edges: Vec<[u32; 2]>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CropHandle {
+    Corner(usize),
+    Face { axis: usize, side: i8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CropHandlePoint {
+    pub handle: CropHandle,
+    pub position: [f64; 3],
+}
+
+impl CropGeometry {
+    /// Return the eight corners and six face centers for a box crop. This is
+    /// display geometry only. It never evaluates points or mutates history.
+    pub fn handles(
+        volume: CropVolume,
+    ) -> Result<Vec<CropHandlePoint>, pensieve_scene::modifiers::ModifierError> {
+        volume.validate()?;
+        let CropShape::Box { half_extents } = volume.shape else {
+            return Ok(Vec::new());
+        };
+        let translation = DVec3::from_array(volume.transform.translation.map(f64::from));
+        let rotation = DQuat::from_array(volume.transform.rotation_xyzw.map(f64::from)).normalize();
+        let scale = DVec3::from_array(volume.transform.scale.map(f64::from));
+        let world = |local: DVec3| rotation * (scale * local) + translation;
+        let e = DVec3::from_array(half_extents.map(f64::from));
+        let mut result = Vec::with_capacity(14);
+        for index in 0..8 {
+            let local = DVec3::new(
+                if index & 1 == 0 { -e.x } else { e.x },
+                if index & 2 == 0 { -e.y } else { e.y },
+                if index & 4 == 0 { -e.z } else { e.z },
+            );
+            result.push(CropHandlePoint {
+                handle: CropHandle::Corner(index),
+                position: world(local).to_array(),
+            });
+        }
+        for axis in 0..3 {
+            for side in [-1_i8, 1_i8] {
+                let mut local = DVec3::ZERO;
+                local[axis] = f64::from(side) * e[axis];
+                result.push(CropHandlePoint {
+                    handle: CropHandle::Face { axis, side },
+                    position: world(local).to_array(),
+                });
+            }
+        }
+        Ok(result)
+    }
+
+    /// Resize a box in local coordinates while preserving a strictly positive
+    /// extent on every axis. The returned value is a draft for the caller to
+    /// preview or commit through its normal document transaction.
+    pub fn resize_box(
+        mut volume: CropVolume,
+        handle: CropHandle,
+        delta_local: DVec3,
+    ) -> Result<CropVolume, pensieve_scene::modifiers::ModifierError> {
+        volume.validate()?;
+        let CropShape::Box { mut half_extents } = volume.shape else {
+            return Err(pensieve_scene::modifiers::ModifierError::InvalidVolume);
+        };
+        if !delta_local.is_finite() {
+            return Err(pensieve_scene::modifiers::ModifierError::InvalidVolume);
+        }
+        let mut center_delta = DVec3::ZERO;
+        match handle {
+            CropHandle::Corner(index) if index < 8 => {
+                for axis in 0..3 {
+                    let sign = if index & (1 << axis) == 0 { -1. } else { 1. };
+                    let movement = sign * delta_local[axis];
+                    half_extents[axis] += (movement * 0.5) as f32;
+                    center_delta[axis] += delta_local[axis] * 0.5;
+                }
+            }
+            CropHandle::Face { axis, side } if axis < 3 && (side == -1 || side == 1) => {
+                half_extents[axis] += (f64::from(side) * delta_local[axis]) as f32;
+                center_delta[axis] = delta_local[axis] * 0.5;
+            }
+            _ => return Err(pensieve_scene::modifiers::ModifierError::InvalidVolume),
+        }
+        if half_extents
+            .iter()
+            .any(|extent| !extent.is_finite() || *extent < 1.0e-6)
+        {
+            return Err(pensieve_scene::modifiers::ModifierError::InvalidVolume);
+        }
+        let rotation = DQuat::from_array(volume.transform.rotation_xyzw.map(f64::from)).normalize();
+        let scale = DVec3::from_array(volume.transform.scale.map(f64::from));
+        let translation = DVec3::from_array(volume.transform.translation.map(f64::from));
+        let translated = translation + rotation * (scale * center_delta);
+        volume.transform.translation = translated.as_vec3().to_array();
+        CropVolume::boxed(volume.transform, half_extents, volume.keep)
+    }
+}
+
 impl CropGeometry {
     // Clip before perspective division. Leave lateral clipping to the GPU
     // so a segment can cross the screen even with both endpoints outside.

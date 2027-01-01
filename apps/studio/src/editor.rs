@@ -210,6 +210,15 @@ impl Desktop {
         self.language = language;
         self.panel.set_language(language);
     }
+    fn display_error(&self, error: &str) -> String {
+        if error.contains("StackLimit") {
+            pensieve_ui::i18n::text("edit.modifier_limit_error", self.language)
+                .unwrap()
+                .to_owned()
+        } else {
+            error.to_owned()
+        }
+    }
     pub fn submit(&mut self, action: Action) -> Result<(), String> {
         let epoch = self.state["epoch"].as_u64().unwrap_or_default();
         match self.connection.submit(action, epoch) {
@@ -218,7 +227,7 @@ impl Desktop {
                 Ok(())
             }
             Err(e) => {
-                self.message = e.clone();
+                self.message = self.display_error(&e);
                 self.failed = self.connection.stopped();
                 Err(e)
             }
@@ -248,7 +257,7 @@ impl Desktop {
                 Ok(false)
             }
             Err(error) => {
-                self.message = error.clone();
+                self.message = self.display_error(&error);
                 self.failed = self.connection.stopped();
                 Err(error)
             }

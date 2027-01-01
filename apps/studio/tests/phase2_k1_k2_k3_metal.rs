@@ -1,0 +1,310 @@
+#![cfg(target_os = "macos")]
+
+//! Release Metal coverage for the Phase 2 K1/K2/K3 pack.
+//! The contract test uses the same production evaluator, crop overlay and
+//! gizmo entry points used by Studio. The shell test boots the default darkroom
+//! through the real offscreen Metal harness.
+
+use eframe::egui::{Event, Key, Modifiers};
+use pensieve_editor::{
+    ModifierAdjustment, ModifierNode, ModifierScope,
+    document::{Document, Instance, Kind, Node, Scene},
+};
+use pensieve_engine::PackedGaussians;
+use pensieve_scene::{AssetId, AssetPoints, DVec3, modifiers::*};
+use pensieve_ui::i18n::{self, Language};
+use pensieve_viewport::{
+    Ray,
+    crop::{CropGeometry, CropHandle},
+    gizmo::{Axis, Drag, DragError, Geometry, GizmoSpace, Handle},
+};
+use std::{
+    path::{Path, PathBuf},
+    thread::sleep,
+    time::Duration,
+};
+
+#[path = "../src/app.rs"]
+#[allow(dead_code)]
+mod app;
+
+fn model() -> PackedGaussians {
+    PackedGaussians::from_parts(
+        4,
+        1,
+        vec![
+            -0.75, -0.25, 2., 1., 0., 0., 0., -4., -4., -4., -0.25, 0.25, 2., 1., 0., 0., 0., -4.,
+            -4., -4., 0.25, -0.25, 2., 1., 0., 0., 0., -4., -4., -4., 0.75, 0.25, 2., 1., 0., 0.,
+            0., -4., -4., -4.,
+        ],
+        vec![0.25; 12],
+        vec![0.; 4],
+    )
+    .unwrap()
+}
+
+fn write_model(root: &Path) -> PathBuf {
+    let path = root.join("phase2-k1-k2-k3.ply");
+    let mut bytes = format!(
+        "ply\nformat binary_little_endian 1.0\nelement vertex 4\n{}end_header\n",
+        [
+            "x", "y", "z", "rot_0", "rot_1", "rot_2", "rot_3", "scale_0", "scale_1", "scale_2",
+            "opacity", "f_dc_0", "f_dc_1", "f_dc_2",
+        ]
+        .into_iter()
+        .map(|field| format!("property float {field}\n"))
+        .collect::<String>()
+    )
+    .into_bytes();
+    for [x, y, z] in [
+        [-0.75, -0.25, 2.],
+        [-0.25, 0.25, 2.],
+        [0.25, -0.25, 2.],
+        [0.75, 0.25, 2.],
+    ] {
+        let values: [f32; 14] = [x, y, z, 1., 0., 0., 0., -4., -4., -4., 0., 1., 0., 0.];
+        for value in values {
+            bytes.extend(value.to_le_bytes());
+        }
+    }
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn phase2_k1_k2_k3_modifier_gizmo_crop_contract() {
+    let points = AssetPoints::fresh(AssetId(250), model()).unwrap();
+    let mut stack = ModifierEvaluator::new(&points);
+    for id in 1..=MAX_MODIFIER_NODES as u64 {
+        stack
+            .add(ModifierNode::new(ModifierId(id), Modifier::Hide))
+            .unwrap();
+    }
+    assert_eq!(
+        stack.add(ModifierNode::new(ModifierId(99), Modifier::Hide)),
+        Err(ModifierError::StackLimit)
+    );
+
+    let crop = CropVolume::boxed(Transform::default(), [1., 2., 3.], CropKeep::KeepInside).unwrap();
+    assert_eq!(CropKeep::KeepInside.complement(), CropKeep::KeepOutside);
+    assert_eq!(CropGeometry::handles(crop).unwrap().len(), 14);
+    let resized = CropGeometry::resize_box(
+        crop,
+        CropHandle::Face { axis: 0, side: 1 },
+        DVec3::new(0.5, 0., 0.),
+    )
+    .unwrap();
+    assert!(matches!(resized.shape, CropShape::Box { half_extents } if half_extents[0] > 1.));
+    assert_eq!(resized.transform.translation, [0.25, 0., 0.]);
+    assert!(
+        CropGeometry::resize_box(
+            resized,
+            CropHandle::Face { axis: 0, side: -1 },
+            DVec3::new(10., 0., 0.),
+        )
+        .is_err()
+    );
+
+    let transform_id = ModifierId(500);
+    let mut gizmo_stack = ModifierEvaluator::new(&points);
+    gizmo_stack
+        .add(ModifierNode::new(
+            transform_id,
+            Modifier::Transform(Transform::default()),
+        ))
+        .unwrap();
+    let ray = |at: DVec3| Ray {
+        origin: DVec3::new(4., 5., 6.),
+        direction: (at - DVec3::new(4., 5., 6.)).normalize(),
+    };
+    assert!(matches!(
+        Drag::begin(
+            &mut gizmo_stack,
+            transform_id,
+            Handle::Translate(Axis::X),
+            1.,
+            Ray {
+                origin: DVec3::ZERO,
+                direction: DVec3::X
+            }
+        ),
+        Err(DragError::AmbiguousRay)
+    ));
+    let rotated_transform = Transform {
+        rotation_xyzw: [
+            0.,
+            0.,
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ],
+        ..Default::default()
+    };
+    assert!(matches!(
+        Handle::Translate(Axis::X)
+            .geometry_in_space(rotated_transform, 1., GizmoSpace::World)
+            .unwrap(),
+        Geometry::Segment { tip, .. } if tip.abs_diff_eq(DVec3::X, 1.0e-6)
+    ));
+    assert!(matches!(
+        Handle::Translate(Axis::X)
+            .geometry_in_space(rotated_transform, 1., GizmoSpace::Local)
+            .unwrap(),
+        Geometry::Segment { tip, .. } if tip.abs_diff_eq(DVec3::Y, 1.0e-6)
+    ));
+    let mut drag = Drag::begin(
+        &mut gizmo_stack,
+        transform_id,
+        Handle::TranslatePlane(Axis::Z),
+        1.,
+        ray(DVec3::ZERO),
+    )
+    .unwrap()
+    .with_snap(0.25)
+    .unwrap()
+    .with_fine_nudge(true);
+    drag.update(&points, ray(DVec3::new(0.6, 0.4, 0.))).unwrap();
+    drag.cancel().unwrap();
+    assert_eq!(
+        gizmo_stack.nodes()[0].modifier,
+        Modifier::Transform(Transform::default())
+    );
+
+    let mut rotate_stack = ModifierEvaluator::new(&points);
+    rotate_stack
+        .add(ModifierNode::new(
+            transform_id,
+            Modifier::Transform(Transform::default()),
+        ))
+        .unwrap();
+    let rotated = Drag::begin(
+        &mut rotate_stack,
+        transform_id,
+        Handle::Rotate(Axis::Z),
+        1.,
+        ray(DVec3::Y),
+    )
+    .unwrap()
+    .with_snap(std::f64::consts::FRAC_PI_2)
+    .unwrap()
+    .update(&points, ray(DVec3::X))
+    .unwrap();
+    let rotation = rotated.parameters().transforms();
+    assert!((rotation[0].abs() - 0.25).abs() <= 1.0e-5);
+    assert!((rotation[1].abs() - 0.75).abs() <= 1.0e-5);
+
+    let mut scale_stack = ModifierEvaluator::new(&points);
+    scale_stack
+        .add(ModifierNode::new(
+            transform_id,
+            Modifier::Transform(Transform::default()),
+        ))
+        .unwrap();
+    let scaled = Drag::begin(
+        &mut scale_stack,
+        transform_id,
+        Handle::Scale(Axis::X),
+        1.,
+        ray(DVec3::X),
+    )
+    .unwrap()
+    .with_snap(0.5)
+    .unwrap()
+    .update(&points, ray(DVec3::new(2., 0., 0.)))
+    .unwrap();
+    assert!((scaled.parameters().transforms()[0] + 1.5).abs() <= 1.0e-5);
+
+    let points = std::sync::Arc::new(points);
+    let version = points.version();
+    let scene = Scene {
+        id: 250,
+        nodes: vec![Node::new(
+            1,
+            None,
+            "Model",
+            Kind::Instance(Instance::new(version)),
+        )],
+        selected: Some(1),
+        preview: Some(1),
+        ..Default::default()
+    };
+    let mut document = Document::new(scene, [points.clone()]).unwrap();
+    let target = document.target(1).unwrap();
+    document
+        .modify(ModifierAdjustment::Add {
+            target,
+            node: ModifierNode::new(ModifierId(1), Modifier::Hide),
+            merge_key: None,
+        })
+        .unwrap();
+    document.checkout(0, 0).unwrap();
+    document
+        .modify(ModifierAdjustment::Add {
+            target,
+            node: ModifierNode {
+                id: ModifierId(2),
+                enabled: true,
+                scope: ModifierScope::All,
+                modifier: Modifier::Crop(crop),
+            },
+            merge_key: None,
+        })
+        .unwrap();
+    let history = document.history().clone();
+    let mut restored =
+        Document::restore_checked(document.root().clone(), history, [points], |_, _| Ok(()))
+            .unwrap();
+    restored.checkout(0, 1).unwrap();
+    assert_eq!(
+        restored.live().editor(1).unwrap().modifiers.nodes()[0].id,
+        ModifierId(1)
+    );
+    restored.checkout(1, 2).unwrap();
+    assert_eq!(
+        restored.live().editor(1).unwrap().modifiers.nodes()[0].id,
+        ModifierId(2)
+    );
+}
+
+#[test]
+fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
+    if std::env::var_os("PENSIEVE_PHASE2_STUDIO_METAL_CHILD").is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PENSIEVE_PHASE2_STUDIO_METAL_CHILD", "1")
+            .output()
+            .unwrap();
+        println!("{}", String::from_utf8_lossy(&result.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&result.stderr));
+        assert!(result.status.success());
+        return;
+    }
+    app::top_metal_frames(|desktop, root| {
+        desktop.drop_model(write_model(root));
+        for _ in 0..8 {
+            desktop.draw(vec![]);
+        }
+        assert!(desktop.native.app.viewer.preview().is_some());
+        desktop.native.app.mark_scene_saved();
+        assert!(!desktop.native.app.exit_dirty());
+        desktop.language(Language::Zh);
+        desktop.draw(vec![]);
+        assert!(desktop.has(i18n::text("scene.transform", Language::Zh).unwrap()));
+        assert!(i18n::text("edit.modifier_limit", Language::Zh).is_some());
+        desktop.language(Language::En);
+        desktop.draw(vec![Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        sleep(Duration::from_millis(5));
+        desktop.draw(vec![]);
+        assert!(!desktop.native.app.exit_dirty());
+    });
+}
