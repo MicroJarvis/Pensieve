@@ -165,7 +165,7 @@ pub(super) struct Shell {
     overlay: Option<Rect>,
     pub(super) scene_rect: Option<Rect>,
     pub(super) popup_buttons: Vec<egui::PointerButton>,
-    vram: pensieve_ui::budget::CapsuleState,
+    pub(super) vram: pensieve_ui::budget::CapsuleState,
     pub(super) budget_request: Option<Budget>,
     pub(super) rename: Option<(pensieve_application::viewer::SceneNodeId, String)>,
 }
@@ -999,7 +999,9 @@ impl Studio {
             });
             ui.add_enabled_ui(loaded, |ui| self.side_toggle(ui, Side::Right, compact));
             ui.add_space(4.);
-            self.shell.vram.show(ui, telemetry, compact);
+            self.shell
+                .vram
+                .show_with_language(ui, telemetry, compact, self.preferences.language);
             if let Some(request) = self.shell.vram.take_budget_request() {
                 self.shell.budget_request = Some(request);
             }
@@ -1756,6 +1758,7 @@ impl Studio {
         {
             self.invoke_shell(id);
         }
+        self.apply_budget_request(ui.ctx());
         let telemetry = self.telemetry.sample();
         chrome::bar(ui, true, |ui| self.top(ui, width, telemetry));
         chrome::bar(ui, false, |ui| self.bottom(ui, width));
@@ -1937,7 +1940,7 @@ mod r2_vram_tests {
             ..Default::default()
         };
         native.raw_input_hook(&ctx, &mut raw);
-        assert!(raw.events.is_empty());
+        assert_eq!(raw.events.len(), 3);
         assert!(native.app.input.as_ref().unwrap().flying());
         assert!(native.app.shell.vram.open);
 

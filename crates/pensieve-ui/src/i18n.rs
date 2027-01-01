@@ -493,10 +493,17 @@ entries![
         "Current usage exceeds the target budget"
     ),
     ("top.vram_budget_started", "预算已更新", "Budget updated"),
+    ("top.vram_budget_current", "当前预算", "Current budget"),
+    ("top.vram_custom_bytes", "自定义（字节）", "Custom (bytes)"),
     (
-        "top.vram_reserved_b5b6",
-        "B5/B6 数据位预留",
-        "B5/B6 data slots reserved"
+        "top.vram_budget_invalid",
+        "预算必须是正整数（字节）",
+        "Budget must be a positive integer in bytes"
+    ),
+    (
+        "top.vram_budget_startup",
+        "预算低于启动固定开销",
+        "Budget is below fixed startup overhead"
     ),
     (
         "export.contract_notice",

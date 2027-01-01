@@ -4,6 +4,7 @@
 //! same readout from the capsule, tooltip, and floating card without touching a
 //! ledger more than once.
 
+use crate::i18n::Language;
 use crate::{i18n, theme};
 use egui::{Color32, CornerRadius, Rect, Response, Sense, Stroke, StrokeKind, Ui, vec2};
 use pensieve_gpu::{AllocationLedger, Budget, BudgetError};
@@ -208,8 +209,7 @@ impl TelemetrySampler {
         self.samples
     }
 
-    #[cfg(test)]
-    pub fn clear_cache(&mut self) {
+    pub fn invalidate(&mut self) {
         self.cached = None;
     }
 }
@@ -238,6 +238,18 @@ fn used_bytes(channel: ChannelReading) -> Option<u64> {
     channel
         .reading()
         .map(|reading| reading.active_bytes.saturating_add(reading.reserved_bytes))
+}
+
+fn parse_custom_budget(input: &str) -> Result<Budget, &'static str> {
+    let bytes = input
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|bytes| *bytes > 0)
+        .ok_or("top.vram_budget_invalid")?;
+    Budget::Custom(bytes)
+        .validate()
+        .map_err(|_| "top.vram_budget_startup")
 }
 
 pub fn format_capsule(channel: ChannelReading, compact: bool) -> String {
@@ -306,6 +318,7 @@ pub struct CapsuleState {
     toggle_requested: bool,
     budget_requested: Option<Budget>,
     custom_input: String,
+    budget_error: Option<&'static str>,
 }
 
 impl CapsuleState {
@@ -318,7 +331,8 @@ impl CapsuleState {
         let mut capsule_sequence = self.capsule_pressed;
         let mut dismiss = false;
         let mut consume_escape = false;
-        let mut consume_pointer = false;
+        let mut consume_capsule = false;
+        let mut consume_dismiss_press = false;
         let mut toggle_capsule = false;
         for event in events.iter() {
             match event {
@@ -330,7 +344,7 @@ impl CapsuleState {
                 } if capsule.is_some_and(|rect| rect.contains(*pos)) => {
                     self.capsule_pressed = true;
                     capsule_sequence = true;
-                    consume_pointer = true;
+                    consume_capsule = true;
                 }
                 egui::Event::PointerButton {
                     pos,
@@ -340,7 +354,7 @@ impl CapsuleState {
                 } if self.capsule_pressed => {
                     toggle_capsule = capsule.is_some_and(|rect| rect.contains(*pos));
                     self.capsule_pressed = false;
-                    consume_pointer |= toggle_capsule;
+                    consume_capsule = true;
                 }
                 egui::Event::PointerButton {
                     pos, pressed: true, ..
@@ -349,17 +363,7 @@ impl CapsuleState {
                     && !popup.is_some_and(|rect| rect.contains(*pos)) =>
                 {
                     dismiss = true;
-                    consume_pointer = true;
-                }
-                egui::Event::PointerButton { pos, .. }
-                    if was_open && popup.is_some_and(|rect| rect.contains(*pos)) =>
-                {
-                    consume_pointer = true;
-                }
-                egui::Event::PointerMoved(pos)
-                    if was_open && popup.is_some_and(|rect| rect.contains(*pos)) =>
-                {
-                    consume_pointer = true;
+                    consume_dismiss_press = true;
                 }
                 egui::Event::Key {
                     key: egui::Key::Escape,
@@ -372,13 +376,12 @@ impl CapsuleState {
                 _ => {}
             }
         }
-        if !dismiss {
-            if toggle_capsule {
-                self.toggle_requested = true;
-            }
-        } else {
+        if dismiss {
             self.open = false;
             self.popup_rect = None;
+            self.capsule_pressed = false;
+        } else if toggle_capsule {
+            self.toggle_requested = true;
         }
         events.retain(|event| {
             if consume_escape
@@ -393,48 +396,53 @@ impl CapsuleState {
             {
                 return false;
             }
-            if consume_pointer {
-                return match event {
-                    egui::Event::PointerButton { pos, .. } => {
-                        !(capsule_sequence
-                            && matches!(
-                                event,
-                                egui::Event::PointerButton {
-                                    button: egui::PointerButton::Primary,
-                                    ..
-                                }
-                            ))
-                            && !capsule.is_some_and(|rect| rect.contains(*pos))
-                            && !(was_open && popup.is_some_and(|rect| rect.contains(*pos)))
-                            && !dismiss
+            match event {
+                egui::Event::PointerButton { pos, pressed, .. } => {
+                    let in_capsule = capsule.is_some_and(|rect| rect.contains(*pos));
+                    let in_popup = was_open && popup.is_some_and(|rect| rect.contains(*pos));
+                    if consume_capsule && (in_capsule || (capsule_sequence && !*pressed)) {
+                        return false;
                     }
-                    egui::Event::PointerMoved(pos) => {
-                        !(was_open && popup.is_some_and(|rect| rect.contains(*pos)))
+                    if consume_dismiss_press && *pressed && !in_capsule && !in_popup {
+                        return false;
                     }
-                    _ => true,
-                };
+                    true
+                }
+                _ => true,
             }
-            true
         });
-        if dismiss {
-            self.capsule_pressed = false;
-        }
     }
 
     pub fn take_budget_request(&mut self) -> Option<Budget> {
         self.budget_requested.take()
     }
 
+    pub fn take_budget_error(&mut self) -> Option<&'static str> {
+        self.budget_error.take()
+    }
+
+    pub fn restore_budget_input(&mut self, budget: Budget) {
+        self.custom_input = budget.bytes().to_string();
+    }
+
     pub fn show(&mut self, ui: &mut Ui, telemetry: TelemetryReadout, compact: bool) -> Response {
+        self.show_with_language(ui, telemetry, compact, Language::En)
+    }
+
+    pub fn show_with_language(
+        &mut self,
+        ui: &mut Ui,
+        telemetry: TelemetryReadout,
+        compact: bool,
+        language: Language,
+    ) -> Response {
         let channel = telemetry.gpu;
         let health = VramHealth::from_reading(channel);
         let label = format_capsule(channel, compact);
         let response = ui
             .allocate_response(vec2(if compact { 82. } else { 168. }, 28.), Sense::click())
             .on_hover_ui(|ui| {
-                ui.label(
-                    i18n::text("top.vram_health", i18n::Language::En).unwrap_or("VRAM health"),
-                );
+                ui.label(i18n::text("top.vram_health", language).unwrap_or("VRAM health"));
                 match channel {
                     ChannelReading::Available(reading) if reading.budget_bytes > 0 => {
                         ui.monospace(format!(
@@ -443,8 +451,8 @@ impl CapsuleState {
                         ));
                     }
                     _ => {
-                        let unavailable = i18n::text("top.vram_unavailable", i18n::Language::En)
-                            .unwrap_or("Unavailable");
+                        let unavailable =
+                            i18n::text("top.vram_unavailable", language).unwrap_or("Unavailable");
                         let quota = channel.budget_bytes();
                         if quota == 0 {
                             ui.colored_label(theme::MUTED, unavailable);
@@ -488,20 +496,18 @@ impl CapsuleState {
                             // card at exactly 300pt across all window sizes.
                             ui.set_width(278.);
                             ui.strong(
-                                i18n::text("top.vram_health", i18n::Language::En)
-                                    .unwrap_or("VRAM health"),
+                                i18n::text("top.vram_health", language).unwrap_or("VRAM health"),
                             );
                             ui.colored_label(
                                 health.color(),
                                 match health {
                                     VramHealth::Healthy => {
-                                        i18n::text("state.ready", i18n::Language::En)
-                                            .unwrap_or("Ready")
+                                        i18n::text("state.ready", language).unwrap_or("Ready")
                                     }
                                     VramHealth::Warning => "75–90%",
                                     VramHealth::Danger => ">90%",
                                     VramHealth::Missing => {
-                                        i18n::text("top.vram_unavailable", i18n::Language::En)
+                                        i18n::text("top.vram_unavailable", language)
                                             .unwrap_or("Unavailable")
                                     }
                                 },
@@ -509,76 +515,76 @@ impl CapsuleState {
                             ui.separator();
                             show_channel(
                                 ui,
-                                i18n::text("top.vram_gpu", i18n::Language::En).unwrap_or("GPU"),
+                                i18n::text("top.vram_gpu", language).unwrap_or("GPU"),
                                 telemetry.gpu,
                             );
                             show_channel(
                                 ui,
-                                i18n::text("top.vram_host", i18n::Language::En).unwrap_or("Host"),
+                                i18n::text("top.vram_host", language).unwrap_or("Host"),
                                 telemetry.host,
                             );
                             ui.separator();
                             ui.strong(
-                                i18n::text("top.vram_budget", i18n::Language::En)
-                                    .unwrap_or("VRAM budget"),
+                                i18n::text("top.vram_budget", language).unwrap_or("VRAM budget"),
                             );
                             ui.horizontal_wrapped(|ui| {
-                                for budget in [Budget::Lite, Budget::Standard, Budget::Pro] {
+                                for (budget, key) in [
+                                    (Budget::Lite, "vram.lite"),
+                                    (Budget::Standard, "vram.std"),
+                                    (Budget::Pro, "vram.pro"),
+                                ] {
                                     let active = telemetry.gpu.budget_bytes() == budget.bytes();
                                     let response = ui
                                         .add_enabled(
                                             !active,
-                                            egui::Button::new(budget_name(budget)),
+                                            egui::Button::new(
+                                                i18n::text(key, language).unwrap_or("Budget"),
+                                            ),
                                         )
                                         .on_disabled_hover_text(
-                                            i18n::text(
-                                                "top.vram_budget_started",
-                                                i18n::Language::En,
-                                            )
-                                            .unwrap_or("Budget updated"),
+                                            i18n::text("top.vram_budget_current", language)
+                                                .unwrap_or("Current budget"),
                                         );
                                     if response.clicked() {
+                                        self.budget_error = None;
                                         self.budget_requested = Some(budget);
                                     }
                                 }
-                                let active = ![
-                                    Budget::Lite.bytes(),
-                                    Budget::Standard.bytes(),
-                                    Budget::Pro.bytes(),
-                                ]
-                                .contains(&telemetry.gpu.budget_bytes());
-                                let response = ui.add_enabled(
-                                    !active,
-                                    egui::Button::new(budget_name(Budget::Custom(
-                                        telemetry.gpu.budget_bytes(),
-                                    ))),
-                                );
-                                if response.clicked() {
-                                    self.custom_input = telemetry.gpu.budget_bytes().to_string();
-                                }
                             });
                             ui.horizontal(|ui| {
-                                ui.label("Custom");
+                                ui.label(
+                                    i18n::text("top.vram_custom_bytes", language)
+                                        .unwrap_or("Custom (bytes)"),
+                                );
+                                if self.custom_input.is_empty() {
+                                    self.custom_input = telemetry.gpu.budget_bytes().to_string();
+                                }
                                 let edit = ui.add(
                                     egui::TextEdit::singleline(&mut self.custom_input)
-                                        .desired_width(110.),
+                                        .desired_width(130.),
                                 );
                                 if edit.lost_focus()
                                     && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                                    && let Some(bytes) = self
-                                        .custom_input
-                                        .trim()
-                                        .parse::<u64>()
-                                        .ok()
-                                        .filter(|bytes| *bytes > 0)
                                 {
-                                    self.budget_requested = Some(Budget::Custom(bytes));
+                                    let old = telemetry.gpu.budget_bytes();
+                                    match parse_custom_budget(&self.custom_input) {
+                                        Ok(budget) => {
+                                            self.budget_error = None;
+                                            self.budget_requested = Some(budget);
+                                        }
+                                        Err(key) => {
+                                            self.custom_input = old.to_string();
+                                            self.budget_error = Some(key);
+                                        }
+                                    }
                                 }
                             });
-                            ui.weak(
-                                i18n::text("top.vram_reserved_b5b6", i18n::Language::En)
-                                    .unwrap_or("B5/B6 data slots reserved"),
-                            );
+                            if let Some(key) = self.budget_error {
+                                ui.colored_label(
+                                    theme::DANGER,
+                                    i18n::text(key, language).unwrap_or("Invalid budget"),
+                                );
+                            }
                         });
                 });
             self.popup_rect = Some(popup.response.rect);
@@ -661,6 +667,21 @@ mod tests {
         assert_eq!(
             VramHealth::from_reading(reading(1, 0, 0)),
             VramHealth::Missing
+        );
+    }
+
+    #[test]
+    fn custom_budget_rejects_empty_negative_zero_overflow_and_startup() {
+        for input in ["", "-1", "0", "18446744073709551616"] {
+            assert_eq!(parse_custom_budget(input), Err("top.vram_budget_invalid"));
+        }
+        assert_eq!(
+            parse_custom_budget(&(Budget::STARTUP_BYTES - 1).to_string()),
+            Err("top.vram_budget_startup")
+        );
+        assert_eq!(
+            parse_custom_budget(&Budget::STARTUP_BYTES.to_string()),
+            Ok(Budget::Custom(Budget::STARTUP_BYTES))
         );
     }
 

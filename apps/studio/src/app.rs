@@ -727,6 +727,12 @@ pub(crate) struct Studio {
     targets: targets::Targets,
     telemetry: telemetry::TelemetrySampler,
     presented: telemetry::PresentedFrameTracker,
+    presented_scene: Option<
+        Vec<(
+            pensieve_application::viewer::SceneNodeId,
+            pensieve_application::viewer::AssetId,
+        )>,
+    >,
     compact_scene: bool,
     actions: Option<pensieve_studio::project_actions::Panel>,
     project: Option<pensieve_ui::project::Desktop<pensieve_project::Project>>,
@@ -814,6 +820,7 @@ impl Studio {
             targets: Default::default(),
             telemetry,
             presented: Default::default(),
+            presented_scene: None,
             compact_scene: false,
             actions: None,
             project: std::env::args_os()
@@ -897,6 +904,7 @@ impl Studio {
             self.preferences.budget = pensieve_gpu::Budget::Standard;
             self.shell.warning = Some("top.vram_budget_failed");
         }
+        self.telemetry.invalidate();
         self.hud.overlays = self.preferences.overlays;
         if let Some(d) = &mut self.input {
             d.grid = self.preferences.overlays.grid;
@@ -1721,6 +1729,43 @@ impl Studio {
     }
 }
 
+impl Studio {
+    pub(crate) fn apply_budget_request(&mut self, ctx: &egui::Context) {
+        let Some(budget) = self.shell.budget_request.take() else {
+            return;
+        };
+        match self.viewer.gpu().change_budget(budget) {
+            Ok(()) => {
+                self.telemetry.invalidate();
+                let effective = self.viewer.gpu().ledger().budget();
+                self.preferences.budget = effective;
+                self.shell.vram.restore_budget_input(effective);
+                self.shell.warning = Some("top.vram_budget_started");
+                if let Some(path) = &self.preference_file
+                    && self.preferences.save(path).is_err()
+                {
+                    self.shell.warning = Some("error.preference_write");
+                }
+                ctx.request_repaint();
+            }
+            Err(pensieve_gpu::BudgetError::InUse { .. }) => {
+                self.shell
+                    .vram
+                    .restore_budget_input(self.viewer.gpu().ledger().budget());
+                self.shell.warning = Some("top.vram_budget_in_use");
+                ctx.request_repaint();
+            }
+            Err(_) => {
+                self.shell
+                    .vram
+                    .restore_budget_input(self.viewer.gpu().ledger().budget());
+                self.shell.warning = Some("top.vram_budget_failed");
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if self.exit_guard.pending().is_some() {
@@ -2538,6 +2583,27 @@ impl Studio {
                 self.hud.clear();
                 request
             };
+            let presented_instances = request
+                .instances()
+                .map(|instances| {
+                    instances
+                        .iter()
+                        .map(|instance| (instance.node, instance.asset))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|| {
+                    request
+                        .asset()
+                        .map(|asset| vec![(node, asset)])
+                        .unwrap_or_default()
+                });
+            if presented_instances.is_empty() {
+                self.presented.reset();
+                self.presented_scene = None;
+            } else if self.presented_scene.as_ref() != Some(&presented_instances) {
+                self.presented.reset();
+                self.presented_scene = Some(presented_instances.clone());
+            }
             let sample = if let Some(asset) = editing {
                 self.viewport.suspend();
                 self.selections.get_mut(&asset).unwrap().show(
@@ -2573,24 +2639,27 @@ impl Studio {
                 self.sampled_request = Some(displayed.clone());
                 self.sampled = Some((rect, frame.id(), frame.generation(), frame.slot()));
             }
-            let model = self
-                .viewer
-                .selected_asset()
-                .map(|info| telemetry::PresentedTelemetry {
-                    points: info.points as u64,
-                    sh_degree: if request
-                        .instances()
-                        .is_some_and(|instances| instances.len() > 1)
-                    {
-                        None
-                    } else {
-                        Some(info.sh_count as u32)
-                    },
-                    ..Default::default()
-                });
+            let mut points = 0_u64;
+            let mut degrees = Vec::with_capacity(presented_instances.len());
+            let mut selected = 0_u64;
+            for (_, asset) in &presented_instances {
+                if let Some(host) = self.assets.get(*asset) {
+                    let parameters = host.points().parameters();
+                    points = points.saturating_add(parameters.len() as u64);
+                    degrees.push(parameters.sh_count().isqrt().saturating_sub(1) as u32);
+                }
+                if let Some(selection) = self.selections.get(asset) {
+                    selected = selected.saturating_add(selection.selection().total_count() as u64);
+                }
+            }
+            let model = telemetry::PresentedTelemetry {
+                points,
+                sh_degree: telemetry::PresentedTelemetry::mixed_sh(degrees),
+                selection: selected,
+                ..Default::default()
+            };
             let at = Duration::from_secs_f64(ui.input(|input| input.time.max(0.0)));
-            self.presented
-                .record(Some(frame.id()), at, model.unwrap_or_default());
+            self.presented.record(Some(frame.id()), at, model);
             let image = pensieve_ui::native_viewport(&frame, current);
             let painter = ui.painter().with_clip_rect(rect);
             let overlays = self.preferences.overlays;
@@ -2662,7 +2731,7 @@ impl Studio {
                         frame_ms: sample.frame_ms,
                         points: sample.points,
                         sh_degree: sample.sh_degree,
-                        selected: 0,
+                        selected: sample.selection,
                     },
                 );
             }

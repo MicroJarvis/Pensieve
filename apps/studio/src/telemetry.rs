@@ -83,13 +83,9 @@ impl PresentedFrameTracker {
         if self.last_frame == Some(id) {
             return false;
         }
-        let fps = self.last_present.map(|previous| {
+        let fps = self.last_present.and_then(|previous| {
             let delta = at.saturating_sub(previous).as_secs_f64();
-            if delta > 0.0 {
-                1.0 / delta
-            } else {
-                f64::INFINITY
-            }
+            (delta > 0.0).then(|| 1.0 / delta)
         });
         self.last_frame = Some(id);
         self.last_present = Some(at);
@@ -147,6 +143,12 @@ mod frame_tests {
             PresentedTelemetry::default()
         ));
         assert!((tracker.snapshot().fps.unwrap() - 24.3902439).abs() < 0.001);
+        assert!(tracker.record(
+            Some(9),
+            Duration::from_millis(41),
+            PresentedTelemetry::default()
+        ));
+        assert!(tracker.snapshot().fps.is_none());
     }
     #[test]
     fn exact_thresholds_and_mixed_sh() {

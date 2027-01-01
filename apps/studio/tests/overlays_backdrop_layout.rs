@@ -302,7 +302,7 @@ fn corners(d: &mut Desktop, root: &Path) {
                 regions[..i].iter().all(|other| !r.intersects(*other)),
                 "{i} {regions:?}"
             );
-            if i < 9 {
+            if i < 10 && i != 9 {
                 assert!(d.native.app.hud.captures(r.center()));
             }
             if i == 0 {
@@ -329,7 +329,7 @@ fn corners(d: &mut Desktop, root: &Path) {
             (6, "Ground grid"),
             (7, "Ortho"),
             (8, "Inspect view"),
-            (9, "Cancel"),
+            (10, "Cancel"),
         ] {
             assert!(
                 d.labels

@@ -136,6 +136,7 @@ pub struct Hud {
     inspect_rect: Option<Rect>,
     mode_rect: Option<Rect>,
     projection_rect: Option<Rect>,
+    telemetry_rect: Option<Rect>,
     ortho_disabled: bool,
     axis_points: [(Pos2, AxisPreset, f32); 6],
     pointer: Option<Pos2>,
@@ -147,7 +148,8 @@ pub struct Hud {
 }
 
 impl Hud {
-    pub fn show_telemetry(&self, painter: &Painter, viewport: Rect, state: FrameHudState) {
+    pub fn show_telemetry(&mut self, painter: &Painter, viewport: Rect, state: FrameHudState) {
+        self.telemetry_rect = None;
         if !viewport.is_positive() {
             return;
         }
@@ -162,6 +164,7 @@ impl Hud {
                 22.,
             ),
         );
+        self.telemetry_rect = Some(rect);
         painter.rect_filled(rect, 7., Color32::from_rgba_unmultiplied(22, 28, 40, 220));
         painter.text(
             rect.center(),
@@ -179,7 +182,7 @@ impl Hud {
         };
     }
 
-    pub fn rects(&self) -> [Option<Rect>; 9] {
+    pub fn rects(&self) -> [Option<Rect>; 10] {
         [
             self.axis_rect,
             self.focus_rect,
@@ -190,6 +193,7 @@ impl Hud {
             self.card,
             self.badge,
             self.inspect_label,
+            self.telemetry_rect,
         ]
     }
 
@@ -815,10 +819,16 @@ impl Hud {
         self.ortho_disabled = playing;
         let fits = |rect: Rect| {
             viewport.shrink(6.).contains_rect(rect)
-                && [Some(axis), Some(focus), self.inspect_rect, avoid]
-                    .into_iter()
-                    .flatten()
-                    .all(|other| !rect.intersects(other))
+                && [
+                    Some(axis),
+                    Some(focus),
+                    self.inspect_rect,
+                    self.telemetry_rect,
+                    avoid,
+                ]
+                .into_iter()
+                .flatten()
+                .all(|other| !rect.intersects(other))
         };
         let top = axis.bottom() + 8.;
         let size = Vec2::new(112., 24.);
@@ -881,7 +891,18 @@ impl Hud {
                 viewport.left_bottom() + Vec2::new(12., -36.),
                 Vec2::new(56., 24.),
             );
-            if fits(badge) && !self.projection_rect.is_some_and(|r| r.intersects(badge)) {
+            let badge = [
+                badge,
+                self.telemetry_rect
+                    .map(|rect| rect.translate(Vec2::new(rect.width() + 8., 0.)))
+                    .unwrap_or(badge),
+                self.telemetry_rect
+                    .map(|rect| rect.translate(Vec2::new(0., -32.)))
+                    .unwrap_or(badge),
+            ]
+            .into_iter()
+            .find(|candidate| fits(*candidate));
+            if let Some(badge) = badge {
                 self.badge = Some(badge);
                 painter.rect_filled(badge, 8., background);
                 painter.text(
