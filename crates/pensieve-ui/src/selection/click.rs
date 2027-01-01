@@ -589,6 +589,7 @@ impl ClickViewport {
 
     /// Keep the per-instance sets across hide/show and workspace changes.
     pub fn suspend(&mut self) {
+        self.clear_after_frame = false;
         self.cancel_gesture();
         self.clear = false;
         self.wireframe = false;
@@ -682,7 +683,7 @@ impl ClickViewport {
         self.panel.trigger_special_apply();
     }
 
-    pub fn apply_opacity_for_test(
+    pub fn apply_opacity(
         &mut self,
         gpu: &Gpu,
         brush: &BrushViewer,
@@ -849,6 +850,7 @@ impl ClickViewport {
         node: SceneNodeId,
         ids: &BTreeSet<pensieve_scene::StablePointId>,
     ) -> Result<(), Failure> {
+        self.clear_after_frame = false;
         let display = self.shown.as_ref().ok_or(EditError::StaleFrame)?;
         let lease = self.lease.ok_or(EditError::StaleLease)?;
         let active = self.run.pick_instance(lease, &display.frame, node)?;
@@ -873,6 +875,7 @@ impl ClickViewport {
         node: SceneNodeId,
         ids: &BTreeSet<pensieve_scene::StablePointId>,
     ) -> Result<bool, Failure> {
+        self.clear_after_frame = false;
         if self.shown.is_none() || self.lease.is_none() {
             return Ok(false);
         }
@@ -881,6 +884,7 @@ impl ClickViewport {
     }
 
     pub fn undo_selection(&mut self, gpu: &Gpu, node: SceneNodeId) -> Result<bool, Failure> {
+        self.clear_after_frame = false;
         if self.selection_cursor == 0 {
             return Ok(false);
         }
@@ -891,6 +895,7 @@ impl ClickViewport {
     }
 
     pub fn redo_selection(&mut self, gpu: &Gpu, node: SceneNodeId) -> Result<bool, Failure> {
+        self.clear_after_frame = false;
         if self.selection_cursor + 1 >= self.selection_history.len() {
             return Ok(false);
         }
@@ -2349,6 +2354,9 @@ impl ClickViewport {
             if clear {
                 self.clear = true;
             }
+            if apply_special {
+                self.panel.trigger_special_apply();
+            }
             ui.ctx().request_repaint();
             return Ok(sample);
         };
@@ -2373,6 +2381,8 @@ impl ClickViewport {
                 let remaining = due.saturating_duration_since(Instant::now());
                 if !remaining.is_zero() {
                     ui.ctx().request_repaint_after(remaining);
+                } else {
+                    ui.ctx().request_repaint();
                 }
             }
         } else {

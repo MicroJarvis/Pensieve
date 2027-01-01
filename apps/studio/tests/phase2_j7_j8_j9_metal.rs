@@ -163,6 +163,14 @@ fn phase2_j7_j8_j9_studio_default_darkroom_offscreen_metal() {
         );
         assert!(!desktop.native.app.exit_dirty());
 
+        let old_selection = selected(desktop);
+        desktop.native.app.phase2_set_opacity_range(1.0, 1.0);
+        desktop.draw(vec![]);
+        assert!(desktop.native.app.phase2_preview_ids().unwrap().is_empty());
+        sleep(Duration::from_millis(100));
+        desktop.draw(vec![]);
+        assert!(desktop.native.app.phase2_preview_ids().unwrap().is_empty());
+
         desktop.native.app.phase2_set_opacity_range(0.0, 1.0);
         desktop.draw(vec![]);
         assert!(desktop.native.app.phase2_preview_ids().unwrap().is_empty());
@@ -174,6 +182,7 @@ fn phase2_j7_j8_j9_studio_default_darkroom_offscreen_metal() {
         settle(desktop);
         let all = selected(desktop);
         assert_eq!(all.len(), 4);
+        assert!(all.is_superset(&old_selection));
 
         // Selection-only history is clean and remains GPU-backed through
         // invert, undo, and redo.
@@ -190,17 +199,31 @@ fn phase2_j7_j8_j9_studio_default_darkroom_offscreen_metal() {
 
         // J8. The running/cancel controls are bilingual, Escape cancels the
         // worker, and an empty result keeps the old selection.
+        select_all(desktop);
+        let old_selection = selected(desktop);
+        assert_eq!(old_selection.len(), 4);
         desktop.native.app.phase2_execute_command(Command::Outlier);
         settle(desktop);
         desktop.native.app.phase2_set_outlier_query(0.0001, 100);
-        let old_selection = selected(desktop);
         desktop.native.app.phase2_trigger_special_apply();
         desktop.draw(vec![]);
         desktop.language(Language::Zh);
         desktop.draw(vec![]);
         assert!(i18n::text("selection.outlier_running", Language::Zh).is_some());
         assert!(i18n::text("selection.outlier_cancel", Language::Zh).is_some());
-        key(desktop, Key::Escape, false);
+        let cancel_label = i18n::text("selection.outlier_cancel", Language::Zh).unwrap();
+        if desktop.has(cancel_label) {
+            desktop.click(desktop.label(cancel_label));
+        }
+        settle(desktop);
+        assert_eq!(selected(desktop), old_selection);
+        desktop.native.app.phase2_trigger_special_apply();
+        desktop.draw(vec![]);
+        desktop.native.app.phase2_set_outlier_query(0.0002, 100);
+        desktop.draw(vec![]);
+        if desktop.has(cancel_label) {
+            key(desktop, Key::Escape, false);
+        }
         settle(desktop);
         assert_eq!(selected(desktop), old_selection);
         desktop.language(Language::En);
@@ -218,6 +241,12 @@ fn phase2_j7_j8_j9_studio_default_darkroom_offscreen_metal() {
         settle(desktop);
         assert!(selected(desktop).is_empty());
         assert!(desktop.native.app.phase2_selection_snapshot().unwrap().2);
+        desktop.native.app.phase2_execute_command(Command::Undo);
+        settle(desktop);
+        assert_eq!(selected(desktop), all);
+        desktop.native.app.phase2_execute_command(Command::Redo);
+        settle(desktop);
+        assert!(selected(desktop).is_empty());
         desktop.native.app.phase2_execute_command(Command::Isolate);
         settle(desktop);
         assert!(!desktop.native.app.phase2_selection_snapshot().unwrap().2);
@@ -225,14 +254,32 @@ fn phase2_j7_j8_j9_studio_default_darkroom_offscreen_metal() {
 
         // Hide and logical delete clear the live GPU selection as one editor
         // transaction. Undo restores both the modifier and the old selection.
-        select_all(desktop);
+        key(desktop, Key::Escape, false);
+        settle(desktop);
+        assert!(selected(desktop).is_empty());
+        desktop.native.app.phase2_execute_command(Command::Opacity);
+        settle(desktop);
+        desktop.native.app.phase2_set_opacity_range(0.5, 0.5);
+        sleep(Duration::from_millis(100));
+        desktop.draw(vec![]);
+        desktop.native.app.phase2_apply_opacity();
+        desktop.draw(vec![]);
+        settle(desktop);
         let before_hide = selected(desktop);
-        assert_eq!(before_hide.len(), 4, "selection before hide");
+        assert_eq!(before_hide.len(), 1, "selection before hide");
         desktop.native.app.phase2_execute_command(Command::Hide);
         settle(desktop);
+        assert!(selected(desktop).is_empty());
         desktop.native.app.phase2_execute_command(Command::Undo);
         settle(desktop);
         assert_eq!(selected(desktop), before_hide);
+        desktop.native.app.phase2_execute_command(Command::Redo);
+        settle(desktop);
+        assert!(selected(desktop).is_empty());
+        key(desktop, Key::Escape, false);
+        settle(desktop);
+        select_all(desktop);
+        assert!(selected(desktop).len() >= 3, "visible points after hide");
 
         // DLG-18 uses the production confirmation modal. Cancel keeps the
         // selection and document unchanged, while confirmation performs the
@@ -241,11 +288,16 @@ fn phase2_j7_j8_j9_studio_default_darkroom_offscreen_metal() {
         assert!(i18n::text("selection.delete_all_title", Language::Zh).is_some());
         assert!(i18n::text("selection.delete_all_cancel", Language::En).is_some());
         assert!(i18n::text("selection.delete_all_confirm", Language::Zh).is_some());
-        if desktop.has("Task failed") {
-            desktop.click(desktop.label("Close"));
-            settle(desktop);
-        }
+        assert!(!desktop.has("Task failed"));
+        let visible_after_hide: BTreeSet<_> = all.difference(&before_hide).copied().collect();
+        desktop
+            .native
+            .app
+            .phase2_restore_selection(visible_after_hide.clone());
+        settle(desktop);
         let before_delete_all = selected(desktop);
+        assert_eq!(before_delete_all, visible_after_hide);
+        let dirty_before_confirmation = desktop.native.app.exit_dirty();
         key(desktop, Key::Delete, false);
         desktop.draw(vec![]);
         assert!(desktop.has("Delete all"));
@@ -253,8 +305,26 @@ fn phase2_j7_j8_j9_studio_default_darkroom_offscreen_metal() {
         desktop.click(desktop.label("Cancel"));
         settle(desktop);
         assert_eq!(selected(desktop), before_delete_all);
-        assert!(!desktop.native.app.exit_dirty());
+        assert_eq!(desktop.native.app.exit_dirty(), dirty_before_confirmation);
 
+        let stale_selection = selected(desktop);
+        desktop.native.app.phase2_reject_stale_delete_confirmation();
+        settle(desktop);
+        assert_eq!(selected(desktop), stale_selection);
+        assert_eq!(
+            desktop.native.app.phase2_warning(),
+            Some("selection.confirm_stale")
+        );
+        assert!(!desktop.has("Delete all"));
+        desktop.click(desktop.label("Close"));
+        settle(desktop);
+
+        desktop
+            .native
+            .app
+            .phase2_restore_selection(visible_after_hide.clone());
+        settle(desktop);
+        assert_eq!(selected(desktop), before_delete_all);
         key(desktop, Key::Delete, false);
         desktop.click(desktop.label("Delete all"));
         settle(desktop);

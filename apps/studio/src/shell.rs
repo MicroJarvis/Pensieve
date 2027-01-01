@@ -14,7 +14,7 @@ use pensieve_studio::input::Action;
 use pensieve_ui::export::{self as wizard, Scope};
 use pensieve_ui::{
     chrome::{self, Chrome, Side, tool},
-    commands::{Command, Disabled, Mode},
+    commands::{COMMANDS, Command, Disabled, Mode},
     drawer::Drawer,
     icons::Icon,
     scene::prefixed_highlighted_job,
@@ -335,6 +335,9 @@ impl Studio {
     }
 
     fn apply_point_modifier_in_edit(&mut self, modifier: Modifier) {
+        if self.scene_read_only() {
+            return;
+        }
         let Some(node) = self.targets.active().or(self.viewer.preview()) else {
             self.notice = Some(self.tr("scene.select_instance_before_edit").into());
             return;
@@ -405,10 +408,11 @@ impl Studio {
             return;
         }
         if self.shell.mode == Mode::Clean {
-            if let Some(selection) = self.selections.get_mut(&node) {
-                let _ = selection.clear_selection_for_edit(self.viewer.gpu(), node);
-            }
-            if let Some(selection) = self.selections.get_mut(&node) {
+            if let Some(selection) = self.selections.get_mut(&node)
+                && selection
+                    .clear_selection_for_edit(self.viewer.gpu(), node)
+                    .is_err()
+            {
                 selection.request_clear_selection_for_edit();
             }
         } else {
@@ -790,8 +794,7 @@ impl Studio {
     pub(crate) fn phase2_apply_opacity(&mut self) {
         if let Some(node) = self.phase2_active_node()
             && let Some(selection) = self.selections.get_mut(&node)
-            && let Err(error) =
-                selection.apply_opacity_for_test(self.viewer.gpu(), &self.brush, node)
+            && let Err(error) = selection.apply_opacity(self.viewer.gpu(), &self.brush, node)
         {
             self.error = Some(error.to_string());
         }
@@ -811,12 +814,53 @@ impl Studio {
         self.selections.get(&node)?.last_record().cloned()
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_warning(&self) -> Option<&'static str> {
+        self.shell.warning
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_restore_selection(
+        &mut self,
+        ids: BTreeSet<pensieve_scene::StablePointId>,
+    ) {
+        if let Some(node) = self.phase2_active_node()
+            && let Some(selection) = self.selections.get_mut(&node)
+            && let Err(error) = selection.restore_ids(self.viewer.gpu(), node, &ids)
+        {
+            self.error = Some(error.to_string());
+        }
+    }
+
     pub(super) fn begin_delete_all_confirmation(
         &mut self,
         frozen: pensieve_ui::commands::PointSet,
     ) {
         self.shell.pending_delete_all = Some(frozen);
         self.shell.dialog = Dialog::ConfirmDeleteAll;
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_begin_stale_delete_confirmation(&mut self) {
+        let Some(mut frozen) = self
+            .input
+            .as_ref()
+            .and_then(|input| input.context.point_set)
+        else {
+            return;
+        };
+        frozen.total = frozen.total.saturating_add(1);
+        self.begin_delete_all_confirmation(frozen);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_reject_stale_delete_confirmation(&mut self) {
+        self.phase2_begin_stale_delete_confirmation();
+        self.finish_delete_all_confirmation(true);
     }
 
     fn finish_delete_all_confirmation(&mut self, confirmed: bool) {
@@ -832,11 +876,20 @@ impl Studio {
             dispatch.sync_scene(&self.viewer, self.selecting, self.shell.busy);
         }
         self.sync_shell();
-        let valid = self
-            .input
-            .as_ref()
-            .is_some_and(|dispatch| dispatch.context.point_set == Some(frozen));
-        if valid {
+        let valid = self.input.as_ref().and_then(|dispatch| {
+            let descriptor = COMMANDS
+                .iter()
+                .find(|descriptor| descriptor.command == Command::Delete)?;
+            descriptor
+                .confirm_delete_all(frozen, &dispatch.context)
+                .ok()
+                .filter(|_| {
+                    dispatch.context.selected_points == frozen.total
+                        && !dispatch.context.read_only
+                        && !dispatch.context.busy
+                })
+        });
+        if valid.is_some() {
             self.execute_shell(Command::Delete);
         } else {
             self.shell.warning = Some("selection.confirm_stale");
