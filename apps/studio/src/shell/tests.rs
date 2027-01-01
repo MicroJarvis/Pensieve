@@ -640,6 +640,16 @@ impl Desktop {
         for (label, path) in [("Export PLY", ply), ("Export SOG", sog)] {
             self.draw(vec![]);
             self.click(self.label(label));
+            let started = std::time::Instant::now();
+            while self.native.app.export_active() {
+                assert!(started.elapsed().as_secs() < 30, "{label} timed out");
+                self.draw(vec![]);
+            }
+            assert_eq!(
+                self.native.app.export_status,
+                Some("menu.export_complete"),
+                "{label} failed, was cancelled or did not start"
+            );
             assert!(path.exists(), "{:?}", self.native.app.export_status);
             println!("ENTRY {label} bytes={}", path.metadata().unwrap().len());
         }

@@ -595,9 +595,58 @@ entries![
     ),
     (
         "export.draft_only",
-        "体积估算不含文件头，实际压缩率取决于内容。确认草稿不会写入文件。",
-        "Size excludes headers and varies with compression. Confirming this draft will not write a file."
+        "多模型合并仅支持预检。请选择单个实例后导出，确认草稿不会写入文件。",
+        "Multi-model merging is preview only. Select one instance to export. Confirming this draft writes no file."
     ),
+    (
+        "export.import_history",
+        "导入记录与诊断",
+        "Import history and diagnostics"
+    ),
+    ("export.publish", "开始导出", "Start export"),
+    (
+        "export.no_replace",
+        "仅导出该资产的原始版本，不合并场景变换。已有文件将保留，请使用新文件名。",
+        "Exports the asset in its own frame. Choose a new name to preserve existing files."
+    ),
+    ("export.busy", "导出中 {percent}%", "Exporting {percent}%"),
+    ("export.encoding", "正在编码", "Encoding"),
+    ("export.writing", "正在写入", "Writing"),
+    ("export.publishing", "正在发布", "Publishing"),
+    (
+        "export.wait",
+        "正在等待导出安全结束…",
+        "Waiting for export to finish safely…"
+    ),
+    (
+        "export.exists",
+        "目标文件已存在。请改用新文件名。",
+        "File already exists. Choose a new name."
+    ),
+    (
+        "export.unavailable",
+        "源版本不可用，请重新选择模型。",
+        "Source version unavailable. Select the model again."
+    ),
+    (
+        "export.encode_error",
+        "编码失败，请检查模型数据和参数。",
+        "Encoding failed. Check the model and settings."
+    ),
+    (
+        "export.write_error",
+        "写入失败，请检查输出路径、权限和磁盘空间。",
+        "Write failed. Check the path, permissions and free space."
+    ),
+    ("export.failed", "导出失败", "Export failed"),
+    ("export.details", "查看原因", "View reason"),
+    ("export.copy_details", "复制详情", "Copy details"),
+    ("export.locate", "定位结果", "Locate result"),
+    ("export.clear", "清除导出记录", "Clear completed exports"),
+    ("export.dismiss", "收起", "Dismiss"),
+    ("export.version", "SOG 版本", "SOG version"),
+    ("export.exported", "已导出 {path}", "Exported {path}"),
+    ("export.step", "第 {step} 步", "Step {step}"),
     ("export.start", "确认草稿", "Confirm draft"),
     ("export.cancel", "取消", "Cancel"),
     ("menu.legacy_export", "旧版直接导出", "Legacy direct export"),

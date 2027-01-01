@@ -536,7 +536,14 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
     };
     let mut dismiss = false;
     ui.horizontal_wrapped(|ui| {
-        ui.label(format!("{:?} · Step {}", report.status, report.step));
+        ui.label(
+            pensieve_ui::i18n::format(
+                "export.step",
+                studio.preferences.language,
+                &[("step", &report.step.to_string())],
+            )
+            .unwrap(),
+        );
         if let Some(summary) = &report.evaluation {
             for (name, metric) in &summary.metrics {
                 if let MetricResult::Available { value } = metric {
@@ -550,66 +557,53 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
                 }
             }
         }
-        dismiss = ui.small_button("Dismiss").clicked();
+        dismiss = ui.small_button(studio.tr("export.dismiss")).clicked();
     });
     if let Some(path) = &report.export {
-        ui.add(egui::Label::new(format!("Exported {}", path.display())).truncate())
-            .on_hover_text(path.display().to_string());
+        ui.add(
+            egui::Label::new(
+                pensieve_ui::i18n::format(
+                    "export.exported",
+                    studio.preferences.language,
+                    &[("path", &path.display().to_string())],
+                )
+                .unwrap(),
+            )
+            .truncate(),
+        )
+        .on_hover_text(path.display().to_string());
     }
     if let Some(error) = &report.reason {
         ui.colored_label(ui.visuals().error_fg_color, error);
     }
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Export PLY").clicked() {
-            let path = Path::new(&studio.save_as);
-            studio.export_status = Some(
-                match pensieve_application::pipeline::export_model(
-                    studio.viewer.gpu(),
-                    &studio.brush,
-                    version,
-                    path,
-                    &Cancellation::default(),
-                ) {
-                    Ok(()) => format!("Saved {}", path.display()),
-                    Err(e) => format!("Export failed · {e}"),
-                },
-            );
+        if ui
+            .add_enabled(
+                !studio.export_active(),
+                egui::Button::new(studio.tr("menu.export_ply")),
+            )
+            .clicked()
+        {
+            studio.direct_export(version, true, ui.ctx());
         }
         ui.add(egui::TextEdit::singleline(&mut studio.save_as).desired_width(240.));
     });
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Export SOG").clicked() {
-            let path = Path::new(&studio.save_sog_as);
-            studio.export_status = Some(
-                match pensieve_application::pipeline::export_model_version(
-                    studio.viewer.gpu(),
-                    &studio.brush,
-                    version,
-                    path,
-                    Some(if studio.sog_version == 2 {
-                        pensieve_io::sog::SogVersion::V2
-                    } else {
-                        pensieve_io::sog::SogVersion::V3
-                    }),
-                    &Cancellation::default(),
-                ) {
-                    Ok(()) => format!("Saved {}", path.display()),
-                    Err(e) => format!("Export failed · {e}"),
-                },
-            );
+        if ui
+            .add_enabled(
+                !studio.export_active(),
+                egui::Button::new(studio.tr("menu.export_sog")),
+            )
+            .clicked()
+        {
+            studio.direct_export(version, false, ui.ctx());
         }
-        ui.label("SOG version");
-        let supported = (2..=3).contains(&studio.sog_version);
-        let mut version = egui::DragValue::new(&mut studio.sog_version);
-        if supported {
-            version = version.range(2..=3);
-        }
-        ui.add(version);
+        ui.label(studio.tr("export.version"));
+        ui.add(egui::DragValue::new(&mut studio.sog_version).range(2..=3));
         ui.add(egui::TextEdit::singleline(&mut studio.save_sog_as).desired_width(240.));
     });
-    if let Some(text) = &studio.export_status {
-        ui.add(egui::Label::new(text).truncate())
-            .on_hover_text(text);
+    if let Some(key) = studio.export_status {
+        ui.label(studio.tr(key));
     }
     dismiss
 }

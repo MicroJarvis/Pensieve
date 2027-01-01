@@ -6,6 +6,7 @@
 //! boundary.
 
 use pensieve_core::Cancellation;
+use pensieve_engine::PackedGaussians;
 use pensieve_scene::{PointSnapshot, PointVersion, reconstruction::WorldFrame};
 use std::{
     fs::{self, File, OpenOptions},
@@ -131,6 +132,7 @@ pub enum PlyExportError {
     InvalidUnits,
     InvalidWorldFrame,
     InvalidPlyHeader,
+    InvalidParameters,
     Io(io::Error),
 }
 
@@ -163,6 +165,7 @@ impl std::fmt::Display for PlyExportError {
             Self::SnapshotShape => f.write_str("snapshot side tables do not match parameters"),
             Self::InvalidUnits => f.write_str("units_per_meter must be finite and positive"),
             Self::InvalidWorldFrame => f.write_str("unsupported world frame"),
+            Self::InvalidParameters => f.write_str("non-finite Gaussian or invalid rotation"),
             Self::InvalidPlyHeader => f.write_str("encoder returned a PLY without a vertex header"),
             Self::Io(error) => write!(f, "PLY export I/O failed: {error}"),
         }
@@ -207,11 +210,19 @@ pub fn validate_snapshot(
 
 /// Add Pensieve's explicit loss and coordinate contract to a Brush PLY.
 pub fn decorate_ply(
-    mut bytes: Vec<u8>,
+    bytes: Vec<u8>,
     snapshot: &PointSnapshot,
     options: PlyExportOptions,
 ) -> Result<Vec<u8>, PlyExportError> {
     validate_snapshot(snapshot, options)?;
+    metadata(bytes, snapshot.version, options)
+}
+
+fn metadata(
+    mut bytes: Vec<u8>,
+    version: PointVersion,
+    options: PlyExportOptions,
+) -> Result<Vec<u8>, PlyExportError> {
     let marker = b"element vertex ";
     let Some(offset) = bytes
         .windows(marker.len())
@@ -228,12 +239,110 @@ pub fn decorate_ply(
             WorldFrame::Unsupported => "unsupported",
         },
         options.up_axis.label(),
-        snapshot.version.asset.0,
-        snapshot.version.topology,
-        snapshot.version.data,
+        version.asset.0,
+        version.topology,
+        version.data,
     );
     bytes.splice(offset..offset, comments.into_bytes());
     Ok(bytes)
+}
+
+/// Studio converts from the right-handed camera frame (up = -Y). Keep X
+/// fixed and rotate both the centre and the Gaussian frame about X. The
+/// caller owns staging and publication. Memory is bounded to one batch.
+pub fn write_binary(
+    mut out: impl Write,
+    version: PointVersion,
+    model: &PackedGaussians,
+    options: PlyExportOptions,
+    cancel: &Cancellation,
+    mut written: impl FnMut(usize),
+) -> Result<(), PlyExportError> {
+    let options = options.validate()?;
+    if model.is_empty() {
+        return Err(PlyExportError::EmptySnapshot);
+    }
+    let (c, s) = match options.up_axis {
+        UpAxis::NegY => (1., 0.),
+        UpAxis::Y => (0., 1.),
+        UpAxis::Z => (
+            std::f32::consts::FRAC_1_SQRT_2,
+            -std::f32::consts::FRAC_1_SQRT_2,
+        ),
+        _ => return Err(PlyExportError::InvalidWorldFrame),
+    };
+    let [x, y, z] = options.up_axis.vector();
+    let k = model.sh_count();
+    let mut header = format!(
+        "ply
+format binary_little_endian 1.0
+comment Vertical axis: {x} {y} {z}
+comment SH degree: {}
+comment SplatRenderMode: default
+element vertex {}
+",
+        k.isqrt() - 1,
+        model.len()
+    )
+    .into_bytes();
+    for name in [
+        "x", "y", "z", "scale_0", "scale_1", "scale_2", "opacity", "rot_0", "rot_1", "rot_2",
+        "rot_3", "f_dc_0", "f_dc_1", "f_dc_2",
+    ] {
+        writeln!(header, "property float {name}")?;
+    }
+    for index in 0..3 * (k - 1) {
+        writeln!(header, "property float f_rest_{index}")?;
+    }
+    writeln!(header, "end_header")?;
+    cancel.check().map_err(|_| PlyExportError::Cancelled)?;
+    out.write_all(&metadata(header, version, options)?)?;
+    let units = options.units_per_meter;
+    let offset = units.ln();
+    let mut batch = Vec::with_capacity(65536);
+    for i in 0..model.len() {
+        let point = model.point(i).unwrap();
+        let [x, y, z] = *point.position;
+        let (y, z) = match options.up_axis {
+            UpAxis::Y => (-y, -z),
+            UpAxis::Z => (z, -y),
+            _ => (y, z),
+        };
+        let [w, a, b, d] = *point.rotation_wxyz;
+        let norm = w * w + a * a + b * b + d * d;
+        if !norm.is_finite() || norm <= f32::MIN_POSITIVE {
+            return Err(PlyExportError::InvalidParameters);
+        }
+        let norm = norm.sqrt();
+        let [sx, sy, sz] = *point.log_scale;
+        let fields = [
+            x * units,
+            y * units,
+            z * units,
+            sx + offset,
+            sy + offset,
+            sz + offset,
+            point.opacity_logit,
+            (c * w - s * a) / norm,
+            (s * w + c * a) / norm,
+            (c * b - s * d) / norm,
+            (s * b + c * d) / norm,
+        ];
+        let rest = (0..3).flat_map(|channel| point.sh[1..].iter().map(move |rgb| rgb[channel]));
+        for value in fields.into_iter().chain(point.sh[0]).chain(rest) {
+            if !value.is_finite() {
+                return Err(PlyExportError::InvalidParameters);
+            }
+            batch.extend_from_slice(&value.to_le_bytes());
+        }
+        if batch.len() >= 64 * 1024 || i + 1 == model.len() {
+            cancel.check().map_err(|_| PlyExportError::Cancelled)?;
+            out.write_all(&batch)?;
+            written(i + 1);
+            batch.clear();
+        }
+    }
+    Ok(())
 }
 
 /// Contract boundary for callers that might otherwise mistake a render PLY

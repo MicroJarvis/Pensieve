@@ -503,6 +503,7 @@ impl Studio {
                 .as_ref()
                 .is_some_and(|load| load.progress().result.is_none())
             || self.shell.has_active_task()
+            || self.export_active()
             || self.training.is_some()
             || self.photos.is_some()
     }
@@ -741,7 +742,8 @@ pub(crate) struct Studio {
     save_as: String,
     save_sog_as: String,
     sog_version: u32,
-    export_status: Option<String>,
+    export_status: Option<&'static str>,
+    leaving: Option<pensieve_ui::exit::PendingExit>,
     pub(crate) export: Option<export::Session>,
     editor: Option<pensieve_studio::editor::Workspace>,
     training: Option<training::Workspace>,
@@ -832,6 +834,7 @@ impl Studio {
             save_sog_as: String::new(),
             sog_version: 3,
             export_status: None,
+            leaving: None,
             export: None,
             editor: None,
             training: None,
@@ -1662,7 +1665,7 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        if self.exit_guard.pending().is_some() {
+        if self.exit_guard.pending().is_some() || self.leaving.is_some() {
             self.controls.cancel();
             if let Some(dispatch) = &mut self.input {
                 dispatch.suspend();
@@ -1876,6 +1879,17 @@ impl eframe::App for Studio {
             Arc::ptr_eq(&self.renderer, &current.renderer),
             "foreign renderer"
         );
+        self.poll_export(ui.ctx());
+        if self.leaving.is_some() {
+            if self.export_active() {
+                egui::Modal::new(egui::Id::new("export.wait")).show(ui.ctx(), |ui| {
+                    ui.spinner();
+                    ui.label(self.tr("export.wait"));
+                });
+            } else if let Some(pending) = self.leaving.take() {
+                self.perform_pending_exit(pending, ui.ctx());
+            }
+        }
         self.poll_save(ui.ctx());
         self.poll_welcome_dialog(ui.ctx());
         if let Some(session) = &mut self.export {
@@ -1899,7 +1913,12 @@ impl eframe::App for Studio {
                         self.save_in_flight = false;
                         let pending = self.exit_guard.take().expect("pending exit");
                         self.cancel_exit_tasks();
-                        self.perform_pending_exit(pending, ui.ctx());
+                        if self.export_active() {
+                            self.cancel_export();
+                            self.leaving = Some(pending);
+                        } else {
+                            self.perform_pending_exit(pending, ui.ctx());
+                        }
                     }
                 }
                 ExitAction::Save => {

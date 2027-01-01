@@ -150,6 +150,7 @@ pub fn wizard(
     language: Language,
     draft: &mut Draft,
     sources: Sources,
+    single: impl Fn(Scope) -> bool,
     inspect: impl FnOnce(&Draft, Sources) -> Preflight,
 ) -> Option<Action> {
     let tr = |key: &str| i18n::text(key, language).unwrap();
@@ -289,11 +290,21 @@ pub fn wizard(
                 tr("export.contract_notice"),
             );
         });
-    ui.weak(tr("export.draft_only"));
+    let publish = single(draft.scope);
+    ui.weak(tr(if publish {
+        "export.no_replace"
+    } else {
+        "export.draft_only"
+    }));
     ui.horizontal(|ui| {
         let confirm = ui.add_enabled(
             errors.is_empty(),
-            Button::new(tr("export.start")).fill(theme::ACCENT),
+            Button::new(tr(if publish && errors.is_empty() {
+                "export.publish"
+            } else {
+                "export.start"
+            }))
+            .fill(theme::ACCENT),
         );
         if confirm
             .on_disabled_hover_text(
