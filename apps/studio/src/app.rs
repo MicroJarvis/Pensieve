@@ -859,6 +859,16 @@ impl StudioDocument {
             .map(|document| Self { document })
             .map_err(|error| error.to_string())
     }
+
+    fn sync_viewer(
+        &mut self,
+        scene: Scene,
+        points: impl IntoIterator<Item = Arc<pensieve_scene::AssetPoints>>,
+    ) -> Result<(), String> {
+        self.document
+            .sync_scene(scene, points)
+            .map_err(|error| error.to_string())
+    }
 }
 
 impl Studio {
@@ -990,22 +1000,32 @@ impl Studio {
         let nodes = nodes.into_iter().collect::<std::collections::BTreeSet<_>>();
         self.evaluated_instances
             .retain(|node, _| nodes.contains(node));
-        let current_scene = self
-            .viewer_scene()
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
-        let rebuild = self
+        if self.editor_document.is_none() {
+            self.editor_document = Some(StudioDocument::from_viewer(self)?);
+        }
+        let scene = self.viewer_scene();
+        let known = self
             .editor_document
             .as_ref()
-            .is_none_or(|bridge| bridge.document.live().scene() != &current_scene);
-        if rebuild {
-            self.editor_document = Some(StudioDocument::from_viewer(self)?);
-            self.evaluated_instances.clear();
-        }
+            .ok_or("Studio document is unavailable")?;
+        let points = scene
+            .versions()
+            .filter_map(|version| {
+                if known.document.points(version).is_ok() {
+                    return None;
+                }
+                let host = self.viewer.resolve(version).ok()?;
+                let snapshot = host.points().snapshot_at(version).ok()?;
+                pensieve_scene::AssetPoints::restore(snapshot)
+                    .ok()
+                    .map(Arc::new)
+            })
+            .collect::<Vec<_>>();
         let bridge = self
             .editor_document
             .as_mut()
             .ok_or("Studio document is unavailable")?;
+        bridge.sync_viewer(scene, points)?;
         let evaluated = bridge
             .document
             .evaluate_instances(nodes.iter().map(|node| node.0))
@@ -1050,7 +1070,9 @@ impl Studio {
         // Edit Run owns its worker connection and the point viewport owns a
         // double buffer plus selection lease. Release both at the boundary,
         // while leaving the latest Studio camera and tree selection intact.
-        self.suspend_selection();
+        for selection in self.selections.values_mut() {
+            selection.suspend();
+        }
         self.viewport.suspend();
         ctx.request_repaint();
     }
@@ -1142,6 +1164,23 @@ impl Studio {
         }
     }
 
+    fn clear_stale_point_selections(&mut self) {
+        let stale = self
+            .selections
+            .iter()
+            .filter_map(|(&node, selection)| {
+                let current = self.viewer.target(node).ok().map(|target| target.expected);
+                (current != selection.source_version()).then_some(node)
+            })
+            .collect::<Vec<_>>();
+        for node in stale {
+            if let Some(selection) = self.selections.get_mut(&node) {
+                selection.suspend();
+            }
+            self.selections.remove(&node);
+        }
+    }
+
     fn clear_asset_feedback(&mut self) {
         self.shared_toast = None;
         if self
@@ -1199,6 +1238,8 @@ impl Studio {
             self.shell.warning = Some("asset.stale");
             return;
         }
+        let replaces_points =
+            matches!(action, AssetAction::Replace(..) | AssetAction::Reimport(..));
         let result = match action {
             AssetAction::Instantiate(version) => self
                 .scene_bridge
@@ -1227,6 +1268,8 @@ impl Studio {
         };
         if let Err(error) = result {
             self.shell.warning = Some(Self::asset_error_key(&error));
+        } else if replaces_points {
+            self.clear_stale_point_selections();
         }
         ctx.request_repaint();
     }
@@ -1478,6 +1521,9 @@ impl Studio {
                     };
                     result
                         .map(|()| {
+                            if reimport.is_some() {
+                                self.clear_stale_point_selections();
+                            }
                             self.budget_recovery = None;
                             self.targets.adopt_viewer_selection(&self.viewer);
                             if self.document.source.is_none() && !self.document.untitled {
@@ -3291,6 +3337,14 @@ impl Studio {
                 self.hud.clear();
                 return;
             }
+            let local_tool = editing.is_some_and(|_| {
+                let tool = &self.selections[&node];
+                !(tool.uses_scene_click()
+                    || (tool.uses_scene_area()
+                        && self.input.as_ref().is_some_and(|dispatch| {
+                            dispatch.projection() == pensieve_viewport::ProjectionMode::Orthographic
+                        })))
+            });
             let nodes = self
                 .viewer
                 .rows()
@@ -3300,42 +3354,48 @@ impl Studio {
                         .then_some(row.id)
                 })
                 .collect::<Vec<_>>();
-            let request_result = self
-                .refresh_evaluated_instances(nodes.iter().copied())
-                .and_then(|()| {
-                    if editing.is_some() {
-                        Ok(self.viewer.viewport_request(size))
-                    } else if nodes.len() > 1 {
-                        self.viewer
-                            .scene_request_with_evaluated_map_strict(
-                                size,
-                                &self.evaluated_instances,
-                            )
-                            .map_err(|error| error.to_string())
-                    } else if let Some(only) = nodes.first().copied() {
-                        let target = self
-                            .viewer
-                            .target(only)
-                            .map_err(|error| error.to_string())?;
-                        let evaluated =
-                            self.evaluated_instances
-                                .get(&only)
-                                .cloned()
-                                .ok_or_else(|| {
-                                    format!("missing evaluated scene for node {}", only.0)
-                                })?;
-                        self.viewer
-                            .request_with_evaluated_for_version(
-                                size,
-                                only,
-                                target.expected,
-                                evaluated,
-                            )
-                            .map_err(|error| error.to_string())
-                    } else {
-                        Ok(None)
-                    }
-                });
+            let request_result =
+                if local_tool {
+                    Ok(self.viewer.request(size))
+                } else {
+                    self.refresh_evaluated_instances(nodes.iter().copied())
+                        .and_then(|()| {
+                            if editing.is_some() && nodes.len() <= 1 {
+                                Ok(self.viewer.viewport_request(size))
+                            } else if nodes.len() > 1 {
+                                self.viewer
+                                    .scene_request_with_evaluated_map_strict(
+                                        size,
+                                        &self.evaluated_instances,
+                                    )
+                                    .map_err(|error| error.to_string())
+                            } else if let Some(only) = nodes.first().copied() {
+                                let target = self
+                                    .viewer
+                                    .target(only)
+                                    .map_err(|error| error.to_string())?;
+                                let evaluated =
+                                    self.evaluated_instances.get(&only).cloned().ok_or_else(
+                                        || format!("missing evaluated scene for node {}", only.0),
+                                    )?;
+                                self.viewer
+                                    .request_with_evaluated_for_version(
+                                        size,
+                                        only,
+                                        target.expected,
+                                        evaluated,
+                                    )
+                                    .map_err(|error| error.to_string())
+                            } else {
+                                self.viewer
+                                    .scene_request_with_evaluated_map_strict(
+                                        size,
+                                        &self.evaluated_instances,
+                                    )
+                                    .map_err(|error| error.to_string())
+                            }
+                        })
+                };
             let request = match request_result {
                 Ok(Some(request)) => request,
                 Ok(None) => {

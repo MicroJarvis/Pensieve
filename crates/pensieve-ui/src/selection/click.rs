@@ -226,6 +226,18 @@ impl ClickViewport {
         self.selection.selected_ids(node).unwrap_or_default()
     }
 
+    pub fn source_version(&self) -> Option<pensieve_scene::PointVersion> {
+        self.run.points().ok().map(|points| points.version())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.selection_cursor > 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.selection_cursor + 1 < self.selection_history.len()
+    }
+
     fn record_selection(
         &mut self,
         before: BTreeSet<pensieve_scene::StablePointId>,
@@ -261,6 +273,19 @@ impl ClickViewport {
         ids: &BTreeSet<pensieve_scene::StablePointId>,
     ) -> Result<(), Failure> {
         self.restore_selection_snapshot(gpu, node, ids)
+    }
+
+    pub fn restore_ids_if_ready(
+        &mut self,
+        gpu: &Gpu,
+        node: SceneNodeId,
+        ids: &BTreeSet<pensieve_scene::StablePointId>,
+    ) -> Result<bool, Failure> {
+        if self.shown.is_none() || self.lease.is_none() {
+            return Ok(false);
+        }
+        self.restore_selection_snapshot(gpu, node, ids)?;
+        Ok(true)
     }
 
     pub fn undo_selection(&mut self, gpu: &Gpu, node: SceneNodeId) -> Result<bool, Failure> {

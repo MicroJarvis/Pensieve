@@ -377,8 +377,26 @@ impl Studio {
     pub(super) fn sync_shell(&mut self) {
         let read_only = self.scene_read_only();
         self.scene_bridge.set_read_only(read_only);
-        let can_undo = !read_only && self.scene_bridge.undo_len() > 0;
-        let can_redo = !read_only && self.scene_bridge.redo_len() > 0;
+        let document_undo = self
+            .editor_document
+            .as_ref()
+            .is_some_and(|document| document.document.can_undo());
+        let document_redo = self
+            .editor_document
+            .as_ref()
+            .is_some_and(|document| document.document.can_redo());
+        let selection_undo = self
+            .selections
+            .values()
+            .any(|selection| selection.can_undo());
+        let selection_redo = self
+            .selections
+            .values()
+            .any(|selection| selection.can_redo());
+        let can_undo =
+            !read_only && (self.scene_bridge.undo_len() > 0 || document_undo || selection_undo);
+        let can_redo =
+            !read_only && (self.scene_bridge.redo_len() > 0 || document_redo || selection_redo);
         let d = self.input.as_mut().unwrap();
         d.context.mode = self.shell.mode;
         d.selecting = self.selecting;
@@ -423,6 +441,31 @@ impl Studio {
         self.sync_shell();
     }
 
+    fn restore_document_selections(&mut self) {
+        let Some(document) = &self.editor_document else {
+            return;
+        };
+        let ids = self
+            .selections
+            .keys()
+            .filter_map(|node| {
+                document
+                    .document
+                    .live()
+                    .editor(node.0)
+                    .ok()
+                    .map(|state| (*node, state.selected.clone()))
+            })
+            .collect::<Vec<_>>();
+        for (node, ids) in ids {
+            if let Some(selection) = self.selections.get_mut(&node)
+                && let Err(error) = selection.restore_ids_if_ready(self.viewer.gpu(), node, &ids)
+            {
+                self.error = Some(error.to_string());
+            }
+        }
+    }
+
     // Buttons and the palette invoke the same registry and availability
     // checks as the raw hook. Never accept an empty-scene Train shortcut.
     fn invoke_shell(&mut self, id: &str) {
@@ -459,7 +502,7 @@ impl Studio {
             return;
         }
         if command == Visibility {
-            if self.shell.rename.is_some() {
+            if self.shell.rename.is_some() || self.shell.covered() {
                 return;
             }
             let Some(id) = self.targets.active().or(self.viewer.preview()) else {
@@ -476,15 +519,11 @@ impl Studio {
             if self.scene_read_only() {
                 return;
             }
-            // Asset graph transactions must remain on the single SceneBridge
-            // stream. A temporary point selection is independent and only
-            // consumes history when the next scene transaction is not an
-            // asset attach/replace/reimport.
+            // Asset graph transactions remain on the single SceneBridge
+            // stream. Document edits and temporary point selections use the
+            // same dispatch boundary before the scene graph fallback.
             let asset_edit = self.scene_bridge.asset_history(command == Undo);
-            if !asset_edit
-                && self.selecting
-                && let Some(node) = self.targets.active().or(self.viewer.preview())
-            {
+            if !asset_edit {
                 let changed = if let Some(document) = &mut self.editor_document {
                     if command == Undo {
                         document.document.undo().map_err(|error| error.to_string())
@@ -496,17 +535,7 @@ impl Studio {
                 };
                 match changed {
                     Ok(true) => {
-                        let ids = self
-                            .editor_document
-                            .as_ref()
-                            .and_then(|document| document.document.live().editor(node.0).ok())
-                            .map(|state| state.selected.clone())
-                            .unwrap_or_default();
-                        if let Some(selection) = self.selections.get_mut(&node)
-                            && let Err(error) = selection.restore_ids(self.viewer.gpu(), node, &ids)
-                        {
-                            self.error = Some(error.to_string());
-                        }
+                        self.restore_document_selections();
                         return;
                     }
                     Ok(false) => {}
@@ -515,21 +544,23 @@ impl Studio {
                         return;
                     }
                 }
-                let changed = if let Some(selection) = self.selections.get_mut(&node) {
-                    if command == Undo {
-                        selection.undo_selection(self.viewer.gpu(), node)
+                if let Some(node) = self.targets.active().or(self.viewer.preview()) {
+                    let changed = if let Some(selection) = self.selections.get_mut(&node) {
+                        if command == Undo {
+                            selection.undo_selection(self.viewer.gpu(), node)
+                        } else {
+                            selection.redo_selection(self.viewer.gpu(), node)
+                        }
                     } else {
-                        selection.redo_selection(self.viewer.gpu(), node)
-                    }
-                } else {
-                    Ok(false)
-                };
-                match changed {
-                    Ok(true) => return,
-                    Ok(false) => {}
-                    Err(error) => {
-                        self.error = Some(error.to_string());
-                        return;
+                        Ok(false)
+                    };
+                    match changed {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(error) => {
+                            self.error = Some(error.to_string());
+                            return;
+                        }
                     }
                 }
             }

@@ -66,6 +66,38 @@ fn valid_selection(points: &AssetPoints, ids: &BTreeSet<StablePointId>) -> bool 
     })
 }
 
+fn sync_node_equal(left: &Node, right: &Node) -> bool {
+    if left.id != right.id
+        || left.parent != right.parent
+        || left.name != right.name
+        || left.local != right.local
+        || left.visible != right.visible
+        || left.locked != right.locked
+        || left.order != right.order
+    {
+        return false;
+    }
+    match (&left.kind, &right.kind) {
+        (Kind::Group, Kind::Group) | (Kind::CropVolume, Kind::CropVolume) => true,
+        (Kind::Camera(a), Kind::Camera(b)) => a == b,
+        (Kind::Instance(a), Kind::Instance(b)) => {
+            a.version == b.version && a.tint == b.tint && a.opacity == b.opacity
+        }
+        _ => false,
+    }
+}
+
+fn sync_scene_equal(left: &Scene, right: &Scene) -> bool {
+    left.id == right.id
+        && left.animations == right.animations
+        && left.nodes.len() == right.nodes.len()
+        && left
+            .nodes
+            .iter()
+            .zip(&right.nodes)
+            .all(|(left, right)| sync_node_equal(left, right))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Change {
@@ -365,6 +397,70 @@ impl Document {
     }
     pub fn points(&self, v: PointVersion) -> Result<&AssetPoints> {
         self.assets.points(v)
+    }
+
+    /// Add newly published source snapshots and synchronize the live scene
+    /// without replacing the document. Existing editor state is retained for
+    /// nodes whose stable identity and PointVersion are unchanged, so local
+    /// selection, modifier stacks and the document history survive viewer
+    /// topology and transform refreshes.
+    pub fn sync_scene(
+        &mut self,
+        scene: Scene,
+        points: impl IntoIterator<Item = Arc<AssetPoints>>,
+    ) -> Result<()> {
+        let scene = scene
+            .canonicalize()
+            .map_err(|_| "node identity or parent")?;
+        for points in points {
+            if !self.assets.0.contains_key(&points.version()) {
+                self.assets.insert(points)?;
+            }
+        }
+        if sync_scene_equal(&self.live.scene, &scene) {
+            return Ok(());
+        }
+
+        let old = self.live.clone();
+        let mut next = LiveScene::build(scene, &self.assets)?;
+        let preserved = next
+            .scene
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                if let Kind::Instance(instance) = &node.kind
+                    && let Some(previous) = old
+                        .node(node.id)
+                        .ok()
+                        .and_then(|_| old.editors.get(&node.id))
+                    && old
+                        .instance(node.id)
+                        .ok()
+                        .is_some_and(|current| current.version == instance.version)
+                {
+                    return Some((node.id, previous.clone()));
+                }
+                None
+            })
+            .collect::<Vec<_>>();
+        for (id, previous) in preserved {
+            next.editors.insert(id, previous);
+            next.sync(id)?;
+        }
+        next.maps = old.maps;
+        self.live = next;
+        Ok(())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.cursor > 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history
+            .tips
+            .get(self.history.branch)
+            .is_some_and(|tip| *tip != self.history.cursor)
     }
     pub fn references(&self) -> BTreeMap<PointVersion, References> {
         let mut refs = BTreeMap::<_, References>::new();
