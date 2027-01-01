@@ -6,8 +6,36 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "fb19caae72b036ea68a844f8d82d5e06d2a8ef7912480ae2d6a4d18bd2f90b7e"
+inputs_sha256 = "98372583289b4e32a0d766e5ee6207ab4f2a57a5f30c02f51ca3fa248c2efea9"
 
+
+# UI-P1-C6 (#222), item 607. Shared version cards and reversible scene bindings.
+[ui_p1_c6]
+base_commit = "2b6a21d45873a316dc0d64791bcddb0946bf59a2"
+branch = "ui-p1-c6-asset-versions-instantiate-replace"
+spec = ["LEFT-09", "LEFT-10", "LEFT-11", "INSP-02"]
+source_inputs = [
+  "apps/studio/src/app.rs",
+  "apps/studio/src/scene_bridge.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/src/shell/tests.rs",
+  "apps/studio/tests/asset_versions_instantiate.rs",
+  "crates/pensieve-application/src/viewer.rs",
+  "crates/pensieve-application/src/viewer/versions.rs",
+  "crates/pensieve-ui/src/assets.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio asset_versions_instantiate::c6_asset_catalog_bilingual",
+  "pensieve-studio asset_versions_instantiate::metal::c6_asset_versions_native_metal",
+  "pensieve-studio scene_transactions::c4_native_scene_transactions",
+  "pensieve-studio scene_multiselect_menu::scene_multiselect_menu_native_metal_frames",
+  "pensieve-studio scene_tabs_search::headless_egui_renders_bilingual_tabs_and_search_empty_state",
+  "pensieve-studio export_draft_preflight::export_draft_native_metal_frames",
+  "pensieve-studio exit_workbench_guard::native_metal_close_guard_covers_clean_and_dirty_frames",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
+]
 
 # UI-P1-F1 (#230), item 606. Draft-only preflight, no publishing job.
 [ui_p1_f1]
@@ -299,9 +327,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "fd31897a5c49ecff5440fee27040f6c162680ceaaf25b24f14b136b5fa9330d5"
-test = "fd31897a5c49ecff5440fee27040f6c162680ceaaf25b24f14b136b5fa9330d5"
-clippy = "fd31897a5c49ecff5440fee27040f6c162680ceaaf25b24f14b136b5fa9330d5"
+all = "fac9dba8ec7c87085e6e8b00361cdab150a1c52865c2cb469d4202491ef44010"
+test = "fac9dba8ec7c87085e6e8b00361cdab150a1c52865c2cb469d4202491ef44010"
+clippy = "fac9dba8ec7c87085e6e8b00361cdab150a1c52865c2cb469d4202491ef44010"
 
 
 [code]
@@ -428,9 +456,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "c0addebd5673db5fb7155e73f3670b363d0693a15f0898ec507498e80d0452be"
-test = "c0addebd5673db5fb7155e73f3670b363d0693a15f0898ec507498e80d0452be"
-clippy = "c0addebd5673db5fb7155e73f3670b363d0693a15f0898ec507498e80d0452be"
+all = "c82a428b16c86b647b7ffc2b1c484803964bc0af33407f55cda59fe566939bde"
+test = "c82a428b16c86b647b7ffc2b1c484803964bc0af33407f55cda59fe566939bde"
+clippy = "c82a428b16c86b647b7ffc2b1c484803964bc0af33407f55cda59fe566939bde"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.

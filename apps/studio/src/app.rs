@@ -3,7 +3,7 @@ use eframe::{egui, egui_wgpu, wgpu};
 use pensieve_application::{
     loading::Load,
     scheduling::{Scheduler, Work},
-    viewer::{NodeKind, Viewer},
+    viewer::{AssetAction, AssetCard, AssetState, NodeKind, Target, Viewer},
 };
 use pensieve_brush::{BrushPly, BrushViewer, Preview};
 use pensieve_core::AssetId;
@@ -255,9 +255,66 @@ struct Mounted {
     // A disk workspace may contain editor history, datasets or runs which the
     // model viewer cannot reconstruct. Never overwrite it with a viewer snapshot.
     external: bool,
+    catalog: Option<Result<Vec<AssetCard>, ProjectError>>,
 }
 
 impl Mounted {
+    /// Read a verified disk catalog once per mounted generation. These versions
+    /// have no Viewer binding until GPU remount support is available.
+    fn disk_cards(project: &Project) -> Result<Vec<AssetCard>, ProjectError> {
+        let workspace = project.load_scene()?;
+        let mut names = std::collections::BTreeMap::new();
+        if let Some(ws) = &workspace {
+            for node in &ws.document.live().scene().nodes {
+                if let Some(instance) = node.instance() {
+                    let entry = names.entry(instance.version).or_insert((&node.name, 0));
+                    entry.1 += 1;
+                }
+            }
+        }
+        project
+            .gaussian_versions()?
+            .into_iter()
+            .map(|version| {
+                let (name, instances) = names.get(&version).map_or_else(
+                    || {
+                        (
+                            format!(
+                                "gaussian-{}-{}-{}",
+                                version.asset.0, version.topology, version.data
+                            ),
+                            0,
+                        )
+                    },
+                    |(name, count)| ((*name).clone(), *count),
+                );
+                let stored;
+                let points = match workspace
+                    .as_ref()
+                    .and_then(|ws| ws.document.points(version).ok())
+                {
+                    Some(points) => points,
+                    None => {
+                        stored = project.gaussian_asset(version)?;
+                        &stored.points
+                    }
+                };
+                let p = points.parameters();
+                Ok(AssetCard {
+                    version,
+                    name,
+                    instances,
+                    points: p.len(),
+                    sh_degree: p.sh_count().isqrt() - 1,
+                    bytes: (p.len() * (11 + 3 * p.sh_count()) * 4) as u64,
+                    state: AssetState::Metadata,
+                    parent: None,
+                    source: None,
+                })
+            })
+            .collect()
+    }
+
     fn open(path: PathBuf) -> Result<Self, ProjectError> {
         let (lease, reader) = match Project::open(&path) {
             Ok(project) => (project, false),
@@ -275,6 +332,7 @@ impl Mounted {
             lease: Some(Arc::new(lease)),
             reader,
             external: true,
+            catalog: None,
         })
     }
 }
@@ -590,6 +648,7 @@ impl Studio {
                     lease: Some(Arc::new(project)),
                     reader: false,
                     external,
+                    catalog: None,
                 },
                 frozen.scene,
             ))
@@ -670,7 +729,11 @@ pub(crate) struct Studio {
     compact_scene: bool,
     actions: Option<pensieve_studio::project_actions::Panel>,
     project: Option<pensieve_ui::project::Desktop<pensieve_project::Project>>,
-    asset_panel: pensieve_ui::AssetPanel,
+    pub(crate) asset_panel: pensieve_ui::AssetPanel,
+    shared_toast: Option<(String, Instant)>,
+    reimport_picker: Option<Target>,
+    queued_reimport: Option<(PathBuf, Target)>,
+    loading_reimport: Option<(AssetId, Target)>,
     assets_open: bool,
     inspection: Option<pensieve_ui::ReconstructionPanel>,
     photos: Option<photos::Workspace>,
@@ -757,6 +820,10 @@ impl Studio {
                 .find(|p| p.extension().is_some_and(|ext| ext == "pensieve"))
                 .map(|p| pensieve_ui::project::Desktop::startup(&p)),
             asset_panel: Default::default(),
+            shared_toast: None,
+            reimport_picker: None,
+            queued_reimport: None,
+            loading_reimport: None,
             assets_open: false,
             inspection: None,
             photos: None,
@@ -841,6 +908,95 @@ impl Studio {
         {
             tool.suspend();
         }
+    }
+
+    fn clear_asset_feedback(&mut self) {
+        self.shared_toast = None;
+        if self
+            .shell
+            .warning
+            .is_some_and(|key| key.starts_with("asset."))
+        {
+            self.shell.warning = None;
+        }
+    }
+
+    fn asset_target(&self) -> Option<Target> {
+        self.viewer
+            .selected()
+            .filter(|id| self.targets.selected().len() == 1 && self.targets.active() == Some(*id))
+            .and_then(|id| self.viewer.target(id).ok())
+    }
+
+    fn asset_blocked(&self) -> Option<&'static str> {
+        if self.scene_read_only() {
+            Some("project.readonly_hint")
+        } else if self.viewer.training_unlocked() {
+            Some("asset.lock")
+        } else if self.document.saving.is_some() {
+            Some("project.busy")
+        } else if self.shell.busy || self.dialog_active || !self.pending.is_empty() {
+            Some("project.import_busy")
+        } else {
+            None
+        }
+    }
+
+    fn asset_error_key(error: &scene_bridge::SceneBridgeError) -> &'static str {
+        use scene_bridge::SceneBridgeError::*;
+        match error {
+            ReadOnly => "project.readonly_hint",
+            StaleTarget | MissingNode(_) | NoScene => "asset.stale",
+            Unavailable => "asset.metadata_hint",
+            Unlocked => "asset.lock",
+            NoOp => "asset.same",
+            _ => "asset.failed",
+        }
+    }
+
+    fn asset_action(&mut self, action: AssetAction, ctx: &egui::Context) {
+        self.scene_bridge.set_read_only(self.scene_read_only());
+        if let Some(reason) = self.asset_blocked() {
+            self.shell.warning = Some(reason);
+            return;
+        }
+        self.clear_asset_feedback();
+        if let AssetAction::Replace(target, _) | AssetAction::Reimport(target) = action
+            && self.asset_target() != Some(target)
+        {
+            self.shell.warning = Some("asset.stale");
+            return;
+        }
+        let result = match action {
+            AssetAction::Instantiate(version) => self
+                .scene_bridge
+                .instantiate(&mut self.viewer, version)
+                .map(|_| {
+                    use pensieve_application::viewer::{IMPORTS_ROOT, SCENE_ROOT};
+                    self.targets.adopt_viewer_selection(&self.viewer);
+                    self.shell.collapsed_groups.remove(&SCENE_ROOT);
+                    self.shell.collapsed_groups.remove(&IMPORTS_ROOT);
+                    let name = self.viewer.selected_asset().unwrap().name;
+                    self.shared_toast =
+                        Some((name.into(), Instant::now() + Duration::from_secs(3)));
+                }),
+            AssetAction::Replace(target, version) => {
+                self.scene_bridge.replace(&mut self.viewer, target, version)
+            }
+            AssetAction::Reimport(target) => self
+                .scene_bridge
+                .validate_target(&self.viewer, target)
+                .map(|()| {
+                    self.reimport_picker = Some(target);
+                    self.welcome_action = Some(pensieve_ui::WelcomeAction::Card(
+                        pensieve_ui::WelcomeCard::Model,
+                    ));
+                }),
+        };
+        if let Err(error) = result {
+            self.shell.warning = Some(Self::asset_error_key(&error));
+        }
+        ctx.request_repaint();
     }
 
     fn imports(&mut self, ui: &mut egui::Ui) -> (bool, Option<(String, egui::RichText)>) {
@@ -944,40 +1100,69 @@ impl Studio {
                     v.asset.0
                 )),
                 Some(Ok(v)) if self.rejected_import == Some(v.asset) => {
-                    Err("Scene attachment failed".into())
+                    Err(pensieve_ui::i18n::text("asset.failed", language)
+                        .unwrap()
+                        .into())
                 }
-                Some(Ok(v)) => self
-                    .scene_bridge
-                    .import(&mut self.viewer, *v, file.to_string())
-                    .map(|()| {
-                        self.targets.adopt_viewer_selection(&self.viewer);
-                        if self.document.source.is_none() && !self.document.untitled {
-                            self.document.source = self
-                                .path
-                                .as_deref()
-                                .and_then(|p| std::path::absolute(p).ok());
-                        }
-                        self.fit_after_load = true;
-                        let points = self.viewer.selected_asset().map_or(0, |asset| asset.points);
-                        self.toast = Some((
-                            pensieve_ui::i18n::format(
-                                "loading.toast",
-                                language,
-                                &[("points", &points.to_string()), ("file", &file)],
+                Some(Ok(v)) => {
+                    let reimport = self
+                        .loading_reimport
+                        .take()
+                        .filter(|(id, _)| *id == v.asset);
+                    let result = if let Some((_, target)) = reimport {
+                        if self.asset_target() != Some(target) {
+                            Err(scene_bridge::SceneBridgeError::StaleTarget)
+                        } else {
+                            self.scene_bridge.reimport(
+                                &mut self.viewer,
+                                target,
+                                *v,
+                                self.path.clone().expect("model source"),
                             )
-                            .unwrap(),
-                            Instant::now() + Duration::from_secs(3),
-                        ));
-                        format!("Loaded asset {}", v.asset.0)
-                    })
-                    .map_err(|e| {
-                        // A completed Load is polled again on every frame. Reject
-                        // exactly once and release its unmounted upload.
-                        self.rejected_import = Some(v.asset);
-                        let _ = self.viewer.gpu().release_asset(v.asset);
-                        e.to_string()
-                    }),
-                Some(Err(e)) => Err(e.to_string()),
+                        }
+                    } else {
+                        self.scene_bridge
+                            .import(&mut self.viewer, *v, file.to_string())
+                    };
+                    result
+                        .map(|()| {
+                            self.targets.adopt_viewer_selection(&self.viewer);
+                            if self.document.source.is_none() && !self.document.untitled {
+                                self.document.source = self
+                                    .path
+                                    .as_deref()
+                                    .and_then(|p| std::path::absolute(p).ok());
+                            }
+                            self.fit_after_load = true;
+                            let points =
+                                self.viewer.selected_asset().map_or(0, |asset| asset.points);
+                            self.toast = Some((
+                                pensieve_ui::i18n::format(
+                                    "loading.toast",
+                                    language,
+                                    &[("points", &points.to_string()), ("file", &file)],
+                                )
+                                .unwrap(),
+                                Instant::now() + Duration::from_secs(3),
+                            ));
+                            format!("Loaded asset {}", v.asset.0)
+                        })
+                        .map_err(|e| {
+                            // A completed Load is polled again on every frame. Reject
+                            // exactly once and release its unmounted upload.
+                            self.rejected_import = Some(v.asset);
+                            let _ = self.viewer.gpu().release_asset(v.asset);
+                            let key = Self::asset_error_key(&e);
+                            if reimport.is_some() {
+                                self.shell.warning = Some(key);
+                            }
+                            pensieve_ui::i18n::text(key, language).unwrap().to_owned()
+                        })
+                }
+                Some(Err(e)) => {
+                    self.loading_reimport = None;
+                    Err(e.to_string())
+                }
             };
             let text = match status {
                 Ok(message) => egui::RichText::new(message),
@@ -1000,6 +1185,23 @@ impl Studio {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_max_width((ui.ctx().content_rect().width() - 48.).clamp(80., 450.));
                         ui.add(egui::Label::new(message).truncate());
+                    });
+                });
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        if let Some((name, until)) = &self.shared_toast
+            && Instant::now() < *until
+        {
+            let message =
+                pensieve_ui::i18n::format("asset.shared", language, &[("name", name)]).unwrap();
+            egui::Area::new(egui::Id::new("studio-instance-toast"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16., -40.))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width((ui.ctx().content_rect().width() - 48.).clamp(80., 450.));
+                        ui.label(message);
                     });
                 });
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -1098,6 +1300,10 @@ impl Studio {
     }
 
     fn open_path(&mut self, ui: &mut egui::Ui, path: PathBuf) {
+        let reimport = self
+            .queued_reimport
+            .take()
+            .filter(|(source, _)| *source == path);
         if matches!(classify_drop(&path), DropTarget::Ply | DropTarget::Sog)
             && (self.scene_read_only()
                 || self.document.mounted.as_ref().is_some_and(|m| m.external))
@@ -1141,6 +1347,8 @@ impl Studio {
                     Load::start_sog(self.assets.clone(), AssetId(self.next), path, self.interval);
                 match load {
                     Ok(load) => {
+                        self.loading_reimport =
+                            reimport.map(|(_, target)| (AssetId(self.next), target));
                         self.next += 1;
                         self.load = Some(load);
                         self.error = None;
@@ -1163,6 +1371,8 @@ impl Studio {
                 );
                 match load {
                     Ok(load) => {
+                        self.loading_reimport =
+                            reimport.map(|(_, target)| (AssetId(self.next), target));
                         self.next += 1;
                         self.load = Some(load);
                         self.error = None;
@@ -1346,6 +1556,7 @@ impl Studio {
             Operation::SaveFile => None,
         };
         if request.is_none() {
+            self.reimport_picker = None;
             self.dialog_active = false;
             self.dialog_card = None;
         }
@@ -1355,6 +1566,7 @@ impl Studio {
         if let Some((_, outcome)) = self.dialogs.take() {
             self.dialog_active = false;
             let card = self.dialog_card.take();
+            let reimport = self.reimport_picker.take();
             match outcome {
                 pensieve_studio::dialogs::Outcome::Selected(path) => {
                     let photo = path
@@ -1424,7 +1636,12 @@ impl Studio {
                         } {
                             self.shell.warning = Some("scene.vram_warning");
                         }
-                        self.pending.push_back(path);
+                        if let Some(target) = reimport {
+                            self.queued_reimport = Some((path.clone(), target));
+                            self.pending.push_front(path);
+                        } else {
+                            self.pending.push_back(path);
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -1861,14 +2078,21 @@ impl Studio {
         }
         self.import_ui(ui);
         if self.assets_open {
+            let blocked = self.asset_blocked();
             egui::Window::new("Scene assets")
                 .default_pos(egui::pos2(252., 90.))
                 .default_height(640.)
                 .open(&mut self.assets_open)
                 .vscroll(true)
                 .show(ui.ctx(), |ui| {
-                    self.asset_panel
-                        .show(ui, &mut self.viewer, &self.brush, &mut self.next);
+                    if let Some(reason) = blocked {
+                        ui.label(
+                            pensieve_ui::i18n::text(reason, self.preferences.language).unwrap(),
+                        );
+                    } else {
+                        self.asset_panel
+                            .show(ui, &mut self.viewer, &self.brush, &mut self.next);
+                    }
                 });
         }
         self.collect_scene();
@@ -1882,7 +2106,9 @@ impl Studio {
                 .asset_status(*id)
                 .is_ok_and(|s| s.references > 0)
         });
-        if let Err(e) = self.viewer.collect() {
+        if !self.viewer.training_unlocked()
+            && let Err(e) = self.viewer.collect()
+        {
             self.error = Some(e.to_string());
         }
     }

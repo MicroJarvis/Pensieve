@@ -7,7 +7,7 @@ use std::{
 mod merge;
 mod versions;
 pub use merge::{MergeHistory, MergeInput, MergeStorage, MergeTarget};
-pub use versions::{Origin, Target, Version};
+pub use versions::{AssetAction, AssetCard, AssetState, Origin, Target, Version};
 
 use pensieve_gpu::{AssetError, Gpu};
 pub use pensieve_scene::{AssetId, NodeKind, PointVersion, Project, SceneNode, SceneNodeId};
@@ -107,7 +107,9 @@ impl Viewer {
     /// upload or binding cannot leave a half-applied UI transaction.
     pub fn apply_scene_state(&mut self, state: &SceneState) -> Result<(), AssetError> {
         for asset in state.project.referenced_assets() {
-            if self.gpu.asset_store().get(asset).is_none() {
+            if let Some(registered) = self.versions.get(&asset) {
+                self.resolve(registered.version)?;
+            } else if self.gpu.asset_store().get(asset).is_none() {
                 return Err(AssetError::Missing(asset));
             }
         }
@@ -121,7 +123,29 @@ impl Viewer {
                 }
             }
         }
+        // Removal and rebinding invalidate outstanding targets, even when
+        // history later restores the same node and version (A -> B -> A).
+        let mut changes = Vec::new();
+        if let Some(current) = self.project() {
+            for (&id, old) in current.nodes() {
+                if matches!(old.kind, NodeKind::Instance(_))
+                    && graph.nodes().get(&id).map(|node| node.kind) != Some(old.kind)
+                {
+                    let generation = self
+                        .replacements
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            AssetError::Upload("reference generation exhausted".into())
+                        })?;
+                    changes.push((id, generation));
+                }
+            }
+        }
         self.edit()?.replace_scene(graph)?;
+        self.replacements.extend(changes);
         let ids = state.project.nodes();
         self.selected = state.selected.filter(|id| ids.contains_key(id));
         self.preview = state.preview.filter(|id| {
@@ -150,6 +174,26 @@ impl Viewer {
     pub fn share_gpu(&self) -> Arc<Gpu> {
         self.gpu.clone()
     }
+    /// A live training lease excludes mutations until the snapshot is locked.
+    pub fn training_unlocked(&self) -> bool {
+        Arc::strong_count(&self.gpu) > 1
+    }
+
+    /// End the session without carrying version metadata into the next project.
+    pub fn close_scene(&mut self) -> Result<(), AssetError> {
+        if let Some(scene) = self.active {
+            self.edit()?.remove_scene(scene)?;
+        }
+        self.active = None;
+        self.selected = None;
+        self.preview = None;
+        self.versions.clear();
+        self.hidden_groups.clear();
+        self.scene_names.clear();
+        self.replacements.clear();
+        Ok(())
+    }
+
     fn edit(&mut self) -> Result<&mut Gpu, AssetError> {
         Arc::get_mut(&mut self.gpu)
             .ok_or_else(|| AssetError::Upload("training still active".into()))
@@ -225,7 +269,7 @@ impl Viewer {
             let mut project = Project::new(scene);
             project.add_node(ROOT, group("Models", None))?;
             project.add_node(IMPORTS, group("Imports", Some(ROOT)))?;
-            let id = SceneNodeId(3);
+            let id = SceneNodeId(self.next_node);
             project.add_asset(asset, name.clone())?;
             project.add_node(
                 id,
