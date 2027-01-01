@@ -170,12 +170,15 @@ pub fn composite(
         return Err("invalid picking projection or storage limit".into());
     }
     let buffer = |name, size, usage| {
-        gpu.create_buffer(&BufferDescriptor {
-            label: Some(name),
-            size,
-            usage,
-            mapped_at_creation: false,
-        })
+        gpu.create_buffer_kind(
+            crate::AllocationKind::Editing,
+            &BufferDescriptor {
+                label: Some(name),
+                size,
+                usage,
+                mapped_at_creation: false,
+            },
+        )
     };
     let [x, y] = region.origin;
     let [w, h] = region.extent;

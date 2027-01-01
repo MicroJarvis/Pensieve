@@ -616,12 +616,10 @@ impl<'a> Run<'a> {
     pub fn edit(&self) -> Result<RunEdit<'_>, Error> {
         let (seal, points) = self.baseline()?;
         let model = points.parameters();
-        let host = self
-            .store
-            .gpu
-            .asset_store()
-            .cpu_ledger()
-            .reserve((model.len() * (11 + 3 * model.sh_count()) * 4) as u64)?;
+        let host = self.store.gpu.asset_store().cpu_ledger().reserve_kind(
+            pensieve_gpu::AllocationKind::Parameters,
+            (model.len() * (11 + 3 * model.sh_count()) * 4) as u64,
+        )?;
 
         let schedule = self.record.schedule();
         let config = TrainingConfig {

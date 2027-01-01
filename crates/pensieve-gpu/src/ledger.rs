@@ -245,6 +245,27 @@ impl AllocationBreakdown {
         };
         *slot = slot.saturating_sub(bytes);
     }
+
+    /// Five stable UI buckets. The first four are business buckets and the
+    /// final bucket deliberately keeps platform and unknown observations
+    /// visible instead of treating them as zero.
+    pub const fn business_buckets(self) -> [u64; 5] {
+        [
+            self.parameters,
+            self.gradients
+                .saturating_add(self.adam)
+                .saturating_add(self.densification),
+            self.editing,
+            self.sorting
+                .saturating_add(self.image)
+                .saturating_add(self.textures)
+                .saturating_add(self.pool)
+                .saturating_add(self.save_staging),
+            self.platform
+                .saturating_add(self.reservation)
+                .saturating_add(self.unknown),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +298,7 @@ struct Account {
     snapshot: Snapshot,
     points: u64,
     breakdown: AllocationBreakdown,
+    observed_platform_bytes: Option<u64>,
 }
 
 impl AllocationLedger {
@@ -313,6 +335,25 @@ impl AllocationLedger {
         self.state.lock().unwrap().breakdown
     }
 
+    /// Record an adapter/Metal allocation sample without pretending it is a
+    /// logical reservation. The signed delta remains visible to telemetry.
+    pub fn record_platform_bytes(&self, observed: u64) {
+        self.state.lock().unwrap().observed_platform_bytes = Some(observed);
+    }
+
+    pub fn platform_delta_bytes(&self) -> Option<i128> {
+        let account = self.state.lock().unwrap();
+        account.observed_platform_bytes.map(|observed| {
+            i128::from(observed)
+                - i128::from(
+                    account
+                        .snapshot
+                        .active
+                        .saturating_add(account.snapshot.reserved),
+                )
+        })
+    }
+
     pub fn change_budget(&self, budget: Budget) -> Result<(), BudgetError> {
         budget.validate()?;
         let mut account = self.state.lock().unwrap();
@@ -347,15 +388,11 @@ impl AllocationLedger {
         self.reserve_locked(&mut self.state.lock().unwrap(), bytes, 0, kind)
     }
 
-    pub(crate) fn reserve_model(
-        &self,
-        bytes: u64,
-        points: u64,
-    ) -> Result<Reservation, crate::AssetError> {
+    pub fn reserve_model(&self, bytes: u64, points: u64) -> Result<Reservation, crate::AssetError> {
         self.reserve_model_kind(AllocationKind::Parameters, bytes, points)
     }
 
-    pub(crate) fn reserve_model_kind(
+    pub fn reserve_model_kind(
         &self,
         kind: AllocationKind,
         bytes: u64,
@@ -450,18 +487,24 @@ pub struct Reservation(Charge);
 
 impl Reservation {
     /// Partition a single admission without opening a race for the remainder.
-    pub(crate) fn split_off(&mut self, bytes: u64) -> Self {
+    pub fn split_off(&mut self, bytes: u64) -> Self {
+        self.split_off_kind(bytes, self.0.kind)
+    }
+
+    /// Partition bytes into a separate business class without opening a new
+    /// admission window. The default `split_off` keeps the source class.
+    pub fn split_off_kind(&mut self, bytes: u64, kind: AllocationKind) -> Self {
         {
             let mut account = self.0.ledger.state.lock().unwrap();
             account.breakdown.subtract(self.0.kind, bytes);
-            account.breakdown.add(AllocationKind::Reservation, bytes);
+            account.breakdown.add(kind, bytes);
         }
         self.0.bytes -= bytes;
         Self(Charge {
             ledger: self.0.ledger.clone(),
             bytes,
             points: 0, // staging bytes never own model capacity
-            kind: AllocationKind::Reservation,
+            kind,
             active: false,
         })
     }
@@ -656,5 +699,38 @@ mod tests {
         assert_eq!(ledger.breakdown().total(), 96);
         drop((model, staging));
         assert_eq!(ledger.breakdown(), AllocationBreakdown::default());
+    }
+
+    #[test]
+    fn split_keeps_kind_unless_explicitly_reclassified() {
+        let ledger = AllocationLedger::new(Budget::Custom(256));
+        let mut source = ledger.reserve_kind(AllocationKind::Editing, 64).unwrap();
+        let same = source.split_off(16);
+        assert_eq!(ledger.breakdown().editing, 64);
+        drop(same);
+        let staging = source.split_off_kind(8, AllocationKind::SaveStaging);
+        assert_eq!(ledger.breakdown().editing, 40);
+        assert_eq!(ledger.breakdown().save_staging, 8);
+        drop((source, staging));
+        assert_eq!(ledger.breakdown(), AllocationBreakdown::default());
+    }
+
+    #[test]
+    fn business_buckets_include_unknown_and_platform_without_double_counting() {
+        let ledger = AllocationLedger::new(Budget::Custom(256));
+        let charges = [
+            ledger.reserve_kind(AllocationKind::Parameters, 8).unwrap(),
+            ledger.reserve_kind(AllocationKind::Gradients, 4).unwrap(),
+            ledger.reserve_kind(AllocationKind::Editing, 2).unwrap(),
+            ledger.reserve_kind(AllocationKind::Textures, 1).unwrap(),
+            ledger.reserve_kind(AllocationKind::Platform, 3).unwrap(),
+            ledger.reserve_kind(AllocationKind::Unknown, 5).unwrap(),
+        ];
+        let buckets = ledger.breakdown().business_buckets();
+        assert_eq!(buckets, [8, 4, 2, 1, 8]);
+        assert_eq!(buckets.into_iter().sum::<u64>(), ledger.snapshot().reserved);
+        ledger.record_platform_bytes(99);
+        assert_eq!(ledger.platform_delta_bytes(), Some(76));
+        drop(charges);
     }
 }

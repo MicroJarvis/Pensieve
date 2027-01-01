@@ -148,6 +148,22 @@ pub struct Hud {
 }
 
 impl Hud {
+    fn ortho_badge_candidates(viewport: Rect, telemetry: Option<Rect>) -> [Rect; 3] {
+        let badge = Rect::from_min_size(
+            viewport.left_bottom() + Vec2::new(12., -36.),
+            Vec2::new(56., 24.),
+        );
+        [
+            badge,
+            telemetry
+                .map(|rect| badge.translate(Vec2::new(rect.right() + 8. - badge.left(), 0.)))
+                .unwrap_or(badge),
+            telemetry
+                .map(|rect| badge.translate(Vec2::new(0., rect.top() - 8. - badge.bottom())))
+                .unwrap_or(badge),
+        ]
+    }
+
     pub fn show_telemetry(&mut self, painter: &Painter, viewport: Rect, state: FrameHudState) {
         self.telemetry_rect = None;
         if !viewport.is_positive() {
@@ -887,21 +903,9 @@ impl Hud {
             }
         }
         if !playing && projection == ProjectionMode::Orthographic {
-            let badge = Rect::from_min_size(
-                viewport.left_bottom() + Vec2::new(12., -36.),
-                Vec2::new(56., 24.),
-            );
-            let badge = [
-                badge,
-                self.telemetry_rect
-                    .map(|rect| badge.translate(Vec2::new(rect.right() + 8. - badge.left(), 0.)))
-                    .unwrap_or(badge),
-                self.telemetry_rect
-                    .map(|rect| badge.translate(Vec2::new(0., rect.top() - 8. - badge.bottom())))
-                    .unwrap_or(badge),
-            ]
-            .into_iter()
-            .find(|candidate| fits(*candidate));
+            let badge = Self::ortho_badge_candidates(viewport, self.telemetry_rect)
+                .into_iter()
+                .find(|candidate| fits(*candidate));
             if let Some(badge) = badge {
                 self.badge = Some(badge);
                 painter.rect_filled(badge, 8., background);

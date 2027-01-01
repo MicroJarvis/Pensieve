@@ -106,6 +106,17 @@ impl Gpu {
         })
     }
 
+    /// Create a buffer while retaining the producer's ledger class.
+    pub fn create_buffer_kind(
+        &self,
+        kind: AllocationKind,
+        desc: &BufferDescriptor<'_>,
+    ) -> Result<Managed<Buffer>, AllocationError> {
+        self.create_kind(kind, desc.size, Buffer::destroy, |device| {
+            device.create_buffer(desc)
+        })
+    }
+
     /// One RGBA8 attachment, one layer, one mip, one sample.
     pub fn create_target(
         &self,
@@ -157,5 +168,21 @@ impl Gpu {
             Texture::destroy,
             |device| device.create_texture(&desc),
         )
+    }
+
+    /// Create a texture while retaining the producer's ledger class.
+    pub fn create_texture_kind(
+        &self,
+        kind: AllocationKind,
+        desc: &TextureDescriptor<'_>,
+    ) -> Result<Managed<Texture>, AllocationError> {
+        let bytes = (u64::from(desc.size.width)
+            * u64::from(desc.size.height)
+            * u64::from(desc.size.depth_or_array_layers))
+        .checked_mul(4)
+        .ok_or(AllocationError::Overflow)?;
+        self.create_kind(kind, bytes, Texture::destroy, |device| {
+            device.create_texture(desc)
+        })
     }
 }

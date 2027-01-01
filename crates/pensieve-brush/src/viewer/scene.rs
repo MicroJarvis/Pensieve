@@ -128,7 +128,8 @@ impl BrushViewer {
         }
         // World transforms, sort records, identities, local rows, scatter
         // ranks and packed GPU identity words (including allocation slack).
-        let host = store.cpu_ledger().reserve(
+        let host = store.cpu_ledger().reserve_kind(
+            pensieve_gpu::AllocationKind::Editing,
             (total as u64)
                 .checked_mul(192)
                 .ok_or("scene size overflow")?,
@@ -347,7 +348,8 @@ impl BrushViewer {
             return Err("scene selection target changed".into());
         }
         // Additional center bins, stable sort scratch, point references and mask.
-        let _scratch = gpu.asset_store().cpu_ledger().reserve(
+        let _scratch = gpu.asset_store().cpu_ledger().reserve_kind(
+            pensieve_gpu::AllocationKind::Editing,
             (prepared.order.len() as u64)
                 .checked_mul(192)
                 .ok_or("area selection size overflow")?,
@@ -476,7 +478,10 @@ impl BrushViewer {
             .filter(|(field, ptr)| !std::ptr::eq(**field, *ptr))
             .map(|(field, _)| std::mem::size_of_val(*field) as u64)
             .sum::<u64>();
-        let charge = gpu.ledger().reserve(bytes + 40 * u64::from(count))?;
+        let charge = gpu.ledger().reserve_kind(
+            pensieve_gpu::AllocationKind::Editing,
+            bytes + 40 * u64::from(count),
+        )?;
         let float = serde_json::from_str(r#""F32""#)?;
         let uint = serde_json::from_str(r#""U32""#)?;
         let mut params = model.params.clone();
@@ -558,12 +563,15 @@ pub(super) fn upload_projection(gpu: &Gpu, packed: &[f32]) -> Result<Managed<Buf
     {
         return Err("orthographic projection exceeds device limits".into());
     }
-    let buffer = gpu.create_buffer(&BufferDescriptor {
-        label: Some("ordered orthographic projection"),
-        size,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })?;
+    let buffer = gpu.create_buffer_kind(
+        pensieve_gpu::AllocationKind::Sorting,
+        &BufferDescriptor {
+            label: Some("ordered orthographic projection"),
+            size,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        },
+    )?;
     gpu.handles().queue().write_buffer(
         buffer.resource(),
         0,

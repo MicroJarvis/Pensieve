@@ -218,12 +218,15 @@ impl Gpu {
             return Err(AssetError::InvalidSize(size));
         }
         let buffer = self
-            .create_buffer(&BufferDescriptor {
-                label: Some("Pensieve asset parameters"),
-                size,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
-                mapped_at_creation: true,
-            })
+            .create_buffer_kind(
+                crate::AllocationKind::Parameters,
+                &BufferDescriptor {
+                    label: Some("Pensieve asset parameters"),
+                    size,
+                    usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+                    mapped_at_creation: true,
+                },
+            )
             .map_err(AssetError::Allocation)?;
         buffer
             .resource()
@@ -331,12 +334,15 @@ impl Gpu {
         };
         let size = buffer.resource().size();
         let mapped = std::sync::Arc::new(
-            self.create_buffer(&BufferDescriptor {
-                label: Some("Pensieve asset parameter readback"),
-                size,
-                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+            self.create_buffer_kind(
+                crate::AllocationKind::SaveStaging,
+                &BufferDescriptor {
+                    label: Some("Pensieve asset parameter readback"),
+                    size,
+                    usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )
             .map_err(AssetError::Allocation)?,
         );
         let mut encoder = self
@@ -397,12 +403,33 @@ impl Gpu {
         let mut table = self.assets.parameters.lock().unwrap();
         let before = table.len();
         table.retain(|&id, p| {
-            if !p.retiring && p.holders().total() == 0 && self.assets.references(id) == 0 {
+            if p.detached
+                && !p.retiring
+                && p.holders().total() == 0
+                && self.assets.references(id) == 0
+            {
                 p.retiring = true;
             }
             !p.retiring || p.pending() != 0
         });
         before - table.len()
+    }
+
+    /// Bytes that the reclaim action can release at this instant. This uses
+    /// the same ownership guard as `collect_reclaimable`, so the button never
+    /// advertises scene, history, lineage, or in-flight assets as reclaimable.
+    pub fn reclaimable_bytes(&self) -> u64 {
+        let table = self.assets.parameters.lock().unwrap();
+        table
+            .iter()
+            .filter(|(id, p)| {
+                p.detached
+                    && !p.retiring
+                    && p.holders().total() == 0
+                    && self.assets.references(**id) == 0
+            })
+            .map(|(_, p)| p.buffer.size())
+            .sum()
     }
 
     /// Admit a complete project atomically, including existing runs and instances.

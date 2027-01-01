@@ -80,7 +80,8 @@ impl BrushViewer {
         }
         // Reserve sort keys, compact parameters, ID/word tables, SH scratch and indices.
         let store = gpu.asset_store();
-        let _host = store.cpu_ledger().reserve(
+        let _host = store.cpu_ledger().reserve_kind(
+            pensieve_gpu::AllocationKind::Editing,
             (total as u64)
                 .checked_mul(160)
                 .ok_or("pick size overflow")?,
@@ -210,7 +211,8 @@ impl BrushViewer {
     ) -> Result<Vec<PointRef>, Failure> {
         let model = scene.map_or_else(|| instance.points.parameters(), |s| s.parameters());
         let store = gpu.asset_store();
-        let _host = store.cpu_ledger().reserve(
+        let _host = store.cpu_ledger().reserve_kind(
+            pensieve_gpu::AllocationKind::Editing,
             (model.len() as u64)
                 .checked_mul(160)
                 .ok_or("rectangle size overflow")?,
@@ -357,7 +359,8 @@ impl BrushViewer {
             return Ok(Vec::new());
         }
         let store = gpu.asset_store();
-        let _host = store.cpu_ledger().reserve(
+        let _host = store.cpu_ledger().reserve_kind(
+            pensieve_gpu::AllocationKind::Editing,
             (model.len() as u64)
                 .checked_mul(160)
                 .ok_or("lasso size overflow")?,
@@ -463,9 +466,10 @@ impl BrushViewer {
         let device = &self.device;
         let float = serde_json::from_str(r#""F32""#)?;
         let uint = serde_json::from_str(r#""U32""#)?;
-        let charge = gpu
-            .ledger()
-            .reserve(4 * (n as u64 * (10 + 3 + 1 + 9 + 1) + 1))?;
+        let charge = gpu.ledger().reserve_kind(
+            pensieve_gpu::AllocationKind::Editing,
+            4 * (n as u64 * (10 + 3 + 1 + 9 + 1) + 1),
+        )?;
         let model = Model {
             n,
             k: 1,

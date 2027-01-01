@@ -397,12 +397,15 @@ fn buffer(
     bytes: u64,
     usage: wgpu::BufferUsages,
 ) -> Result<Managed<wgpu::Buffer>, Failure> {
-    Ok(gpu.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(name),
-        size: bytes.max(4),
-        usage,
-        mapped_at_creation: false,
-    })?)
+    Ok(gpu.create_buffer_kind(
+        crate::AllocationKind::Editing,
+        &wgpu::BufferDescriptor {
+            label: Some(name),
+            size: bytes.max(4),
+            usage,
+            mapped_at_creation: false,
+        },
+    )?)
 }
 
 /// Evaluate on the registered device. Validation occurs before any allocation

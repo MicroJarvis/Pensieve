@@ -30,7 +30,7 @@ impl BrushViewer {
         let n = model.len();
         let reservation = Gpu::global_ledger()
             .ok_or("no GPU")?
-            .reserve(n as u64 * 12)?;
+            .reserve_kind(pensieve_gpu::AllocationKind::Gradients, n as u64 * 12)?;
         let trainer = self.photo_trainer(0, model.into())?;
         let device = trainer.model.device().inner();
         let stats = std::array::from_fn(|_| Tensor::zeros([n], &device));

@@ -47,7 +47,8 @@ impl BrushViewer {
         {
             return Err("invalid initial Gaussians".into());
         }
-        let charge = Gpu::global_ledger().ok_or("no GPU")?.reserve(
+        let charge = Gpu::global_ledger().ok_or("no GPU")?.reserve_kind(
+            pensieve_gpu::AllocationKind::Image,
             GaussianLayout::estimate(n as u64, fields.sh_count.isqrt() as u32 - 1)
                 .ok_or("model too large")?
                 .total,

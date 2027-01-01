@@ -213,10 +213,14 @@ impl BrushViewer {
                     let source =
                         evaluated.map_or_else(|| host.points().parameters(), |s| s.parameters());
                     let bytes = model.n as u64 * (11 + 3 * model.k as u64) * 4;
-                    let charge = gpu.ledger().reserve(bytes * 2)?.commit();
-                    let _order = store
-                        .cpu_ledger()
-                        .reserve(model.n as u64 * 4 + if transformed { bytes } else { 0 })?;
+                    let charge = gpu
+                        .ledger()
+                        .reserve_kind(pensieve_gpu::AllocationKind::Sorting, bytes * 2)?
+                        .commit();
+                    let _order = store.cpu_ledger().reserve_kind(
+                        pensieve_gpu::AllocationKind::Sorting,
+                        model.n as u64 * 4 + if transformed { bytes } else { 0 },
+                    )?;
                     let mut world;
                     let p = if transformed {
                         world = source.clone();
@@ -329,7 +333,7 @@ impl Model {
         let uint = serde_json::from_str(r#""U32""#).map_err(upload)?;
         let charge = Gpu::global_ledger()
             .unwrap()
-            .reserve(40 * n as u64 + 4)
+            .reserve_kind(pensieve_gpu::AllocationKind::Editing, 40 * n as u64 + 4)
             .map_err(|e| AssetError::Allocation(pensieve_gpu::AllocationError::Budget(e)))?;
         Ok(Self {
             n,
@@ -502,7 +506,9 @@ impl Model {
             (order.indices.clone(), self.n as u32, None)
         } else {
             let rows = parameters.transforms().as_chunks::<10>().0;
-            let _scratch = store.cpu_ledger().reserve(self.n as u64 * 4)?;
+            let _scratch = store
+                .cpu_ledger()
+                .reserve_kind(pensieve_gpu::AllocationKind::Sorting, self.n as u64 * 4)?;
             let z = axial_depth(scene);
             let depth = |id: u32| z(&rows[id as usize]);
             let mut ids = Vec::with_capacity(self.n);
@@ -518,7 +524,7 @@ impl Model {
             ids.sort_unstable_by(|&a, &b| draw_order((depth(a), a), (depth(b), b)));
             let charge = Gpu::global_ledger()
                 .unwrap()
-                .reserve(ids.len() as u64 * 4)?;
+                .reserve_kind(pensieve_gpu::AllocationKind::Sorting, ids.len() as u64 * 4)?;
             let uint = serde_json::from_str(r#""U32""#)?;
             (
                 create_tensor_from_slice(&ids, device, uint),

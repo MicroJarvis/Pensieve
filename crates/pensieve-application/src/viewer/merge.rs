@@ -309,9 +309,10 @@ impl MergeHistory {
         let store = brush.assets(v.gpu());
         // Bound the gather, row index, map and SH promotion scratch. Actual
         // resident storage is admitted separately by the upload path.
-        let _scratch = store
-            .cpu_ledger()
-            .reserve(count as u64 * (96 + 8 * (11 + 3 * k as u64)))?;
+        let _scratch = store.cpu_ledger().reserve_kind(
+            pensieve_gpu::AllocationKind::SaveStaging,
+            count as u64 * (96 + 8 * (11 + 3 * k as u64)),
+        )?;
         let mut rows = Vec::with_capacity(count);
         let mut upload = store.begin(asset, count, k, count)?;
         for (node, input) in ordered {

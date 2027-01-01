@@ -126,9 +126,11 @@ impl AssetStore {
                 size + 64 * n + 8 * n.div_ceil(32) + order_bytes,
             )
             .map_err(AssetError::HostBudget)?;
-        let mut reservation = Gpu::global_ledger()
-            .unwrap()
-            .reserve_model(size + staging, n)?;
+        let mut reservation = Gpu::global_ledger().unwrap().reserve_model_kind(
+            AllocationKind::Parameters,
+            size + staging,
+            n,
+        )?;
         let max = self.owner.device().limits().max_buffer_size;
         if size > max {
             return Err(AssetError::Upload(format!(
@@ -148,8 +150,8 @@ impl AssetStore {
             .map_err(|_| AssetError::InvalidSize(size))?;
         HOST_SOURCES.fetch_add(1, Ordering::Relaxed);
         let mut host = host;
-        let order = host.split_off(order_bytes);
-        let scratch = Arc::new(reservation.split_off(staging));
+        let order = host.split_off_kind(order_bytes, AllocationKind::Parameters);
+        let scratch = Arc::new(reservation.split_off_kind(staging, AllocationKind::SaveStaging));
         let buffer = if let Some(factory) = &self.factory {
             Storage::Adapter {
                 data: factory(count, k)?,
@@ -278,7 +280,7 @@ impl PendingUpload {
         let charge = self
             .store
             .host
-            .reserve(map.storage_bytes() as u64)
+            .reserve_kind(AllocationKind::SaveStaging, map.storage_bytes() as u64)
             .map_err(AssetError::HostBudget)?;
         let masks =
             EditMasks::new(self.count).map_err(|e| AssetError::Points(PointError::Masks(e)))?;

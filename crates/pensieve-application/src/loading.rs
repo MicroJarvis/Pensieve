@@ -124,7 +124,28 @@ impl From<PlyError> for LoadError {
 impl From<AssetError> for LoadError {
     fn from(e: AssetError) -> Self {
         match e {
-            AssetError::PointBudget(detail) => Self::Upload(detail.to_string()),
+            AssetError::PointBudget(detail) => {
+                let detail = match detail {
+                    pensieve_gpu::BudgetError::Points {
+                        used,
+                        requested,
+                        limit,
+                    } => pensieve_gpu::OverBudget {
+                        requested,
+                        available: limit.saturating_sub(used),
+                        limit,
+                    },
+                    _ => pensieve_gpu::OverBudget {
+                        requested: 0,
+                        available: 0,
+                        limit: 0,
+                    },
+                };
+                Self::Budget {
+                    resource: "GPU",
+                    detail,
+                }
+            }
             AssetError::HostBudget(detail) => Self::Budget {
                 resource: "CPU",
                 detail,

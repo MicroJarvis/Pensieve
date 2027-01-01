@@ -28,18 +28,24 @@ impl ScenePass {
         {
             return Err("invalid scene projection or storage limit".into());
         }
-        let tiles = gpu.create_buffer(&BufferDescriptor {
-            label: Some("scene coverage"),
-            size: bytes,
-            usage: BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        })?;
-        let region = gpu.create_buffer(&BufferDescriptor {
-            label: Some("scene tile extent"),
-            size: 24,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })?;
+        let tiles = gpu.create_buffer_kind(
+            crate::AllocationKind::Editing,
+            &BufferDescriptor {
+                label: Some("scene coverage"),
+                size: bytes,
+                usage: BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            },
+        )?;
+        let region = gpu.create_buffer_kind(
+            crate::AllocationKind::Editing,
+            &BufferDescriptor {
+                label: Some("scene tile extent"),
+                size: 24,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        )?;
         gpu.handles().queue().write_buffer(
             region.resource(),
             0,

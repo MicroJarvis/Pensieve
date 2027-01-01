@@ -29,9 +29,10 @@ pub(crate) fn start(
     if steps == 0 || steps > 30_000 || !scale.is_finite() || scale <= 0. {
         return Err("invalid synthetic run configuration".into());
     }
-    let charge = Gpu::global_ledger()
-        .ok_or("no GPU")?
-        .reserve(GaussianLayout::estimate(4, 0).unwrap().total)?;
+    let charge = Gpu::global_ledger().ok_or("no GPU")?.reserve_kind(
+        pensieve_gpu::AllocationKind::Parameters,
+        GaussianLayout::estimate(4, 0).unwrap().total,
+    )?;
     let model = initialize(&device);
     let config = TrainConfig {
         total_train_iters: steps,

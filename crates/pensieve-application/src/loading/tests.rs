@@ -20,6 +20,26 @@ const N: usize = BATCH_ROWS * 5 + 1;
 const LIMIT: u64 = 32 << 20;
 const WAIT: Duration = Duration::from_secs(15);
 
+#[test]
+fn point_budget_failures_are_gpu_budget_diagnostics() {
+    let error = LoadError::from(AssetError::PointBudget(pensieve_gpu::BudgetError::Points {
+        used: 90,
+        requested: 20,
+        limit: 100,
+    }));
+    assert!(matches!(
+        error,
+        LoadError::Budget {
+            resource: "GPU",
+            detail: pensieve_gpu::OverBudget {
+                requested: 20,
+                available: 10,
+                limit: 100,
+            }
+        }
+    ));
+}
+
 fn fixture(n: usize) -> String {
     let mut s = format!("ply\nformat ascii 1.0\nelement vertex {n}\n");
     for field in

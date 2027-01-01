@@ -167,6 +167,7 @@ pub(super) struct Shell {
     pub(super) popup_buttons: Vec<egui::PointerButton>,
     pub(super) vram: pensieve_ui::budget::CapsuleState,
     pub(super) budget_request: Option<Budget>,
+    pub(super) budget_recovery_seen: bool,
     pub(super) vram_released_bytes: Option<u64>,
     pub(super) rename: Option<(pensieve_application::viewer::SceneNodeId, String)>,
 }
@@ -1002,57 +1003,29 @@ impl Studio {
             ui.add_space(4.);
             self.shell
                 .vram
+                .set_reclaimable_bytes(self.viewer.gpu().reclaimable_bytes());
+            self.shell
+                .vram
                 .show_with_language(ui, telemetry, compact, self.preferences.language);
             if self.shell.vram.take_reclaim_request() {
-                let before = self
-                    .viewer
-                    .gpu()
-                    .ledger()
-                    .snapshot()
-                    .active
-                    .saturating_add(self.viewer.gpu().ledger().snapshot().reserved);
-                let host_before = self
-                    .viewer
-                    .gpu()
-                    .asset_store()
-                    .cpu_ledger()
-                    .snapshot()
-                    .active
-                    .saturating_add(
-                        self.viewer
-                            .gpu()
-                            .asset_store()
-                            .cpu_ledger()
-                            .snapshot()
-                            .reserved,
-                    );
+                let gpu_before = self.viewer.gpu().ledger().snapshot();
+                let host_before = self.viewer.gpu().asset_store().cpu_ledger().snapshot();
                 let released = self.viewer.gpu().collect_reclaimable();
-                let after = self
-                    .viewer
-                    .gpu()
-                    .ledger()
-                    .snapshot()
-                    .active
-                    .saturating_add(self.viewer.gpu().ledger().snapshot().reserved);
-                let host_after = self
-                    .viewer
-                    .gpu()
-                    .asset_store()
-                    .cpu_ledger()
-                    .snapshot()
-                    .active
-                    .saturating_add(
-                        self.viewer
-                            .gpu()
-                            .asset_store()
-                            .cpu_ledger()
-                            .snapshot()
-                            .reserved,
-                    );
+                let gpu_after = self.viewer.gpu().ledger().snapshot();
+                let host_after = self.viewer.gpu().asset_store().cpu_ledger().snapshot();
                 self.shell.vram_released_bytes = Some(
-                    before
-                        .saturating_sub(after)
-                        .saturating_add(host_before.saturating_sub(host_after)),
+                    gpu_before
+                        .active
+                        .saturating_add(gpu_before.reserved)
+                        .saturating_sub(gpu_after.active.saturating_add(gpu_after.reserved))
+                        .saturating_add(
+                            host_before
+                                .active
+                                .saturating_add(host_before.reserved)
+                                .saturating_sub(
+                                    host_after.active.saturating_add(host_after.reserved),
+                                ),
+                        ),
                 );
                 self.telemetry.invalidate();
                 self.shell.warning = Some(if released > 0 {

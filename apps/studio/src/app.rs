@@ -1223,8 +1223,11 @@ impl Studio {
                 }
                 Some(Err(e)) => {
                     self.loading_reimport = None;
-                    if matches!(e, pensieve_application::loading::LoadError::Budget { .. }) {
+                    if matches!(e, pensieve_application::loading::LoadError::Budget { .. })
+                        && !self.shell.budget_recovery_seen
+                    {
                         self.shell.warning = Some("loading.budget_recovery");
+                        self.shell.budget_recovery_seen = true;
                     }
                     Err(e.to_string())
                 }
@@ -1419,6 +1422,7 @@ impl Studio {
                     Load::start_sog(self.assets.clone(), AssetId(self.next), path, self.interval);
                 match load {
                     Ok(load) => {
+                        self.shell.budget_recovery_seen = false;
                         self.loading_reimport =
                             reimport.map(|(_, target)| (AssetId(self.next), target));
                         self.next += 1;
@@ -1443,6 +1447,7 @@ impl Studio {
                 );
                 match load {
                     Ok(load) => {
+                        self.shell.budget_recovery_seen = false;
                         self.loading_reimport =
                             reimport.map(|(_, target)| (AssetId(self.next), target));
                         self.next += 1;
@@ -1952,7 +1957,6 @@ impl eframe::App for Studio {
                     });
                 }
                 dispatch.raw_input_hook(ctx, input);
-                restore_floating_events(input, vram_events);
                 dispatch.layers.retain(|l| l.id != layer);
                 let camera_commands = dispatch.take_camera_commands();
                 for (command, from, target) in camera_commands {
@@ -1988,6 +1992,7 @@ impl eframe::App for Studio {
                 if !rename_active {
                     self.dispatch_shell();
                 }
+                restore_floating_events(input, vram_events);
                 restore_floating_events(input, scene_events);
                 restore_floating_events(input, popup_events);
                 restore_floating_events(input, floating_events);
@@ -2001,6 +2006,8 @@ impl eframe::App for Studio {
         } else {
             self.controls.capture(input);
         }
+        // Restore after the dispatcher even when no input dispatcher exists,
+        // so egui retains ownership of every event inside the VRAM card.
         restore_floating_events(input, vram_events);
         restore_floating_events(input, scene_events);
         restore_floating_events(input, popup_events);
