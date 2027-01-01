@@ -4,7 +4,9 @@ use super::{Studio, egui, egui_wgpu, photos};
 use super::{export, telemetry::TelemetryReadout};
 use egui::{Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui, vec2};
 use pensieve_application::export::{DestinationIdentity, Failure};
+use pensieve_editor::{ModifierAdjustment, ModifierNode};
 use pensieve_gpu::Budget;
+use pensieve_scene::modifiers::{Modifier, ModifierId, ModifierScope};
 use pensieve_studio::input::Action;
 use pensieve_ui::export::{self as wizard, Scope};
 use pensieve_ui::{
@@ -277,6 +279,77 @@ impl Shell {
 }
 
 impl Studio {
+    fn hide_selected_points_in_edit(&mut self) {
+        let Some(node) = self.targets.active().or(self.viewer.preview()) else {
+            self.notice = Some("Select an instance before editing".into());
+            return;
+        };
+        if self.viewer.target(node).is_err() {
+            self.notice = Some("Select an instance before editing".into());
+            return;
+        }
+        if self.editor_document.is_none() {
+            match super::StudioDocument::from_viewer(self) {
+                Ok(document) => self.editor_document = Some(document),
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
+        }
+        let selected = self
+            .selections
+            .get(&node)
+            .map(|selection| selection.selected_ids(node))
+            .or_else(|| {
+                self.editor_document
+                    .as_ref()?
+                    .document
+                    .live()
+                    .editor(node.0)
+                    .ok()
+                    .map(|state| state.selected.clone())
+            })
+            .unwrap_or_default();
+        if selected.is_empty() {
+            self.notice = Some("Select points before hiding them".into());
+            return;
+        }
+        let result = {
+            let Some(document) = self.editor_document.as_mut() else {
+                return;
+            };
+            let Ok(target) = document.document.target(node.0) else {
+                self.notice = Some("Selected instance is unavailable".into());
+                return;
+            };
+            let max_id = document
+                .document
+                .live()
+                .editor(node.0)
+                .ok()
+                .and_then(|state| state.modifiers.nodes().iter().map(|node| node.id.0).max());
+            let Some(next_id) = max_id.map_or(Some(1), |id| id.checked_add(1)) else {
+                self.error = Some("modifier id exhausted".into());
+                return;
+            };
+            let mut node = ModifierNode::new(ModifierId(next_id), Modifier::Hide);
+            node.scope = ModifierScope::ids(selected);
+            document.document.modify(ModifierAdjustment::Add {
+                target,
+                node,
+                merge_key: None,
+            })
+        };
+        if let Err(error) = result {
+            self.error = Some(error.to_string());
+            return;
+        }
+        if let Err(error) = self.refresh_evaluated_instances([node]) {
+            self.error = Some(error);
+        }
+    }
+
     pub(super) fn open_export(&mut self, scope: Scope) {
         if self.export_active()
             || self.export_sources().scene.points == 0
@@ -378,8 +451,26 @@ impl Studio {
     pub(super) fn sync_shell(&mut self) {
         let read_only = self.scene_read_only();
         self.scene_bridge.set_read_only(read_only);
-        let can_undo = !read_only && self.scene_bridge.undo_len() > 0;
-        let can_redo = !read_only && self.scene_bridge.redo_len() > 0;
+        let document_undo = self
+            .editor_document
+            .as_ref()
+            .is_some_and(|document| document.document.can_undo());
+        let document_redo = self
+            .editor_document
+            .as_ref()
+            .is_some_and(|document| document.document.can_redo());
+        let selection_undo = self
+            .selections
+            .values()
+            .any(|selection| selection.can_undo());
+        let selection_redo = self
+            .selections
+            .values()
+            .any(|selection| selection.can_redo());
+        let can_undo =
+            !read_only && (self.scene_bridge.undo_len() > 0 || document_undo || selection_undo);
+        let can_redo =
+            !read_only && (self.scene_bridge.redo_len() > 0 || document_redo || selection_redo);
         let d = self.input.as_mut().unwrap();
         d.context.mode = self.shell.mode;
         d.selecting = self.selecting;
@@ -422,6 +513,52 @@ impl Studio {
             self.shell.clear_filter();
         }
         self.sync_shell();
+    }
+
+    fn restore_document_selections(&mut self) {
+        let Some(document) = &self.editor_document else {
+            return;
+        };
+        let ids = self
+            .selections
+            .keys()
+            .filter_map(|node| {
+                document.document.live().editor(node.0).ok().map(|state| {
+                    let document_version = document.document.instance_version(node.0).ok();
+                    let selection_version = self
+                        .selections
+                        .get(node)
+                        .and_then(|selection| selection.source_version());
+                    (
+                        *node,
+                        state.selected.clone(),
+                        document_version == selection_version,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        for (node, ids, current) in ids {
+            let Some(selection) = self.selections.get_mut(&node) else {
+                continue;
+            };
+            if !current {
+                selection.suspend();
+                self.pending_selection_restore.remove(&node);
+                continue;
+            }
+            match selection.restore_ids_if_ready(self.viewer.gpu(), node, &ids) {
+                Ok(true) => {
+                    self.pending_selection_restore.remove(&node);
+                }
+                Ok(false) => {
+                    self.pending_selection_restore.insert(node);
+                }
+                Err(error) => {
+                    self.pending_selection_restore.remove(&node);
+                    self.error = Some(error.to_string());
+                }
+            }
+        }
     }
 
     // Buttons and the palette invoke the same registry and availability
@@ -477,7 +614,53 @@ impl Studio {
             if self.scene_read_only() {
                 return;
             }
+            // The editor document is the most recent authoritative stream for
+            // point selections and modifiers. Asset graph transactions are the
+            // fallback after editor and temporary selection history are empty.
             let asset_edit = self.scene_bridge.asset_history(command == Undo);
+            let changed = if let Some(document) = &mut self.editor_document {
+                if command == Undo {
+                    document.document.undo().map_err(|error| error.to_string())
+                } else {
+                    document.document.redo().map_err(|error| error.to_string())
+                }
+            } else {
+                Ok(false)
+            };
+            match changed {
+                Ok(true) => {
+                    self.restore_document_selections();
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
+            if let Some(node) = self.targets.active().or(self.viewer.preview()) {
+                let changed = if self.editor_document.is_none() {
+                    if let Some(selection) = self.selections.get_mut(&node) {
+                        if command == Undo {
+                            selection.undo_selection(self.viewer.gpu(), node)
+                        } else {
+                            selection.redo_selection(self.viewer.gpu(), node)
+                        }
+                    } else {
+                        Ok(false)
+                    }
+                } else {
+                    Ok(false)
+                };
+                match changed {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        return;
+                    }
+                }
+            }
             let result = if command == Undo {
                 self.scene_bridge.undo(&mut self.viewer)
             } else {
@@ -488,6 +671,8 @@ impl Studio {
                     self.clear_asset_feedback();
                     self.targets = Default::default();
                     self.targets.adopt_viewer_selection(&self.viewer);
+                    self.clear_stale_point_selections();
+                    self.restore_document_selections();
                 }
                 Ok(false) => {}
                 Err(error) if asset_edit => {
@@ -566,6 +751,10 @@ impl Studio {
         if next == self.shell.mode {
             return;
         }
+        if self.shell.mode == Mode::Edit && next != Mode::Edit {
+            self.editor = None;
+            self.viewport.suspend();
+        }
         self.suspend_selection();
         self.input.as_mut().unwrap().suspend();
         self.shell.playing = false;
@@ -630,6 +819,11 @@ impl Studio {
         self.targets = Default::default();
         self.overwrite = None;
         self.selections.clear();
+        self.pending_selection_restore.clear();
+        self.editor = None;
+        self.editor_document = None;
+        self.editor_escape = false;
+        self.evaluated_instances.clear();
         self.load = None;
         self.path = None;
         self.toast = None;
@@ -754,7 +948,7 @@ impl Studio {
             Actions => self.actions = Some(Default::default()),
             Inspect => self.inspection = Some(Default::default()),
             Training => self.training = Some(Default::default()),
-            Edit | Script => self.editor = Some(Default::default()),
+            Edit | Script => self.open_editor(),
             Diagnostics => self.shell.diagnostic = true,
             Language(lang) => self.set_language(ctx, lang),
             Scale(n) => {
@@ -1333,15 +1527,51 @@ impl Studio {
                     }
                     Mode::Clean => {
                         if let Some(node) = self.viewer.preview()
-                            && let Some(asset) = self.viewer.request([1, 1]).and_then(|r| r.asset())
-                            && let Some(tool) = self.selections.get_mut(&asset)
+                            && self
+                                .viewer
+                                .request([1, 1])
+                                .and_then(|r| r.asset())
+                                .is_some()
+                            && let Some(tool) = self.selections.get_mut(&node)
                         {
                             tool.controls(ui, node);
                         }
                     }
                     Mode::Edit => {
+                        let selected_count = self
+                            .targets
+                            .active()
+                            .or(self.viewer.preview())
+                            .and_then(|node| {
+                                self.selections
+                                    .get(&node)
+                                    .map(|selection| selection.selected_ids(node).len())
+                                    .or_else(|| {
+                                        self.editor_document
+                                            .as_ref()?
+                                            .document
+                                            .live()
+                                            .editor(node.0)
+                                            .ok()
+                                            .map(|state| state.selected.len())
+                                    })
+                            })
+                            .unwrap_or_default();
+                        if ui
+                            .add_enabled(
+                                selected_count > 0 && !self.scene_read_only(),
+                                egui::Button::new("Hide selected points"),
+                            )
+                            .on_hover_text(
+                                "Add a reversible Hide modifier to the selected instance",
+                            )
+                            .clicked()
+                        {
+                            self.hide_selected_points_in_edit();
+                            ui.ctx().request_repaint();
+                        }
                         if ui.button(self.tr("dock.edit_run")).clicked() {
-                            self.editor = Some(Default::default());
+                            self.open_editor();
                         }
                     }
                     Mode::Train => {
@@ -1586,7 +1816,7 @@ impl Studio {
                         )
                         .clicked()
                     {
-                        self.editor = Some(Default::default());
+                        self.open_editor();
                     }
                 }
             });

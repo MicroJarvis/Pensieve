@@ -30,6 +30,48 @@ pub struct Script {
     pub view: View,
     pub commands: Vec<Action>,
 }
+
+/// Script parsing keeps serde's exact line and column in the user-facing
+/// diagnostic. GUI and CLI entry points use the same parser so an invalid
+/// command cannot lose its source location when it crosses the boundary.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScriptParseError {
+    line: usize,
+    column: usize,
+    message: String,
+}
+
+impl ScriptParseError {
+    pub fn line(&self) -> usize {
+        self.line
+    }
+
+    pub fn column(&self) -> usize {
+        self.column
+    }
+}
+
+impl std::fmt::Display for ScriptParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "script line {} column {}: {}",
+            self.line, self.column, self.message
+        )
+    }
+}
+
+impl std::error::Error for ScriptParseError {}
+
+impl Script {
+    pub fn parse(bytes: &[u8]) -> Result<Self, ScriptParseError> {
+        serde_json::from_slice(bytes).map_err(|error| ScriptParseError {
+            line: error.line(),
+            column: error.column(),
+            message: error.to_string(),
+        })
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Scope {
     All,
@@ -527,7 +569,7 @@ pub fn replay(
 }
 
 pub fn run_cli(root: &Path, path: &Path) -> Result<Value, Error> {
-    let script: Script = serde_json::from_slice(&std::fs::read(path)?)?;
+    let script = Script::parse(&std::fs::read(path)?)?;
     let source = pollster::block_on(pensieve_gpu::Source::request(
         if cfg!(target_os = "macos") {
             wgpu::Backends::METAL
@@ -549,4 +591,27 @@ pub fn run_cli(root: &Path, path: &Path) -> Result<Value, Error> {
         host.active, host.reserved, device.active, device.reserved
     );
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Script;
+
+    #[test]
+    fn script_parse_reports_exact_source_line() {
+        let error = Script::parse(
+            br#"{
+  "run": 1,
+  "step": 0,
+  "instance": 3,
+  "view": {"size":[32,32],"pinhole":[1,1,1,1],"rotation_wxyz":[1,0,0,0],"translation":[0,0,0],"clip":[0.1,10]},
+  "commands": [
+    {"Unknown": true}
+  ]
+}"#,
+        )
+        .unwrap_err();
+        assert_eq!(error.line(), 7);
+        assert!(error.to_string().starts_with("script line 7 column "));
+    }
 }

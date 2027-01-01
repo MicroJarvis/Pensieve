@@ -75,6 +75,13 @@ impl EvaluatedScene {
     pub fn source_version(&self) -> PointVersion {
         self.source.version
     }
+
+    /// Identity of the immutable point snapshot backing this publication.
+    /// Equal identities are the zero-copy source-sharing contract used by
+    /// sibling instances of the same unchanged asset.
+    pub fn source_identity(&self) -> usize {
+        Arc::as_ptr(&self.source) as usize
+    }
     pub fn snapshot_version(&self) -> PointVersion {
         self.source.version
     }
@@ -145,5 +152,14 @@ impl EvaluatedScene {
             .chain(p.opacity_logits())
             .flat_map(|v| v.to_ne_bytes())
             .collect()
+    }
+
+    pub fn parameter_identity(&self) -> [usize; 3] {
+        let p = self.parameters();
+        [
+            p.transforms().as_ptr() as usize,
+            p.sh().as_ptr() as usize,
+            p.opacity_logits().as_ptr() as usize,
+        ]
     }
 }

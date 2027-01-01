@@ -1,5 +1,7 @@
 //! Private native assembly. No RenderState, app creator or paint jobs escape.
 use eframe::{egui, egui_wgpu, wgpu};
+#[cfg(test)]
+use pensieve_application::viewer::SceneNodeId;
 use pensieve_application::{
     export::{DestinationIdentity, Source},
     loading::Load,
@@ -472,6 +474,14 @@ impl Studio {
                 let mut model = Instance::new(self.viewer.versions()[&asset].version);
                 model.tint = state.tint;
                 model.opacity = state.opacity;
+                if let Some(document) = &self.editor_document
+                    && let Ok(editor) = document.document.live().editor(row.id.0)
+                {
+                    model.enabled = editor.modifiers.stack_enabled();
+                    model.stack_version = editor.modifiers.stack_version();
+                    model.modifiers = editor.modifiers.nodes().to_vec();
+                    model.mode = editor.application_mode;
+                }
                 node.kind = Kind::Instance(model);
             }
             let (scale, rotation, position) = local.matrix().to_scale_rotation_translation();
@@ -762,7 +772,12 @@ pub(crate) struct Studio {
     budget_recovery_rect: Option<egui::Rect>,
     budget_recovery: Option<BudgetRecoveryState>,
     selecting: bool,
-    selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
+    selections: std::collections::BTreeMap<
+        pensieve_application::viewer::SceneNodeId,
+        pensieve_ui::selection::ClickViewport,
+    >,
+    pending_selection_restore:
+        std::collections::BTreeSet<pensieve_application::viewer::SceneNodeId>,
     shell: shell::Shell,
     targets: targets::Targets,
     telemetry: telemetry::TelemetrySampler,
@@ -793,6 +808,12 @@ pub(crate) struct Studio {
     pub(crate) export: Option<export::Session>,
     pub(crate) overwrite: Option<PendingExport>,
     editor: Option<pensieve_studio::editor::Workspace>,
+    editor_document: Option<StudioDocument>,
+    editor_escape: bool,
+    evaluated_instances: std::collections::BTreeMap<
+        pensieve_application::viewer::SceneNodeId,
+        Arc<pensieve_scene::EvaluatedScene>,
+    >,
     training: Option<training::Workspace>,
     pub(crate) input: Option<pensieve_studio::input::Dispatcher>,
     pub(crate) exit_guard: pensieve_ui::exit::ExitGuard,
@@ -801,7 +822,7 @@ pub(crate) struct Studio {
     controls: pensieve_ui::CameraControls,
     pub(crate) hud: pensieve_ui::hud::Hud,
     viewport_rect: Option<egui::Rect>,
-    active: Option<AssetId>,
+    active: Option<pensieve_application::viewer::SceneNodeId>,
     #[cfg(test)]
     pub(crate) sampled: Option<(egui::Rect, u64, u64, usize)>,
     #[cfg(test)]
@@ -832,6 +853,47 @@ pub(crate) struct Studio {
     pub(crate) preferences: pensieve_studio::preferences::UiPreferences,
 }
 
+struct StudioDocument {
+    document: Document,
+}
+
+impl StudioDocument {
+    fn from_viewer(studio: &Studio) -> Result<Self, String> {
+        let scene = studio.viewer_scene();
+        let points = scene
+            .versions()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|version| {
+                let host = studio
+                    .viewer
+                    .resolve(version)
+                    .map_err(|error| error.to_string())?;
+                let snapshot = host
+                    .points()
+                    .snapshot_at(version)
+                    .map_err(|error| format!("{error:?}"))?;
+                pensieve_scene::AssetPoints::restore(snapshot)
+                    .map(Arc::new)
+                    .map_err(|error| format!("{error:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Document::new(scene, points)
+            .map(|document| Self { document })
+            .map_err(|error| error.to_string())
+    }
+
+    fn sync_viewer(
+        &mut self,
+        scene: Scene,
+        points: impl IntoIterator<Item = Arc<pensieve_scene::AssetPoints>>,
+    ) -> Result<(), String> {
+        self.document
+            .sync_scene(scene, points)
+            .map_err(|error| error.to_string())
+    }
+}
+
 impl Studio {
     pub(crate) fn new(
         owner: Handles,
@@ -846,7 +908,6 @@ impl Studio {
         let assets = brush.assets(&gpu);
         let telemetry = telemetry::sampler_for_gpu(&gpu);
         let image = pensieve_ui::register_viewport(&mut renderer.write(), preview.startup());
-        eprintln!("egui register image={image:?}");
         let viewer = Viewer::new(gpu);
         Ok(Self {
             owner,
@@ -861,6 +922,7 @@ impl Studio {
             budget_recovery: None,
             selecting: false,
             selections: Default::default(),
+            pending_selection_restore: Default::default(),
             shell: Default::default(),
             targets: Default::default(),
             telemetry,
@@ -890,6 +952,9 @@ impl Studio {
             export: None,
             overwrite: None,
             editor: None,
+            editor_document: None,
+            editor_escape: false,
+            evaluated_instances: Default::default(),
             training: None,
             input: None,
             exit_guard: Default::default(),
@@ -931,6 +996,153 @@ impl Studio {
             preference_file: None,
             fonts: Default::default(),
         })
+    }
+
+    /// Enter Edit Run inside the Studio shell while retaining the live scene
+    /// presentation state. The editor worker owns its checkpoint lease, while
+    /// the shell keeps the camera and scene selection as the single UI state.
+    pub(crate) fn open_editor(&mut self) {
+        if self.editor.is_some() {
+            return;
+        }
+        if self.editor_document.is_none()
+            && self.viewer.project().is_some()
+            && let Ok(document) = StudioDocument::from_viewer(self)
+        {
+            self.editor_document = Some(document);
+        }
+        self.editor = Some(Default::default());
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn editor_open(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn editor_selection_count(&self, node: SceneNodeId) -> usize {
+        self.selections
+            .get(&node)
+            .map(|selection| selection.selected_ids(node).len())
+            .unwrap_or_default()
+    }
+
+    /// Publish the current per-instance evaluation view once per PointVersion.
+    /// Sibling nodes sharing one source version receive the same immutable
+    /// snapshot Arc, while each node keeps its own publication and selection
+    /// identity in the Studio frame.
+    fn refresh_evaluated_instances(
+        &mut self,
+        nodes: impl IntoIterator<Item = pensieve_application::viewer::SceneNodeId>,
+    ) -> Result<(), String> {
+        let nodes = nodes.into_iter().collect::<std::collections::BTreeSet<_>>();
+        self.evaluated_instances
+            .retain(|node, _| nodes.contains(node));
+        if self.editor_document.is_none() {
+            self.editor_document = Some(StudioDocument::from_viewer(self)?);
+        }
+        let scene = self.viewer_scene();
+        let known = self
+            .editor_document
+            .as_ref()
+            .ok_or("Studio document is unavailable")?;
+        let points = scene
+            .versions()
+            .filter_map(|version| {
+                if known.document.points(version).is_ok() {
+                    return None;
+                }
+                let host = self.viewer.resolve(version).ok()?;
+                let snapshot = host.points().snapshot_at(version).ok()?;
+                pensieve_scene::AssetPoints::restore(snapshot)
+                    .ok()
+                    .map(Arc::new)
+            })
+            .collect::<Vec<_>>();
+        let bridge = self
+            .editor_document
+            .as_mut()
+            .ok_or("Studio document is unavailable")?;
+        bridge.sync_viewer(scene, points)?;
+        let evaluated = bridge
+            .document
+            .evaluate_instances(nodes.iter().map(|node| node.0))
+            .map_err(|error| error.to_string())?;
+        for (node, scene) in evaluated {
+            let keep = self.evaluated_instances.get(&node).is_some_and(|old| {
+                old.source_version() == scene.source_version()
+                    && old.stack_version() == scene.stack_version()
+            });
+            if !keep {
+                self.evaluated_instances.insert(node, scene);
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_editor_selection(
+        &mut self,
+        node: pensieve_application::viewer::SceneNodeId,
+        ids: std::collections::BTreeSet<pensieve_scene::StablePointId>,
+    ) {
+        let Some(bridge) = &mut self.editor_document else {
+            return;
+        };
+        let current = bridge
+            .document
+            .live()
+            .editor(node.0)
+            .map(|state| state.selected.clone())
+            .unwrap_or_default();
+        if current != ids {
+            let _ = bridge.document.select(node.0, ids);
+        }
+    }
+
+    fn apply_pending_selection_restore(&mut self, node: pensieve_application::viewer::SceneNodeId) {
+        if !self.pending_selection_restore.contains(&node) {
+            return;
+        }
+        let Some(ids) = self
+            .editor_document
+            .as_ref()
+            .and_then(|document| document.document.live().editor(node.0).ok())
+            .map(|state| state.selected.clone())
+        else {
+            self.pending_selection_restore.remove(&node);
+            return;
+        };
+        let Some(selection) = self.selections.get_mut(&node) else {
+            return;
+        };
+        match selection.restore_ids_if_ready(self.viewer.gpu(), node, &ids) {
+            Ok(true) => {
+                self.pending_selection_restore.remove(&node);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.pending_selection_restore.remove(&node);
+                self.error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn close_editor(&mut self, ctx: &egui::Context) {
+        if self.editor.is_some() {
+            self.editor = None;
+        } else if self.editor_document.is_none() {
+            return;
+        }
+        // Edit Run owns its worker connection and the point viewport owns a
+        // double buffer plus selection lease. Release both at the boundary,
+        // while leaving the latest Studio camera and tree selection intact.
+        for selection in self.selections.values_mut() {
+            selection.suspend();
+        }
+        self.viewport.suspend();
+        ctx.request_repaint();
     }
 
     pub(crate) fn load_preferences(&mut self, path: PathBuf, ctx: &egui::Context) {
@@ -1013,10 +1225,27 @@ impl Studio {
     }
 
     fn suspend_selection(&mut self) {
-        if let Some(asset) = self.active
-            && let Some(tool) = self.selections.get_mut(&asset)
+        if let Some(node) = self.active
+            && let Some(tool) = self.selections.get_mut(&node)
         {
             tool.suspend();
+        }
+    }
+
+    fn clear_stale_point_selections(&mut self) {
+        let stale = self
+            .selections
+            .iter()
+            .filter_map(|(&node, selection)| {
+                let current = self.viewer.target(node).ok().map(|target| target.expected);
+                (current != selection.source_version()).then_some(node)
+            })
+            .collect::<Vec<_>>();
+        for node in stale {
+            if let Some(selection) = self.selections.get_mut(&node) {
+                selection.suspend();
+            }
+            self.selections.remove(&node);
         }
     }
 
@@ -1077,6 +1306,8 @@ impl Studio {
             self.shell.warning = Some("asset.stale");
             return;
         }
+        let replaces_points =
+            matches!(action, AssetAction::Replace(..) | AssetAction::Reimport(..));
         let result = match action {
             AssetAction::Instantiate(version) => self
                 .scene_bridge
@@ -1105,6 +1336,8 @@ impl Studio {
         };
         if let Err(error) = result {
             self.shell.warning = Some(Self::asset_error_key(&error));
+        } else if replaces_points {
+            self.clear_stale_point_selections();
         }
         ctx.request_repaint();
     }
@@ -1356,6 +1589,9 @@ impl Studio {
                     };
                     result
                         .map(|()| {
+                            if reimport.is_some() {
+                                self.clear_stale_point_selections();
+                            }
                             self.budget_recovery = None;
                             self.targets.adopt_viewer_selection(&self.viewer);
                             if self.document.source.is_none() && !self.document.untitled {
@@ -1825,7 +2061,7 @@ impl Studio {
                     self.inspection = Some(Default::default());
                 }
                 if ui.add_enabled(!busy, egui::Link::new("Edit Run")).clicked() {
-                    self.editor = Some(Default::default());
+                    self.open_editor();
                     ui.ctx().request_repaint();
                 }
                 if ui.add_enabled(!busy, egui::Link::new("Training")).clicked() {
@@ -2422,6 +2658,18 @@ impl eframe::App for Studio {
                 }
             )
         });
+        if escape && self.editor.is_some() {
+            self.editor_escape = true;
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        ..
+                    }
+                )
+            });
+        }
         // Inline rename owns Escape at the L1 shell boundary. Clear the draft
         // before global command arbitration sees the key so the original row
         // name is restored without dispatching viewport or scene commands.
@@ -2477,7 +2725,6 @@ impl eframe::App for Studio {
         let fit_bounds = self.focus_bounds(None);
         if let Some(dispatch) = &mut self.input {
             let covered = self.actions.is_some()
-                || self.editor.is_some()
                 || self.project.is_some()
                 || self.inspection.is_some()
                 || self.photos.is_some()
@@ -2747,14 +2994,26 @@ impl eframe::App for Studio {
             }
             return;
         }
+        if self.editor_escape {
+            self.editor_escape = false;
+            self.editor.take();
+            self.close_editor(ui.ctx());
+        }
         if let Some(mut editor) = self.editor.take() {
-            self.suspend_selection();
-            self.controls.cancel();
-            self.viewport.suspend();
-            if editor.show(ui, self.viewer.share_gpu(), &self.brush) {
+            let mut keep = true;
+            egui::Window::new("Edit Run")
+                .id(egui::Id::new("studio.edit-run"))
+                .default_width(470.)
+                .default_height(640.)
+                .resizable(true)
+                .show(ui.ctx(), |panel| {
+                    keep = editor.show(panel, self.viewer.share_gpu(), &self.brush);
+                });
+            if keep {
                 self.editor = Some(editor);
+            } else {
+                self.close_editor(ui.ctx());
             }
-            return;
         }
         if self.photos.is_some() || self.training.is_some() || self.inspection.is_some() {
             self.suspend_selection();
@@ -2837,11 +3096,20 @@ impl eframe::App for Studio {
 
 impl Studio {
     fn retain_live_selections(&mut self) {
-        self.selections.retain(|id, _| {
+        self.selections.retain(|node, _| {
             self.viewer
-                .gpu()
-                .asset_status(*id)
-                .is_ok_and(|status| status.references > 0)
+                .project()
+                .and_then(|project| project.nodes().get(node))
+                .and_then(|scene_node| match scene_node.kind {
+                    NodeKind::Instance(asset) => Some(asset),
+                    NodeKind::Group | NodeKind::Camera | NodeKind::CropVolume => None,
+                })
+                .is_some_and(|asset| {
+                    self.viewer
+                        .gpu()
+                        .asset_status(asset)
+                        .is_ok_and(|status| status.references > 0)
+                })
         });
     }
 
@@ -3099,19 +3367,29 @@ impl Studio {
                 self.viewport.suspend();
                 return;
             };
+            let preview_effective = self.viewer.preview().is_some_and(|preview| {
+                self.viewer.rows().into_iter().any(|row| {
+                    row.id == preview
+                        && row.effective
+                        && matches!(row.node.kind, NodeKind::Instance(_))
+                })
+            });
             let editing = self
                 .viewer
                 .request([1, 1])
                 .and_then(|r| r.asset())
                 .filter(|_| {
-                    self.selecting && self.export.is_none() && (diagnostic || !self.shell.covered())
+                    preview_effective
+                        && self.selecting
+                        && self.export.is_none()
+                        && (diagnostic || !self.shell.covered())
                 });
-            if editing != self.active {
+            if editing.is_none() || self.active != Some(node) {
                 self.suspend_selection();
             }
             if let Some(asset) = editing {
                 if let std::collections::btree_map::Entry::Vacant(slot) =
-                    self.selections.entry(asset)
+                    self.selections.entry(node)
                 {
                     let Some(host) = self.assets.get(asset) else {
                         return;
@@ -3127,7 +3405,7 @@ impl Studio {
                     }
                 }
                 if diagnostic {
-                    self.selections.get_mut(&asset).unwrap().controls(ui, node);
+                    self.selections.get_mut(&node).unwrap().controls(ui, node);
                 }
             }
             let ppp = ui.ctx().pixels_per_point();
@@ -3139,28 +3417,61 @@ impl Studio {
                 self.hud.clear();
                 return;
             }
-            let local_tool = editing.is_some_and(|asset| {
-                let tool = &self.selections[&asset];
+            let nodes = self
+                .viewer
+                .rows()
+                .into_iter()
+                .filter_map(|row| {
+                    (row.effective && matches!(row.node.kind, NodeKind::Instance(_)))
+                        .then_some(row.id)
+                })
+                .collect::<Vec<_>>();
+            let local_tool = editing.is_some_and(|_| {
+                let tool = &self.selections[&node];
                 !(tool.uses_scene_click()
                     || (tool.uses_scene_area()
                         && self.input.as_ref().is_some_and(|dispatch| {
                             dispatch.projection() == pensieve_viewport::ProjectionMode::Orthographic
                         })))
             });
-            let Some(request) = (if local_tool {
-                self.viewer.request(size)
+            let request_result = if local_tool {
+                Ok(self.viewer.request(size))
             } else {
-                self.viewer.viewport_request(size)
-            }) else {
-                self.suspend_selection();
-                self.controls.cancel();
-                if let Some(dispatch) = &mut self.input {
-                    dispatch.suspend();
+                self.refresh_evaluated_instances(nodes.iter().copied())
+                    .and_then(|()| {
+                        self.viewer
+                            .scene_request_with_evaluated_map_strict(
+                                size,
+                                &self.evaluated_instances,
+                            )
+                            .map_err(|error| error.to_string())
+                    })
+            };
+            let request = match request_result {
+                Ok(Some(request)) => request,
+                Ok(None) => {
+                    self.suspend_selection();
+                    self.controls.cancel();
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.suspend();
+                    }
+                    self.viewport.suspend();
+                    self.viewport_rect = None;
+                    self.hud.clear();
+                    return;
                 }
-                self.viewport.suspend();
-                self.viewport_rect = None;
-                self.hud.clear();
-                return;
+                Err(error) => {
+                    self.notice = Some(error);
+                    self.suspend_selection();
+                    self.controls.cancel();
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.suspend();
+                    }
+                    self.viewport.suspend();
+                    self.viewport_rect = None;
+                    self.hud.clear();
+                    return;
+                }
             };
             let origin = egui::pos2(
                 (rect.left() * ppp).round() / ppp,
@@ -3181,13 +3492,8 @@ impl Studio {
             } else {
                 self.viewer.target(node).ok().map(|t| t.expected.asset)
             };
-            let request = if let Some(asset) = navigation_asset {
-                if self.active.replace(asset) != Some(asset) {
-                    self.controls.reset_view();
-                    if let Some(dispatch) = &mut self.input {
-                        dispatch.reset_view();
-                    }
-                }
+            let request = if let Some(_asset) = navigation_asset {
+                self.active = Some(node);
                 let live_navigation = if let Some(dispatch) = &mut self.input {
                     if self.export.is_some() || (self.shell.covered() && !diagnostic) {
                         dispatch.suspend();
@@ -3242,9 +3548,9 @@ impl Studio {
                 self.presented.reset();
                 self.presented_scene = Some(presented_instances.clone());
             }
-            let sample = if let Some(asset) = editing {
+            let sample = if let Some(_asset) = editing {
                 self.viewport.suspend();
-                self.selections.get_mut(&asset).unwrap().show(
+                self.selections.get_mut(&node).unwrap().show(
                     ui,
                     self.viewer.gpu(),
                     &self.brush,
@@ -3256,6 +3562,14 @@ impl Studio {
                 self.viewport
                     .update(&self.viewer, &self.brush, request.clone())
             };
+            if editing.is_some() {
+                self.apply_pending_selection_restore(node);
+                if !self.pending_selection_restore.contains(&node)
+                    && let Some(selection) = self.selections.get(&node)
+                {
+                    self.sync_editor_selection(node, selection.selected_ids(node));
+                }
+            }
             let (frame, displayed) = match sample {
                 Ok(Some(sample)) => {
                     if sample.1 != request {
@@ -3287,13 +3601,13 @@ impl Studio {
             let mut points = 0_u64;
             let mut degrees = Vec::with_capacity(presented_instances.len());
             let mut selected = 0_u64;
-            for (_, asset) in &presented_instances {
+            for (node, asset) in &presented_instances {
                 if let Some(host) = self.assets.get(*asset) {
                     let parameters = host.points().parameters();
                     points = points.saturating_add(parameters.len() as u64);
                     degrees.push(parameters.sh_count().isqrt().saturating_sub(1) as u32);
                 }
-                if let Some(selection) = self.selections.get(asset) {
+                if let Some(selection) = self.selections.get(node) {
                     selected = selected.saturating_add(selection.selection().total_count() as u64);
                 }
             }
@@ -3528,9 +3842,9 @@ impl Studio {
             | scene_bridge::SceneBridgeError::TransformTarget(_) => {
                 self.error = Some(self.tr("scene.transform_invalid").into());
             }
-            scene_bridge::SceneBridgeError::Gpu(_)
-            | scene_bridge::SceneBridgeError::InjectedFailure => {
-                self.notice = Some(error.to_string())
+            scene_bridge::SceneBridgeError::Gpu(error) => self.notice = Some(error.to_string()),
+            scene_bridge::SceneBridgeError::InjectedFailure => {
+                self.notice = Some("scene transaction publish was rejected".into())
             }
             scene_bridge::SceneBridgeError::NoOp => (),
             _ => self.error = Some(error.to_string()),

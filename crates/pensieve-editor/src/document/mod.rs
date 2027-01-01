@@ -66,6 +66,38 @@ fn valid_selection(points: &AssetPoints, ids: &BTreeSet<StablePointId>) -> bool 
     })
 }
 
+fn sync_node_equal(left: &Node, right: &Node) -> bool {
+    if left.id != right.id
+        || left.parent != right.parent
+        || left.name != right.name
+        || left.local != right.local
+        || left.visible != right.visible
+        || left.locked != right.locked
+        || left.order != right.order
+    {
+        return false;
+    }
+    match (&left.kind, &right.kind) {
+        (Kind::Group, Kind::Group) | (Kind::CropVolume, Kind::CropVolume) => true,
+        (Kind::Camera(a), Kind::Camera(b)) => a == b,
+        (Kind::Instance(a), Kind::Instance(b)) => {
+            a.version == b.version && a.tint == b.tint && a.opacity == b.opacity
+        }
+        _ => false,
+    }
+}
+
+fn sync_scene_equal(left: &Scene, right: &Scene) -> bool {
+    left.id == right.id
+        && left.animations == right.animations
+        && left.nodes.len() == right.nodes.len()
+        && left
+            .nodes
+            .iter()
+            .zip(&right.nodes)
+            .all(|(left, right)| sync_node_equal(left, right))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Change {
@@ -366,6 +398,70 @@ impl Document {
     pub fn points(&self, v: PointVersion) -> Result<&AssetPoints> {
         self.assets.points(v)
     }
+
+    /// Add newly published source snapshots and synchronize the live scene
+    /// without replacing the document. Existing editor state is retained for
+    /// nodes whose stable identity and PointVersion are unchanged, so local
+    /// selection, modifier stacks and the document history survive viewer
+    /// topology and transform refreshes.
+    pub fn sync_scene(
+        &mut self,
+        scene: Scene,
+        points: impl IntoIterator<Item = Arc<AssetPoints>>,
+    ) -> Result<()> {
+        let scene = scene
+            .canonicalize()
+            .map_err(|_| "node identity or parent")?;
+        for points in points {
+            if !self.assets.0.contains_key(&points.version()) {
+                self.assets.insert(points)?;
+            }
+        }
+        if sync_scene_equal(&self.live.scene, &scene) {
+            return Ok(());
+        }
+
+        let old = self.live.clone();
+        let mut next = LiveScene::build(scene, &self.assets)?;
+        let preserved = next
+            .scene
+            .nodes
+            .iter()
+            .filter_map(|node| {
+                if let Kind::Instance(instance) = &node.kind
+                    && let Some(previous) = old
+                        .node(node.id)
+                        .ok()
+                        .and_then(|_| old.editors.get(&node.id))
+                    && old
+                        .instance(node.id)
+                        .ok()
+                        .is_some_and(|current| current.version == instance.version)
+                {
+                    return Some((node.id, previous.clone()));
+                }
+                None
+            })
+            .collect::<Vec<_>>();
+        for (id, previous) in preserved {
+            next.editors.insert(id, previous);
+            next.sync(id)?;
+        }
+        next.maps = old.maps;
+        self.live = next;
+        Ok(())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.cursor > 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history
+            .tips
+            .get(self.history.branch)
+            .is_some_and(|tip| *tip != self.history.cursor)
+    }
     pub fn references(&self) -> BTreeMap<PointVersion, References> {
         let mut refs = BTreeMap::<_, References>::new();
         for v in self.live.scene.versions() {
@@ -396,6 +492,61 @@ impl Document {
             .modifiers
             .evaluate(self.assets.points(v)?)
             .map_err(|_| "evaluation")
+    }
+
+    /// Evaluate a set of scene instances in stable NodeId order. Each entry
+    /// owns only its publication Arc. Instances sharing a source version keep
+    /// the immutable source and any evaluator cache shared underneath.
+    pub fn evaluate_instances(
+        &mut self,
+        ids: impl IntoIterator<Item = u64>,
+    ) -> Result<BTreeMap<SceneNodeId, Arc<EvaluatedScene>>> {
+        let mut evaluated = BTreeMap::new();
+        for id in ids {
+            let scene = self.evaluate(id)?;
+            evaluated.insert(SceneNodeId(id), Arc::new(scene));
+        }
+        Ok(evaluated)
+    }
+
+    /// Evaluate only when the caller's PointVersion still names the live
+    /// instance. This is the document-side fence used before a Studio frame
+    /// consumes a queued evaluator result.
+    pub fn evaluate_at(&mut self, id: u64, expected: PointVersion) -> Result<Arc<EvaluatedScene>> {
+        if self.live.instance(id)?.version != expected {
+            return Err("stale point version");
+        }
+        Ok(Arc::new(self.evaluate(id)?))
+    }
+
+    pub fn instance_version(&self, id: u64) -> Result<PointVersion> {
+        Ok(self.live.instance(id)?.version)
+    }
+
+    /// Read source parameters without touching the evaluator or making a
+    /// writable copy. The returned bytes are suitable for a before/after
+    /// source-summary assertion.
+    pub fn source_parameter_bytes(&self, id: u64) -> Result<Vec<u8>> {
+        let points = self.assets.points(self.live.instance(id)?.version)?;
+        let p = points.parameters();
+        Ok(p.transforms()
+            .iter()
+            .chain(p.sh().iter())
+            .chain(p.opacity_logits().iter())
+            .flat_map(|value| value.to_ne_bytes())
+            .collect())
+    }
+
+    /// Stable addresses for the immutable source planes. This is an audit
+    /// helper for the zero-copy sibling-instance contract.
+    pub fn source_parameter_identity(&self, id: u64) -> Result<[usize; 3]> {
+        let points = self.assets.points(self.live.instance(id)?.version)?;
+        let p = points.parameters();
+        Ok([
+            p.transforms().as_ptr() as usize,
+            p.sh().as_ptr() as usize,
+            p.opacity_logits().as_ptr() as usize,
+        ])
     }
 
     pub fn target(&self, id: u64) -> Result<EditCommandTarget> {
@@ -901,6 +1052,79 @@ pub fn branch_lineage(
 #[cfg(test)]
 mod scene_commands_tests {
     use super::*;
+    use pensieve_scene::AssetId;
+
+    fn shared_points() -> Arc<AssetPoints> {
+        let model = pensieve_engine::PackedGaussians::from_parts(
+            2,
+            1,
+            [0.1, 0.25, 2., 1., 0., 0., 0., -2., -2., -2.].repeat(2),
+            [0.4, 0.1, 0.3].repeat(2),
+            vec![0.25; 2],
+        )
+        .unwrap();
+        Arc::new(AssetPoints::fresh(AssetId(7), model).unwrap())
+    }
+
+    #[test]
+    fn same_asset_instances_keep_selection_history_and_source_identity_separate() {
+        let points = shared_points();
+        let version = points.version();
+        let mut document = Document::new(
+            Scene {
+                id: 7,
+                nodes: vec![
+                    Node::new(1, None, "Models", Kind::Group),
+                    Node::new(2, Some(1), "Imports", Kind::Group),
+                    Node::new(3, Some(2), "first", Kind::Instance(Instance::new(version))),
+                    Node::new(4, Some(2), "second", Kind::Instance(Instance::new(version))),
+                ],
+                selected: Some(3),
+                preview: Some(3),
+                ..Default::default()
+            },
+            [points.clone()],
+        )
+        .unwrap();
+
+        let before = document.source_parameter_bytes(3).unwrap();
+        let identity = document.source_parameter_identity(3).unwrap();
+        let evaluated = document.evaluate_instances([3, 4]).unwrap();
+        assert_eq!(
+            evaluated[&SceneNodeId(3)].source_identity(),
+            evaluated[&SceneNodeId(4)].source_identity()
+        );
+        assert_eq!(
+            evaluated[&SceneNodeId(3)].parameter_identity(),
+            evaluated[&SceneNodeId(4)].parameter_identity()
+        );
+
+        document
+            .select(3, [StablePointId(1)].into_iter().collect())
+            .unwrap();
+        document
+            .select(4, [StablePointId(2)].into_iter().collect())
+            .unwrap();
+        assert_eq!(
+            document.live().instance(3).unwrap().selected,
+            [StablePointId(1)].into_iter().collect()
+        );
+        assert_eq!(
+            document.live().instance(4).unwrap().selected,
+            [StablePointId(2)].into_iter().collect()
+        );
+        document.reorder(4, 0).unwrap();
+        assert_eq!(
+            document.live().instance(3).unwrap().selected,
+            [StablePointId(1)].into_iter().collect()
+        );
+        assert_eq!(
+            document.live().instance(4).unwrap().selected,
+            [StablePointId(2)].into_iter().collect()
+        );
+        assert_eq!(document.source_parameter_bytes(3).unwrap(), before);
+        assert_eq!(document.source_parameter_identity(3).unwrap(), identity);
+    }
 
     fn document() -> Document {
         Document::new(

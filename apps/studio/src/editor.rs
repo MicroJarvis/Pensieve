@@ -78,7 +78,7 @@ impl Desktop {
         root: &Path,
         bytes: &[u8],
     ) -> Result<Self, Error> {
-        let script: Script = serde_json::from_slice(bytes)?;
+        let script = Script::parse(bytes)?;
         let panel = Panel::new(script.view.size);
         let commands = script.commands.clone();
         let connection = Connection::start(gpu, brush, root, script);
