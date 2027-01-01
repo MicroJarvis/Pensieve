@@ -2,9 +2,13 @@ use crate::{Navigation, ProjectionMode};
 use glam::DVec3;
 use pensieve_scene::{
     AssetId, EvaluatedScene, InstanceState, NodeKind, PointVersion, Project, SceneNodeId,
+    StablePointId,
     camera::{Camera, CameraError},
 };
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// A visible node and the exact modifier publication used for this frame.
 #[derive(Clone, Debug)]
@@ -44,6 +48,9 @@ pub struct ModelRequest {
     world_preview: bool,
     sphere: Option<pensieve_gpu::SphereSelectQuery>,
     box_guide: Option<pensieve_gpu::BoxSelectQuery>,
+    center_overlay: bool,
+    center_opacity: f32,
+    selected_ids: Arc<BTreeMap<SceneNodeId, BTreeSet<StablePointId>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +97,9 @@ impl PartialEq for ModelRequest {
             && self.sphere == other.sphere
             && self.box_guide == other.box_guide
             && self.crop_overlay == other.crop_overlay
+            && self.center_overlay == other.center_overlay
+            && self.center_opacity == other.center_opacity
+            && self.selected_ids == other.selected_ids
             && self.navigation == other.navigation
             && self.projection == other.projection
             && self.camera == other.camera
@@ -127,6 +137,9 @@ impl ModelRequest {
             world_preview: false,
             sphere: None,
             box_guide: None,
+            center_overlay: false,
+            center_opacity: 1.0,
+            selected_ids: Arc::default(),
         })
     }
 
@@ -176,6 +189,9 @@ impl ModelRequest {
             world_preview: true,
             sphere: None,
             box_guide: None,
+            center_overlay: false,
+            center_opacity: 1.0,
+            selected_ids: Arc::default(),
         })
     }
 
@@ -286,6 +302,9 @@ impl ModelRequest {
             world_preview: false,
             sphere: None,
             box_guide: None,
+            center_overlay: false,
+            center_opacity: 1.0,
+            selected_ids: Arc::default(),
         }
     }
     /// Keep the physical extent when an ancestor gates this preview.
@@ -304,6 +323,9 @@ impl ModelRequest {
             world_preview: false,
             sphere: None,
             box_guide: None,
+            center_overlay: false,
+            center_opacity: 1.0,
+            selected_ids: Arc::default(),
         }
     }
 
@@ -339,6 +361,13 @@ impl ModelRequest {
 
     pub fn instance(&self) -> (Option<SceneNodeId>, InstanceState) {
         (self.node, self.state)
+    }
+
+    /// Associate a single-asset request with its authored scene node so
+    /// selection overlays can use the exact stable-ID namespace.
+    pub fn with_instance_node(mut self, node: SceneNodeId) -> Self {
+        self.node = Some(node);
+        self
     }
 
     /// Legacy screen picks use asset coordinates. Only a world tool opts
@@ -426,6 +455,57 @@ impl ModelRequest {
             self.camera = None;
         }
         self
+    }
+
+    /// Request the GPU center-marker pass as part of the same Metal frame.
+    /// The marker pass never samples or reads back the display attachment.
+    pub fn with_center_overlay(mut self, enabled: bool, opacity: f32) -> Self {
+        self.center_overlay = enabled;
+        self.center_opacity = if opacity <= 0. {
+            0.
+        } else {
+            opacity.clamp(0.2, 1.)
+        };
+        self
+    }
+
+    pub fn center_overlay(&self) -> bool {
+        self.center_overlay
+    }
+
+    /// Draw the center pass when it is enabled globally or when a selected
+    /// point needs the warm-gold marker to remain visible with M disabled.
+    /// Zero opacity is an explicit hide state and suppresses both paths.
+    pub fn draw_centers(&self) -> bool {
+        if self.center_opacity <= 0.0 {
+            return false;
+        }
+        let selected = match (self.node, self.scene.as_deref()) {
+            (Some(node), _) => self
+                .selected_ids
+                .get(&node)
+                .is_some_and(|ids| !ids.is_empty()),
+            (None, Some(instances)) => instances.iter().any(|instance| {
+                self.selected_ids
+                    .get(&instance.node)
+                    .is_some_and(|ids| !ids.is_empty())
+            }),
+            (None, None) => false,
+        };
+        self.center_overlay || selected
+    }
+
+    pub fn center_opacity(&self) -> f32 {
+        self.center_opacity
+    }
+
+    pub fn with_selected_ids(mut self, node: SceneNodeId, ids: BTreeSet<StablePointId>) -> Self {
+        Arc::make_mut(&mut self.selected_ids).insert(node, ids);
+        self
+    }
+
+    pub fn selected_ids(&self, node: SceneNodeId) -> Option<&BTreeSet<StablePointId>> {
+        self.selected_ids.get(&node)
     }
 
     pub fn navigation(&self) -> Navigation {

@@ -1,5 +1,6 @@
 //! Checkpoint controls. Each widget edits a bounded draft. Project state is
 //! published by the command channel, never by egui during text entry.
+use crate::i18n::{self, Language};
 use egui::{Color32, DragValue, Ui};
 use pensieve_editor::{
     ColorCorrection, CropKeep, CropVolume, Modifier, ModifierNode, OpacityAdjustment, OutlierQuery,
@@ -169,6 +170,7 @@ pub struct Panel {
     run: u64,
     steps: u64,
     format: usize,
+    language: Language,
 }
 impl Panel {
     pub fn new(size: [u32; 2]) -> Self {
@@ -200,7 +202,11 @@ impl Panel {
             run: 2,
             steps: 100,
             format: 0,
+            language: Language::En,
         }
+    }
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
     }
     fn parameters(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
         choices(ui, &TOOLS, &mut self.tool);
@@ -501,16 +507,21 @@ impl Panel {
         };
         for center in centers {
             let [r, g, b, a] = center.rgba;
+            let color = if center.selected {
+                Color32::from_rgba_unmultiplied(255, 179, 46, a.max(51))
+            } else {
+                Color32::from_rgba_unmultiplied(r, g, b, a.max(51))
+            };
             painter.circle_filled(
                 to_screen(center.pixel),
-                2.5,
-                Color32::from_rgba_unmultiplied(r, g, b, a),
+                if center.selected { 2.5 } else { 2. },
+                color,
             );
             if center.selected {
                 painter.circle_stroke(
                     to_screen(center.pixel),
-                    4.,
-                    egui::Stroke::new(1., Color32::GOLD),
+                    3.5,
+                    egui::Stroke::new(1., Color32::from_rgb(255, 179, 46)),
                 );
             }
         }
@@ -589,46 +600,165 @@ impl Panel {
         }
     }
     pub fn show(&mut self, ui: &mut Ui, state: &Value, centers: &[Center]) -> Option<Action> {
+        if state.get("nodes").and_then(Value::as_array).is_none()
+            || state.get("selected").and_then(Value::as_array).is_none()
+            || state.get("epoch").and_then(Value::as_u64).is_none()
+        {
+            ui.label(i18n::text("editor.not_ready", self.language).unwrap());
+            return None;
+        }
         let mut action = None;
         let locked = state["phase"] == "Locked";
         let paused = state["phase"] == "Paused";
         let status = if state["completed"] == true {
-            "Completed"
+            i18n::text("edit.completed", self.language).unwrap()
         } else {
-            state["training"].as_str().unwrap_or("Unavailable")
+            state["training"]
+                .as_str()
+                .unwrap_or_else(|| i18n::text("edit.unavailable", self.language).unwrap())
         };
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!(
-                "Run {} · step {} · {status}",
-                state["run"], state["step"]
-            ));
+            ui.strong(
+                i18n::format(
+                    "edit.run_step",
+                    self.language,
+                    &[
+                        ("run", &state["run"].to_string()),
+                        ("step", &state["step"].to_string()),
+                        ("status", status),
+                    ],
+                )
+                .unwrap(),
+            );
             if locked {
-                ui.label(format!(
-                    "Edit locked #{} · snapshot {}",
-                    state["epoch"],
-                    &state["snapshot"]["parameters"].as_str().unwrap()[..12]
-                ));
+                ui.label(
+                    i18n::format(
+                        "edit.locked_snapshot",
+                        self.language,
+                        &[
+                            ("epoch", &state["epoch"].to_string()),
+                            (
+                                "snapshot",
+                                &state["snapshot"]["parameters"].as_str().unwrap()[..12],
+                            ),
+                        ],
+                    )
+                    .unwrap(),
+                );
             } else if paused {
-                ui.label("Read-only · lock snapshot to edit");
-                if ui.button("Lock snapshot").clicked() {
+                ui.label(i18n::text("edit.readonly_lock", self.language).unwrap());
+                if ui
+                    .button(i18n::text("edit.lock_snapshot", self.language).unwrap())
+                    .clicked()
+                {
                     action = Some(Action::Lock);
                 }
             } else {
-                ui.label("Read-only · pause training before editing");
-                if ui.button("Pause").clicked() {
+                ui.label(i18n::text("edit.readonly_pause", self.language).unwrap());
+                if ui
+                    .button(i18n::text("edit.pause", self.language).unwrap())
+                    .clicked()
+                {
                     action = Some(Action::Pause);
                 }
             }
-            if (locked || paused && state["completed"] != true) && ui.button("Return").clicked() {
+            if (locked || paused && state["completed"] != true)
+                && ui
+                    .button(i18n::text("edit.return", self.language).unwrap())
+                    .clicked()
+            {
                 action = Some(Action::Return);
             }
         });
-        ui.label(format!(
-            "Instance {} · {} selected · version {}",
-            state["instance"],
-            state["selected"].as_array().unwrap().len(),
-            state["version"]
-        ));
+        ui.label(
+            i18n::format(
+                "edit.instance_summary",
+                self.language,
+                &[
+                    ("instance", &state["instance"].to_string()),
+                    (
+                        "selected",
+                        &state["selected"].as_array().unwrap().len().to_string(),
+                    ),
+                    ("version", &state["version"].to_string()),
+                ],
+            )
+            .unwrap(),
+        );
+        if let Some(history) = state.get("history") {
+            ui.collapsing(
+                i18n::format(
+                    "edit.history_title",
+                    self.language,
+                    &[
+                        ("cursor", &history["cursor"].to_string()),
+                        ("bytes", &history["bytes"].to_string()),
+                        ("undo", &history["branch"]["undo"].to_string()),
+                        ("redo", &history["branch"]["redo"].to_string()),
+                    ],
+                )
+                .unwrap(),
+                |ui| {
+                    ui.label(
+                        i18n::format(
+                            "edit.history_left",
+                            self.language,
+                            &[
+                                ("undo", &history["branch"]["undo"].to_string()),
+                                ("current", &history["current"].to_string()),
+                                ("generation", &history["generation"].to_string()),
+                            ],
+                        )
+                        .unwrap(),
+                    );
+                    let initial_selected = history["current"].as_u64() == Some(0);
+                    let initial = ui.add_enabled(
+                        locked,
+                        egui::Button::selectable(
+                            initial_selected,
+                            i18n::text("edit.history_initial", self.language).unwrap(),
+                        ),
+                    );
+                    if initial.clicked() {
+                        self.version = 0;
+                        action = Some(Action::Seek { version: 0 });
+                    }
+                    if !locked {
+                        initial.on_disabled_hover_text(
+                            i18n::text("edit.history_read_only", self.language).unwrap(),
+                        );
+                    }
+                    if let Some(records) = history["records"].as_array() {
+                        for record in records {
+                            let version = record["version"].as_u64().unwrap_or_default();
+                            let label = record["label"].as_str().unwrap_or("");
+                            let selected = history["current"].as_u64() == Some(version);
+                            let label = i18n::format(
+                                "edit.history_command",
+                                self.language,
+                                &[
+                                    ("version", &version.to_string()),
+                                    ("label", label),
+                                    ("bytes", &record["payload_bytes"].to_string()),
+                                ],
+                            )
+                            .unwrap();
+                            let response =
+                                ui.add_enabled(locked, egui::Button::selectable(selected, label));
+                            if response.clicked() {
+                                self.version = version;
+                                action = Some(Action::Seek { version });
+                            }
+                            if !locked {
+                                response.on_disabled_hover_text(
+                                    i18n::text("edit.history_read_only", self.language).unwrap(),
+                                );
+                            }
+                        }
+                    }
+                },
+            );
+        }
         let before = (self.tool, self.op, self.mode);
         let narrow = ui.available_width() < 500.;
         let layout = if narrow {
@@ -651,16 +781,33 @@ impl Panel {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.set_width(290.);
                         ui.push_id((state["epoch"].as_u64(), locked), |ui| {
-                            ui.add_enabled_ui(locked, |ui| {
+                            let controls = ui.add_enabled_ui(locked, |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Undo").clicked() {
+                                    if ui
+                                        .button(i18n::text("edit.undo", self.language).unwrap())
+                                        .clicked()
+                                    {
                                         action = Some(Action::Undo);
                                     }
-                                    if ui.button("Redo").clicked() {
+                                    if ui
+                                        .button(i18n::text("edit.redo", self.language).unwrap())
+                                        .clicked()
+                                    {
                                         action = Some(Action::Redo);
                                     }
-                                    integer(ui, "Version ", &mut self.version, 0);
-                                    if ui.button("Seek").clicked() {
+                                    integer(
+                                        ui,
+                                        &format!(
+                                            "{} ",
+                                            i18n::text("edit.version", self.language).unwrap()
+                                        ),
+                                        &mut self.version,
+                                        0,
+                                    );
+                                    if ui
+                                        .button(i18n::text("edit.seek", self.language).unwrap())
+                                        .clicked()
+                                    {
                                         action = Some(Action::Seek {
                                             version: self.version,
                                         });
@@ -670,6 +817,11 @@ impl Panel {
                                 self.stack(ui, state, &mut action);
                                 self.delivery(ui, &mut action);
                             });
+                            if !locked {
+                                controls.response.on_disabled_hover_text(
+                                    i18n::text("edit.edit_guard", self.language).unwrap(),
+                                );
+                            }
                         });
                     });
                 },

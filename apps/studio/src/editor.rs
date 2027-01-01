@@ -8,11 +8,14 @@ use pensieve_editor::{
 };
 use pensieve_gpu::Gpu;
 use pensieve_ui::editing::Panel;
+use pensieve_ui::i18n::Language;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{Arc, mpsc},
     thread,
+    time::{Duration, Instant},
 };
 
 type Response = Result<(Value, Vec<Center>), String>;
@@ -58,8 +61,34 @@ impl Connection {
         }
     }
     fn submit(&self, action: Action, epoch: u64) -> Response {
-        let _ = self.tx.as_ref().unwrap().send((action, epoch));
-        self.rx.recv().map_err(|_| "editor worker stopped")?
+        self.tx
+            .as_ref()
+            .ok_or_else(|| "editor worker stopped".to_owned())?
+            .send((action, epoch))
+            .map_err(|_| "editor worker stopped".to_owned())?;
+        self.rx
+            .recv()
+            .map_err(|_| "editor worker stopped".to_owned())?
+    }
+    fn send(&self, action: Action, epoch: u64) -> Result<(), String> {
+        self.tx
+            .as_ref()
+            .ok_or_else(|| "editor worker stopped".to_owned())?
+            .send((action, epoch))
+            .map_err(|_| "editor worker stopped".to_owned())
+    }
+    fn try_response(&self) -> Result<Option<Response>, String> {
+        match self.rx.try_recv() {
+            Ok(reply) => Ok(Some(reply)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err("editor worker stopped".into()),
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished())
     }
 }
 
@@ -69,10 +98,70 @@ pub struct Desktop {
     state: Value,
     centers: Vec<Center>,
     message: String,
+    failed: bool,
     commands: Vec<Action>,
+    pending_since: Option<Instant>,
+    replay_queue: VecDeque<Action>,
+    language: Language,
 }
 impl Desktop {
-    pub fn open(
+    fn apply_response(&mut self, state: Value, centers: Vec<Center>) {
+        self.state = state;
+        self.centers = centers;
+        self.failed = false;
+        self.message = if let Some(record) = self.state.pointer("/branch/record") {
+            pensieve_ui::i18n::format(
+                "editor.started_run",
+                self.language,
+                &[
+                    ("run", &record["run"].to_string()),
+                    ("points", &record["points"].to_string()),
+                ],
+            )
+            .unwrap_or_default()
+        } else if let Some(meta) = self.state.get("delivery") {
+            pensieve_ui::i18n::format(
+                "editor.published",
+                self.language,
+                &[("format", &meta["format"].to_string())],
+            )
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
+    }
+
+    /// Start the Studio editor without asking the interaction thread to wait
+    /// for the first GPU-backed state. The initial state arrives through the
+    /// same poll path as every later command.
+    pub fn start(
+        gpu: Arc<Gpu>,
+        brush: BrushViewer,
+        root: &Path,
+        bytes: &[u8],
+    ) -> Result<Self, Error> {
+        let script = Script::parse(bytes)?;
+        let panel = Panel::new(script.view.size);
+        let commands = script.commands.clone();
+        let connection = Connection::start(gpu, brush, root, script);
+        connection.send(Action::State, 0).map_err(Error::from)?;
+        Ok(Self {
+            panel,
+            connection,
+            state: json!({}),
+            centers: Vec::new(),
+            message: String::new(),
+            failed: false,
+            commands,
+            pending_since: Some(Instant::now()),
+            replay_queue: VecDeque::new(),
+            language: Language::En,
+        })
+    }
+
+    /// Synchronous facade retained for headless replay and existing fixtures.
+    /// Studio uses `start` so native interaction never waits for worker state.
+    pub fn open_sync(
         gpu: Arc<Gpu>,
         brush: BrushViewer,
         root: &Path,
@@ -89,38 +178,106 @@ impl Desktop {
             state,
             centers,
             message: String::new(),
+            failed: false,
             commands,
+            pending_since: None,
+            replay_queue: VecDeque::new(),
+            language: Language::En,
         })
     }
     pub fn state(&self) -> &Value {
         &self.state
     }
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    pub fn waiting_gpu(&self) -> bool {
+        self.pending_since
+            .is_some_and(|started| started.elapsed() >= Duration::from_millis(100))
+    }
+    fn state_ready(&self) -> bool {
+        self.state.is_object()
+            && self.state.get("epoch").and_then(Value::as_u64).is_some()
+            && self.state.get("nodes").and_then(Value::as_array).is_some()
+            && self
+                .state
+                .get("selected")
+                .and_then(Value::as_array)
+                .is_some()
+    }
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
+        self.panel.set_language(language);
+    }
     pub fn submit(&mut self, action: Action) -> Result<(), String> {
-        let epoch = self.state["epoch"].as_u64().unwrap();
+        let epoch = self.state["epoch"].as_u64().unwrap_or_default();
         match self.connection.submit(action, epoch) {
             Ok((state, centers)) => {
-                self.state = state;
-                self.centers = centers;
-                self.message = if let Some(record) = self.state.pointer("/branch/record") {
-                    format!(
-                        "Started Run {} with {} points. Source sealed.",
-                        record["run"], record["points"]
-                    )
-                } else if let Some(meta) = self.state.get("delivery") {
-                    format!("Published {}", meta["format"])
-                } else {
-                    String::new()
-                };
+                self.apply_response(state, centers);
                 Ok(())
             }
             Err(e) => {
                 self.message = e.clone();
+                self.failed = self.connection.stopped();
                 Err(e)
             }
         }
     }
+    fn begin(&mut self, action: Action) -> Result<(), String> {
+        if self.pending_since.is_some() {
+            return Ok(());
+        }
+        let epoch = self.state["epoch"].as_u64().unwrap_or_default();
+        self.connection.send(action, epoch)?;
+        self.pending_since = Some(Instant::now());
+        self.message.clear();
+        Ok(())
+    }
+    fn poll(&mut self) -> Result<bool, String> {
+        let Some(_) = self.pending_since else {
+            return Ok(false);
+        };
+        let Some(reply) = self.connection.try_response()? else {
+            return Ok(true);
+        };
+        self.pending_since = None;
+        match reply {
+            Ok((state, centers)) => {
+                self.apply_response(state, centers);
+                Ok(false)
+            }
+            Err(error) => {
+                self.message = error.clone();
+                self.failed = self.connection.stopped();
+                Err(error)
+            }
+        }
+    }
+    /// Synchronous facade retained for headless egui and replay fixtures.
     pub fn show(&mut self, ui: &mut egui::Ui) {
-        if !self.commands.is_empty() && ui.button("Replay script").clicked() {
+        if !self.state_ready() {
+            let key = if self.failed {
+                "editor.failed"
+            } else {
+                "editor.not_ready"
+            };
+            let message = if self.failed {
+                pensieve_ui::i18n::format(key, self.language, &[("error", self.message.as_str())])
+                    .unwrap()
+            } else {
+                pensieve_ui::i18n::text(key, self.language)
+                    .unwrap()
+                    .to_owned()
+            };
+            ui.heading(message);
+            return;
+        }
+        if !self.commands.is_empty()
+            && ui
+                .button(pensieve_ui::i18n::text("editor.replay", self.language).unwrap())
+                .clicked()
+        {
             for action in self.commands.clone() {
                 if self.submit(action).is_err() {
                     break;
@@ -135,6 +292,90 @@ impl Desktop {
             ui.ctx().request_repaint();
         }
     }
+
+    /// Native Studio path. Commands are sent to the session worker and
+    /// responses are polled on later frames, which keeps Metal interaction
+    /// responsive while a GPU edit or checkpoint replay is in flight.
+    pub fn show_nonblocking(&mut self, ui: &mut egui::Ui) {
+        let busy = self.poll().unwrap_or_else(|error| {
+            self.replay_queue.clear();
+            self.message = error;
+            self.failed = self.connection.stopped();
+            false
+        });
+        if busy {
+            let elapsed = self
+                .pending_since
+                .map(|start| start.elapsed())
+                .unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(if elapsed >= Duration::from_millis(100) {
+                    pensieve_ui::i18n::text("editor.waiting_gpu", self.language).unwrap()
+                } else {
+                    pensieve_ui::i18n::text("editor.working", self.language).unwrap()
+                });
+                ui.weak(pensieve_ui::i18n::text("editor.worker", self.language).unwrap());
+            });
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
+        if !self.state_ready() {
+            let key = if self.failed {
+                "editor.failed"
+            } else {
+                "editor.not_ready"
+            };
+            let message = if self.failed {
+                pensieve_ui::i18n::format(key, self.language, &[("error", self.message.as_str())])
+                    .unwrap()
+            } else {
+                pensieve_ui::i18n::text(key, self.language)
+                    .unwrap()
+                    .to_owned()
+            };
+            ui.heading(message);
+            if !self.failed {
+                ui.label(pensieve_ui::i18n::text("editor.worker", self.language).unwrap());
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
+            }
+            return;
+        }
+        if !busy
+            && self.pending_since.is_none()
+            && !self.commands.is_empty()
+            && ui
+                .button(pensieve_ui::i18n::text("editor.replay", self.language).unwrap())
+                .clicked()
+        {
+            self.replay_queue = self.commands.iter().cloned().collect();
+        }
+        if !busy
+            && self.pending_since.is_none()
+            && let Some(action) = self.replay_queue.pop_front()
+        {
+            if let Err(error) = self.begin(action) {
+                self.replay_queue.clear();
+                self.message = error;
+                self.failed = self.connection.stopped();
+            }
+            ui.ctx().request_repaint();
+        }
+        if !self.message.is_empty() {
+            ui.label(&self.message);
+        }
+        let action = ui
+            .add_enabled_ui(!busy && self.pending_since.is_none(), |ui| {
+                self.panel.show(ui, &self.state, &self.centers)
+            })
+            .inner;
+        if let Some(action) = action {
+            if let Err(error) = self.begin(action) {
+                self.message = error;
+                self.failed = self.connection.stopped();
+            }
+            ui.ctx().request_repaint();
+        }
+    }
 }
 
 pub fn replay(
@@ -143,7 +384,7 @@ pub fn replay(
     root: &Path,
     bytes: &[u8],
 ) -> Result<Value, Error> {
-    let mut desktop = Desktop::open(gpu, brush, root, bytes)?;
+    let mut desktop = Desktop::open_sync(gpu, brush, root, bytes)?;
     let mut report =
         json!({"schema":1,"command":"edit","initial":desktop.state(),"status":"ok","exit_code":0});
     let mut steps = Vec::new();
@@ -173,26 +414,54 @@ pub struct Workspace {
     form: pensieve_ui::editing::CheckpointForm,
     error: String,
     desktop: Option<Desktop>,
+    language: Language,
 }
 impl Workspace {
-    pub fn show(&mut self, ui: &mut egui::Ui, gpu: Arc<Gpu>, brush: &BrushViewer) -> bool {
-        if ui.button("Back to viewer").clicked() {
+    pub fn waiting_gpu(&self) -> bool {
+        self.desktop.as_ref().is_some_and(Desktop::waiting_gpu)
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        gpu: Arc<Gpu>,
+        brush: &BrushViewer,
+        language: Language,
+    ) -> bool {
+        self.language = language;
+        if let Some(desktop) = &mut self.desktop {
+            desktop.set_language(language);
+        }
+        if ui
+            .button(pensieve_ui::i18n::text("editor.back_viewer", language).unwrap())
+            .clicked()
+        {
             return false;
         }
         if let Some(desktop) = &mut self.desktop {
-            desktop.show(ui);
+            desktop.show_nonblocking(ui);
+            if desktop.failed()
+                && ui
+                    .button(pensieve_ui::i18n::text("editor.reopen", language).unwrap())
+                    .clicked()
+            {
+                self.desktop = None;
+            }
         } else {
-            ui.heading("Edit a saved training checkpoint");
-            ui.label("Project training directory");
+            ui.heading(pensieve_ui::i18n::text("editor.title", language).unwrap());
+            ui.label(pensieve_ui::i18n::text("editor.project_dir", language).unwrap());
             ui.text_edit_singleline(&mut self.root);
-            ui.label("Optional JSON script with Run, step, instance and camera");
+            ui.label(pensieve_ui::i18n::text("editor.script_hint", language).unwrap());
             ui.text_edit_singleline(&mut self.script);
             if self.script.is_empty() {
                 self.form.show(ui);
             }
-            if ui.button("Open checkpoint").clicked() {
+            if ui
+                .button(pensieve_ui::i18n::text("editor.open_checkpoint", language).unwrap())
+                .clicked()
+            {
                 let open = || {
-                    Desktop::open(
+                    Desktop::start(
                         gpu,
                         brush.clone(),
                         Path::new(&self.root),

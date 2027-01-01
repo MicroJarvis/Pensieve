@@ -77,11 +77,37 @@ impl Backdrop {
     }
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Overlays {
     pub grid: bool,
     pub axes: bool,
+    pub centers: bool,
+    /// Center marker alpha in percent. Zero is reserved for hiding markers
+    /// through `centers`, visible values are clamped to 20%-100% by the GPU.
+    pub centers_alpha: u8,
     pub backdrop: Backdrop,
+}
+
+impl Default for Overlays {
+    fn default() -> Self {
+        Self {
+            grid: false,
+            axes: false,
+            centers: false,
+            centers_alpha: 100,
+            backdrop: Backdrop::default(),
+        }
+    }
+}
+
+impl Overlays {
+    pub fn centers_opacity(self) -> f32 {
+        if self.centers_alpha == 0 {
+            0.
+        } else {
+            f32::from(self.centers_alpha.clamp(20, 100)) / 100.
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -217,15 +243,29 @@ impl Hud {
         self.card.is_some()
     }
 
-    fn options(card: Rect) -> [Rect; 6] {
+    pub fn toggle_overlays(&mut self) {
+        self.card = if self.card.is_some() {
+            None
+        } else {
+            self.trigger.map(|rect| {
+                Rect::from_min_size(
+                    rect.right_bottom() + Vec2::new(-224., 6.),
+                    Vec2::new(224., 158.),
+                )
+            })
+        };
+    }
+
+    fn options(card: Rect) -> [Rect; 7] {
         let at = |x, y, w, h| Rect::from_min_size(card.min + Vec2::new(x, y), Vec2::new(w, h));
         [
             at(8., 6., 208., 25.),
             at(8., 32., 208., 25.),
-            at(8., 82., 49., 43.),
-            at(61., 82., 49., 43.),
-            at(114., 82., 49., 43.),
-            at(167., 82., 49., 43.),
+            at(8., 58., 208., 25.),
+            at(8., 102., 49., 43.),
+            at(61., 102., 49., 43.),
+            at(114., 102., 49., 43.),
+            at(167., 102., 49., 43.),
         ]
     }
 
@@ -259,7 +299,7 @@ impl Hud {
                         self.card = (!self.open()).then(|| {
                             Rect::from_min_size(
                                 rect.right_bottom() + Vec2::new(-224., 6.),
-                                Vec2::new(224., 132.),
+                                Vec2::new(224., 158.),
                             )
                         });
                     }
@@ -272,7 +312,8 @@ impl Hud {
                         match i {
                             0 => self.overlays.grid = !self.overlays.grid,
                             1 => self.overlays.axes = !self.overlays.axes,
-                            _ => self.overlays.backdrop = Backdrop::ALL[i - 2],
+                            2 => self.overlays.centers = !self.overlays.centers,
+                            _ => self.overlays.backdrop = Backdrop::ALL[i - 3],
                         }
                     }
                 } else {
@@ -345,6 +386,7 @@ impl Hud {
         for (i, (key, on)) in [
             ("hud.grid", self.overlays.grid),
             ("menu.axes", self.overlays.axes),
+            ("overlay.centers", self.overlays.centers),
         ]
         .into_iter()
         .enumerate()
@@ -383,11 +425,11 @@ impl Hud {
         }
         painter.hline(
             card.left() + 12. ..=card.right() - 12.,
-            card.top() + 59.,
+            card.top() + 85.,
             (1., line),
         );
         painter.text(
-            card.min + Vec2::new(14., 70.),
+            card.min + Vec2::new(14., 96.),
             egui::Align2::LEFT_CENTER,
             tr("hud.backdrop"),
             font.clone(),
@@ -396,7 +438,7 @@ impl Hud {
         for ((value, key), rect) in Backdrop::ALL
             .into_iter()
             .zip(["hud.charcoal", "hud.dark", "hud.gray", "hud.checker"])
-            .zip(&options[2..])
+            .zip(&options[3..])
         {
             let mut swatch = rect.shrink(4.);
             swatch.set_height(17.);
@@ -1052,6 +1094,69 @@ mod tests {
         assert!(hud.rects().iter().all(Option::is_none));
         assert!(!hud.overlay_event(&edge(trigger, Primary, true)));
         assert!(!hud.captures(card.center()));
+    }
+
+    #[test]
+    fn overlays_toggle_centers_with_bilingual_catalog_key() {
+        let mut hud = Hud::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(924., 832.));
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            hud.show(
+                ui.painter(),
+                viewport,
+                Navigation::default(),
+                true,
+                true,
+                false,
+                Language::Zh,
+            )
+        });
+        let trigger = hud.trigger.unwrap().center();
+        let edge = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        hud.overlay_event(&edge(trigger, true));
+        hud.overlay_event(&edge(trigger, false));
+        let row = hud.card.unwrap().min + Vec2::new(20., 70.);
+        hud.overlay_event(&edge(row, true));
+        hud.overlay_event(&edge(row, false));
+        assert!(hud.overlays.centers);
+        assert_eq!(
+            i18n::text("overlay.centers", Language::Zh),
+            Some("点中心模式")
+        );
+    }
+
+    #[test]
+    fn center_opacity_preserves_explicit_hidden_zero() {
+        assert_eq!(
+            Overlays {
+                centers_alpha: 0,
+                ..Default::default()
+            }
+            .centers_opacity(),
+            0.
+        );
+        assert_eq!(
+            Overlays {
+                centers_alpha: 10,
+                ..Default::default()
+            }
+            .centers_opacity(),
+            0.2
+        );
+        assert_eq!(
+            Overlays {
+                centers_alpha: 100,
+                ..Default::default()
+            }
+            .centers_opacity(),
+            1.
+        );
     }
 }
 

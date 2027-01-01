@@ -21,13 +21,16 @@ use pensieve_gpu::{Allocation, AssetError, AssetStore, Gpu, Handles, PlyStorage}
 use pensieve_scene::Mask;
 use pensieve_viewport::picking::{axial_depth, draw_order};
 use pensieve_viewport::{
-    DoubleBuffer, ModelRequest, NativeImage, OrthographicProjection, ProjectionMode,
+    DoubleBuffer, Frustum, ModelRequest, NativeImage, OrthographicProjection, ProjectionMode,
 };
+use std::collections::HashMap;
 use std::sync::{
-    OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
 static SOURCE_SLICES: AtomicU64 = AtomicU64::new(0);
+
+type CenterPipelines = Arc<Mutex<HashMap<(u32, u32), RenderPipeline>>>;
 
 mod overlay;
 mod picking;
@@ -42,6 +45,7 @@ fn upload(error: impl std::fmt::Display) -> AssetError {
 pub struct BrushViewer {
     pub(crate) device: CubeDevice,
     scatter_pipeline: std::sync::Arc<OnceLock<ComputePipeline>>,
+    center_pipelines: CenterPipelines,
 }
 
 impl BrushViewer {
@@ -58,6 +62,7 @@ impl BrushViewer {
         Self {
             device,
             scatter_pipeline: Default::default(),
+            center_pipelines: Default::default(),
         }
     }
 
@@ -198,6 +203,7 @@ impl BrushViewer {
             return self.encode_scene(gpu, &request, image, camera);
         }
         let asset = request.asset().ok_or("hidden asset")?;
+        let center_pipelines = Arc::clone(&self.center_pipelines);
         gpu.encode_asset(asset, |model: &Model| {
             let store = gpu.asset_store();
             let host = store.get(asset).ok_or("missing asset")?;
@@ -238,7 +244,8 @@ impl BrushViewer {
                         0,
                         fields.map(brush_cube::bytemuck::cast_slice),
                     )?;
-                    let (command, scene) = preview.encode(&self.device, &request, image, gpu, p)?;
+                    let (command, scene) =
+                        preview.encode(&self.device, &request, image, gpu, p, &center_pipelines)?;
                     command.on_submitted_work_done(move || drop((preview, charge)));
                     (command, scene)
                 } else {
@@ -248,6 +255,7 @@ impl BrushViewer {
                         image,
                         gpu,
                         host.points().parameters(),
+                        &center_pipelines,
                     )?
                 };
             *camera = Some(scene);
@@ -426,6 +434,7 @@ impl Model {
         image: &NativeImage,
         gpu: &Gpu,
         parameters: &PackedGaussians,
+        center_pipelines: &CenterPipelines,
     ) -> Result<(CommandBuffer, pensieve_scene::camera::Camera), Failure> {
         let order = self.order.get().ok_or("unfinished asset")?;
         let size = UVec2::from(request.size());
@@ -479,7 +488,31 @@ impl Model {
                 0,
                 brush_cube::bytemuck::cast_slice(&projected),
             );
-            let command = draw_owned(gpu, image, owned, rows.len() as u32, &lines, true)?;
+            let centers = request
+                .draw_centers()
+                .then(|| {
+                    upload_center_markers(
+                        gpu,
+                        parameters,
+                        &rows,
+                        scene,
+                        Some(ortho),
+                        &host,
+                        request,
+                        request.center_opacity(),
+                    )
+                })
+                .transpose()?;
+            let command = draw_owned(
+                gpu,
+                image,
+                owned,
+                centers,
+                rows.len() as u32,
+                &lines,
+                true,
+                center_pipelines,
+            )?;
             return Ok((command, scene));
         }
         let camera = RenderCamera::try_from(scene)?.raw;
@@ -497,6 +530,40 @@ impl Model {
         let all_visible = request
             .evaluated()
             .map_or(source_all_visible, |evaluated| evaluated.all_visible());
+        let z = axial_depth(scene);
+        let transforms = parameters.transforms().as_chunks::<10>().0;
+        let centers = if request.draw_centers() {
+            let mut rows = (0..self.n as u32)
+                .filter(|&row| {
+                    request.evaluated().map_or_else(
+                        || host.points().masks().get(Mask::Visibility, row as usize) == Ok(true),
+                        |evaluated| evaluated.is_visible(row as usize),
+                    ) && scene.clip.ndc_depth(z(&transforms[row as usize])).is_some()
+                })
+                .collect::<Vec<_>>();
+            rows.sort_unstable_by(|&a, &b| {
+                draw_order(
+                    (z(&transforms[a as usize]), a),
+                    (z(&transforms[b as usize]), b),
+                )
+            });
+            (!rows.is_empty())
+                .then(|| {
+                    upload_center_markers(
+                        gpu,
+                        parameters,
+                        &rows,
+                        scene,
+                        None,
+                        &host,
+                        request,
+                        request.center_opacity(),
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
         // project_visible expects pre-culled, depth-ordered indices. Keep the
         // fit order immutable and only stream indices for a moving camera.
         let (indices, visible, charge) = if request.navigation() == Default::default()
@@ -509,7 +576,6 @@ impl Model {
             let _scratch = store
                 .cpu_ledger()
                 .reserve_kind(pensieve_gpu::AllocationKind::Sorting, self.n as u64 * 4)?;
-            let z = axial_depth(scene);
             let depth = |id: u32| z(&rows[id as usize]);
             let mut ids = Vec::with_capacity(self.n);
             ids.extend((0..self.n as u32).filter(|&i| {
@@ -544,11 +610,13 @@ impl Model {
         let client = device.client();
         let lease =
             client.get_resource::<WgpuServer<AutoCompiler>>(self.projected.handle.clone())?;
-        let command = draw(
+        let command = draw_with_centers(
             gpu,
             image,
             Some((binding(lease.resource(), 0, 36 * u64::from(n))?, visible)),
+            centers,
             &lines,
+            center_pipelines,
         )?;
         command.on_submitted_work_done(move || drop((lease, charge)));
         Ok((command, scene))
@@ -622,7 +690,27 @@ fn draw(
     splats: Option<(BindGroupEntry<'_>, u32)>,
     lines: &[[f32; 2]],
 ) -> Result<CommandBuffer, Failure> {
-    draw_frame(gpu, image, splats, None, lines, false)
+    draw_frame(gpu, image, splats, None, None, lines, false, None)
+}
+
+fn draw_with_centers(
+    gpu: &Gpu,
+    image: &NativeImage,
+    splats: Option<(BindGroupEntry<'_>, u32)>,
+    centers: Option<pensieve_gpu::Managed<Buffer>>,
+    lines: &[[f32; 2]],
+    center_pipelines: &CenterPipelines,
+) -> Result<CommandBuffer, Failure> {
+    draw_frame(
+        gpu,
+        image,
+        splats,
+        None,
+        centers,
+        lines,
+        false,
+        Some(center_pipelines),
+    )
 }
 
 fn project_orthographic(
@@ -698,30 +786,117 @@ fn project_orthographic(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
+fn upload_center_markers(
+    gpu: &Gpu,
+    parameters: &PackedGaussians,
+    rows: &[u32],
+    camera: pensieve_scene::camera::Camera,
+    ortho: Option<OrthographicProjection>,
+    host: &pensieve_gpu::HostPoints,
+    request: &ModelRequest,
+    opacity_scale: f32,
+) -> Result<pensieve_gpu::Managed<Buffer>, Failure> {
+    let node = request.instance().0;
+    let mut data = Vec::with_capacity(rows.len() * 4);
+    for &row in rows {
+        let Some(point) = parameters.point(row as usize) else {
+            data.extend([2., 2., 0., 0.]);
+            continue;
+        };
+        let world = DVec3::from_array(point.position.map(f64::from));
+        let projected = ortho
+            .map(|projection| projection.project_unbounded(world))
+            .unwrap_or_else(|| Frustum(camera).project(world));
+        let (position, opacity) = match projected {
+            Ok(point) => {
+                let alpha = f32::from(request.preview_state().opacity) / 255. * opacity_scale;
+                let alpha = if alpha <= 0. {
+                    0.
+                } else {
+                    alpha.clamp(0.2, 1.)
+                };
+                (point.ndc.truncate().as_vec2().to_array(), alpha)
+            }
+            Err(_) => ([2.; 2], 0.),
+        };
+        let selected = node
+            .and_then(|node| request.selected_ids(node))
+            .and_then(|ids| {
+                host.points()
+                    .point_at(host.points().version(), row as usize)
+                    .ok()
+                    .map(|p| ids.contains(&p.id))
+            })
+            .unwrap_or(false);
+        let opacity = if request.center_overlay() || selected {
+            opacity
+        } else {
+            0.
+        };
+        data.extend([
+            position[0],
+            position[1],
+            opacity,
+            if selected { 1. } else { 0. },
+        ]);
+    }
+    let buffer = gpu.create_buffer_kind(
+        pensieve_gpu::AllocationKind::Sorting,
+        &BufferDescriptor {
+            label: Some("GPU center markers"),
+            size: data.len() as u64 * 4,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        },
+    )?;
+    gpu.handles().queue().write_buffer(
+        buffer.resource(),
+        0,
+        brush_cube::bytemuck::cast_slice(&data),
+    );
+    Ok(buffer)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_owned(
     gpu: &Gpu,
     image: &NativeImage,
     buffer: pensieve_gpu::Managed<Buffer>,
+    centers: Option<pensieve_gpu::Managed<Buffer>>,
     count: u32,
     lines: &[[f32; 2]],
     orthographic: bool,
+    center_pipelines: &CenterPipelines,
 ) -> Result<CommandBuffer, Failure> {
     let entry = BindGroupEntry {
         binding: 0,
         resource: buffer.resource().as_entire_binding(),
     };
-    let command = draw_frame(gpu, image, Some((entry, count)), None, lines, orthographic)?;
+    let command = draw_frame(
+        gpu,
+        image,
+        Some((entry, count)),
+        None,
+        centers,
+        lines,
+        orthographic,
+        Some(center_pipelines),
+    )?;
     command.on_submitted_work_done(move || drop(buffer));
     Ok(command)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_frame(
     gpu: &Gpu,
     image: &NativeImage,
     splats: Option<(BindGroupEntry<'_>, u32)>,
     scene: Option<pensieve_gpu::Managed<Buffer>>,
+    centers: Option<pensieve_gpu::Managed<Buffer>>,
     lines: &[[f32; 2]],
     orthographic: bool,
+    center_pipelines: Option<&CenterPipelines>,
 ) -> Result<CommandBuffer, Failure> {
     let device = image.device();
     let view = image.view();
@@ -804,13 +979,69 @@ fn draw_frame(
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..6, 0..n);
     }
+    if let Some(centers) = centers.as_ref() {
+        let pipelines = center_pipelines.ok_or("missing center pipeline cache")?;
+        let pipeline = pipelines
+            .lock()
+            .unwrap()
+            .entry((size.width, size.height))
+            .or_insert_with(|| {
+                let shader = device.create_shader_module(ShaderModuleDescriptor {
+                    label: Some("GPU center overlay"),
+                    source: ShaderSource::Wgsl(include_str!("viewer/centers.wgsl").into()),
+                });
+                device.create_render_pipeline(&RenderPipelineDescriptor {
+                    label: Some("GPU center overlay"),
+                    layout: None,
+                    vertex: VertexState {
+                        module: &shader,
+                        entry_point: None,
+                        buffers: &[],
+                        compilation_options: PipelineCompilationOptions {
+                            constants: &[
+                                ("width", size.width.into()),
+                                ("height", size.height.into()),
+                            ],
+                            ..Default::default()
+                        },
+                    },
+                    fragment: Some(FragmentState {
+                        module: &shader,
+                        entry_point: None,
+                        compilation_options: Default::default(),
+                        targets: &[Some(ColorTargetState {
+                            format: view.texture().format(),
+                            blend: Some(BlendState::ALPHA_BLENDING),
+                            write_mask: ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+            .clone();
+        let bind = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("GPU center positions"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: centers.resource().as_entire_binding(),
+            }],
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..6, 0..(centers.resource().size() / 16) as u32);
+    }
     let vertices = (!lines.is_empty())
         .then(|| overlay::draw(gpu, &mut pass, view.texture().format(), lines))
         .transpose()?;
     drop(pass);
     let command = encoder.finish();
-    if coverage.is_some() || vertices.is_some() {
-        command.on_submitted_work_done(move || drop((scene, coverage, vertices)));
+    if coverage.is_some() || vertices.is_some() || centers.is_some() {
+        command.on_submitted_work_done(move || drop((scene, centers, coverage, vertices)));
     }
     Ok(command)
 }

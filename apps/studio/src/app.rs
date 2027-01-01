@@ -870,6 +870,8 @@ pub(crate) struct Studio {
 
 struct StudioDocument {
     document: Document,
+    history_bytes_cache: usize,
+    history_entry_bytes: std::collections::BTreeMap<usize, usize>,
 }
 
 impl StudioDocument {
@@ -894,7 +896,15 @@ impl StudioDocument {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Document::new(scene, points)
-            .map(|document| Self { document })
+            .map(|document| {
+                let (history_bytes_cache, history_entry_bytes) =
+                    Self::calculate_history_bytes(&document);
+                Self {
+                    document,
+                    history_bytes_cache,
+                    history_entry_bytes,
+                }
+            })
             .map_err(|error| error.to_string())
     }
 
@@ -905,7 +915,37 @@ impl StudioDocument {
     ) -> Result<(), String> {
         self.document
             .sync_scene(scene, points)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.refresh_history_bytes();
+        Ok(())
+    }
+
+    fn history_bytes(&self) -> usize {
+        self.history_bytes_cache
+    }
+
+    fn calculate_history_bytes(
+        document: &Document,
+    ) -> (usize, std::collections::BTreeMap<usize, usize>) {
+        let entries = document
+            .history()
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                (
+                    index + 1,
+                    serde_json::to_vec(entry).map_or(0, |bytes| bytes.len()),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        (entries.values().sum(), entries)
+    }
+
+    fn refresh_history_bytes(&mut self) {
+        let (total, entries) = Self::calculate_history_bytes(&self.document);
+        self.history_bytes_cache = total;
+        self.history_entry_bytes = entries;
     }
 }
 
@@ -1064,6 +1104,37 @@ impl Studio {
             .unwrap_or_default()
     }
 
+    fn selected_ids_for_view(
+        &self,
+    ) -> std::collections::BTreeMap<
+        pensieve_application::viewer::SceneNodeId,
+        std::collections::BTreeSet<pensieve_scene::StablePointId>,
+    > {
+        let mut selected = self
+            .selections
+            .iter()
+            .map(|(&node, selection)| (node, selection.selected_ids(node)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if let Some(document) = &self.editor_document {
+            for row in self.viewer.rows() {
+                if let Ok(state) = document.document.live().editor(row.id.0) {
+                    selected
+                        .entry(row.id)
+                        .or_default()
+                        .extend(state.selected.iter().copied());
+                }
+            }
+        }
+        selected.retain(|_, ids| !ids.is_empty());
+        selected
+    }
+
+    fn has_selected_points_for_view(&self) -> bool {
+        self.selected_ids_for_view()
+            .values()
+            .any(|ids| !ids.is_empty())
+    }
+
     /// Publish the current per-instance evaluation view once per PointVersion.
     /// Sibling nodes sharing one source version receive the same immutable
     /// snapshot Arc, while each node keeps its own publication and selection
@@ -1131,8 +1202,8 @@ impl Studio {
             .editor(node.0)
             .map(|state| state.selected.clone())
             .unwrap_or_default();
-        if current != ids {
-            let _ = bridge.document.select(node.0, ids);
+        if current != ids && bridge.document.select(node.0, ids).is_ok() {
+            bridge.refresh_history_bytes();
         }
     }
 
@@ -3044,7 +3115,12 @@ impl eframe::App for Studio {
                 .default_height(640.)
                 .resizable(true)
                 .show(ui.ctx(), |panel| {
-                    keep = editor.show(panel, self.viewer.share_gpu(), &self.brush);
+                    keep = editor.show(
+                        panel,
+                        self.viewer.share_gpu(),
+                        &self.brush,
+                        self.preferences.language,
+                    );
                 });
             if keep {
                 self.editor = Some(editor);
@@ -3372,33 +3448,74 @@ impl Studio {
         let (rect, image, lease) = if let Some(mut visible) = self.viewer.visible() {
             if diagnostic {
                 let compact = ui.available_width() < 720.;
+                let scene_label = self.tr("scene.overview");
+                let visible_label = self.tr("scene.visible");
+                let visible_hotkey_label = self.tr("scene.visible_hotkey");
+                let select_label = self.tr("scene.select");
+                let select_hint = self.tr("scene.select_hint");
+                let navigation_label = self.tr("scene.navigation");
+                let navigation_studio = self.tr("scene.navigation_studio");
+                let navigation_diagnostic = self.tr("scene.navigation_diagnostic");
                 ui.horizontal(|ui| {
-                if compact {
-                    ui.toggle_value(&mut self.compact_scene, "Scene");
-                }
-                let clicked = ui.checkbox(&mut visible, if self.input.is_some() { "Visible" } else { "Visible (V)" }).changed();
-                let toggle = self.input.is_none() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::V));
-                if toggle && !clicked {
-                    visible = !visible;
-                }
-                if (clicked || toggle)
-                    && let Some(id) = self.viewer.preview()
-                    && let Err(e) = self.viewer.set_view_visibility(id, visible)
-                {
-                    self.error = Some(e.to_string());
-                }
-                if self.viewer.all_effectively_hidden()
-                    && ui.button(self.tr("scene.restore_all_visibility")).clicked()
-                {
-                    self.viewer.restore_all_view_visibility();
-                }
-                ui.toggle_value(&mut self.selecting, "Select").on_hover_text("Choose Click, Rectangle, Lasso, Brush, Sphere or Box. Esc or right-click cancels the stroke or world preview.");
-                ui.label("Navigation").on_hover_text(if self.input.is_some() {
-                    "Left drag to orbit, middle drag to pan, scroll to zoom.\nHold right to fly with WASDQE, Shift to speed up, scroll to adjust speed. F to fit, Home to reset."
-                } else {
-                    "Left drag to orbit when Select is off, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop."
+                    if compact {
+                        ui.toggle_value(&mut self.compact_scene, scene_label);
+                    }
+                    let clicked = ui
+                        .checkbox(
+                            &mut visible,
+                            if self.input.is_some() {
+                                visible_label
+                            } else {
+                                visible_hotkey_label
+                            },
+                        )
+                        .changed();
+                    if self.preferences.overlays.centers || self.has_selected_points_for_view() {
+                        let mut center_alpha = self.preferences.overlays.centers_alpha;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut center_alpha, 20..=100).text(
+                                    pensieve_ui::i18n::text(
+                                        "overlay.opacity",
+                                        self.preferences.language,
+                                    )
+                                    .unwrap(),
+                                ),
+                            )
+                            .changed()
+                        {
+                            self.update_overlays(pensieve_ui::hud::Overlays {
+                                centers_alpha: center_alpha,
+                                ..self.preferences.overlays
+                            });
+                        }
+                    }
+                    let toggle = self.input.is_none()
+                        && !ui.ctx().egui_wants_keyboard_input()
+                        && ui.input(|i| i.key_pressed(egui::Key::V));
+                    if toggle && !clicked {
+                        visible = !visible;
+                    }
+                    if (clicked || toggle)
+                        && let Some(id) = self.viewer.preview()
+                        && let Err(e) = self.viewer.set_view_visibility(id, visible)
+                    {
+                        self.error = Some(e.to_string());
+                    }
+                    if self.viewer.all_effectively_hidden()
+                        && ui.button(self.tr("scene.restore_all_visibility")).clicked()
+                    {
+                        self.viewer.restore_all_view_visibility();
+                    }
+                    ui.toggle_value(&mut self.selecting, select_label)
+                        .on_hover_text(select_hint);
+                    ui.label(navigation_label)
+                        .on_hover_text(if self.input.is_some() {
+                            navigation_studio
+                        } else {
+                            navigation_diagnostic
+                        });
                 });
-            });
                 // Standalone inspector embedders have no command dispatcher.
                 // Use their native binding with the same grid preference.
                 if self.input.is_none()
@@ -3489,6 +3606,28 @@ impl Studio {
                 self.viewport_rect = None;
                 self.hud.clear();
                 return;
+            }
+            if !diagnostic {
+                let language = self.preferences.language;
+                if self.preferences.overlays.centers || self.has_selected_points_for_view() {
+                    let mut center_alpha = self.preferences.overlays.centers_alpha;
+                    let changed = egui::Area::new(egui::Id::new("studio.center-opacity"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(rect.left_top() + egui::vec2(12., 12.))
+                        .show(ui.ctx(), |ui| {
+                            ui.add(egui::Slider::new(&mut center_alpha, 20..=100).text(
+                                pensieve_ui::i18n::text("overlay.opacity", language).unwrap(),
+                            ))
+                            .changed()
+                        })
+                        .inner;
+                    if changed {
+                        self.update_overlays(pensieve_ui::hud::Overlays {
+                            centers_alpha: center_alpha,
+                            ..self.preferences.overlays
+                        });
+                    }
+                }
             }
             let nodes = self
                 .viewer
@@ -3600,6 +3739,24 @@ impl Studio {
                 self.hud.clear();
                 request
             };
+            // ClickViewport owns the selected-point overlay while an inline
+            // selection tool is active.  Suppress the viewer's selected
+            // center flag in that path so the same point is not composited
+            // twice in the Metal frame.  Clean and scene views keep the
+            // stable-ID selection in ModelRequest for warm-gold markers.
+            let request = if editing.is_none() {
+                self.selected_ids_for_view()
+                    .into_iter()
+                    .fold(request, |request, (node, ids)| {
+                        request.with_selected_ids(node, ids)
+                    })
+            } else {
+                request
+            };
+            let request = request.with_center_overlay(
+                self.preferences.overlays.centers,
+                self.preferences.overlays.centers_opacity(),
+            );
             let presented_instances = request
                 .instances()
                 .map(|instances| {

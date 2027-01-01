@@ -395,6 +395,20 @@ impl Session<'_> {
         }
         if let Some(h) = &self.history {
             let stack = &h.state().modifiers;
+            let storage = h.storage();
+            let records = h
+                .records()
+                .into_iter()
+                .map(|record| {
+                    json!({
+                        "version": record.version,
+                        "label": record.label,
+                        "merge_key": record.merge_key,
+                        "transaction_group": record.transaction_group,
+                        "payload_bytes": record.payload_bytes,
+                    })
+                })
+                .collect::<Vec<_>>();
             value["nodes"] = json!(stack.nodes());
             value["enabled"] = json!(stack.stack_enabled());
             value["stack_version"] = json!(stack.stack_version());
@@ -405,6 +419,20 @@ impl Session<'_> {
             value["versions"] = json!(h.valid_versions());
             value["cursor"] = json!(h.cursor());
             value["history_sha256"] = json!(history_sha256(h)?);
+            value["history"] = json!({
+                "cursor": h.cursor(),
+                "current": h.current_version(),
+                "next": h.next_version(),
+                "generation": h.generation(),
+                "bytes": storage.capacity_bytes(),
+                "delta_bytes": h.delta_bytes(),
+                "branch": {
+                    "undo": h.undo_len(),
+                    "redo": h.redo_len(),
+                    "length": records.len(),
+                },
+                "records": records,
+            });
         }
         value["state_sha256"] = json!(digest(serde_json::to_vec(&value)?));
         Ok(value)

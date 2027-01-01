@@ -2,10 +2,22 @@ use super::{Bitmap, Failure, buffer};
 use crate::{Gpu, VIEWPORT_FORMAT};
 use wgpu::*;
 
+fn effective_opacity(opacity: f32) -> f32 {
+    if opacity <= 0.0 {
+        0.0
+    } else {
+        opacity.clamp(0.2, 1.0)
+    }
+}
+
 /// Projected point centers in original row order. Outside NDC means culled.
 pub struct Layer<'a> {
     pub bitmap: &'a Bitmap,
     pub centers: Vec<[f32; 2]>,
+    /// Opacity of the owning instance. Keep marker visibility in the same
+    /// 20%-100% range as the darkroom scene instead of dropping low-opacity
+    /// selections entirely.
+    pub opacity: f32,
 }
 
 /// Overlay only selected centers on an existing image, or draw a standalone
@@ -39,7 +51,11 @@ pub fn render(
                 module: &shader,
                 entry_point: None,
                 compilation_options: Default::default(),
-                targets: &[Some(VIEWPORT_FORMAT.into())],
+                targets: &[Some(ColorTargetState {
+                    format: VIEWPORT_FORMAT,
+                    blend: Some(BlendState::ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
             }),
             primitive: Default::default(),
             depth_stencil: None,
@@ -52,7 +68,10 @@ pub fn render(
     let mut hold = Vec::new();
     for layer in layers {
         let rows = layer.bitmap.rows;
-        let bytes = 8 * (u64::from(rows) + 1);
+        // The first vec4 carries the physical-pixel scale and opacity. The
+        // remaining vec4 values are projected centers in original row order.
+        // They stay GPU resident for the render pass, with no display readback.
+        let bytes = 16 * (u64::from(rows) + 1);
         if layer.centers.len() != rows as usize
             || bytes > device.limits().max_storage_buffer_binding_size
         {
@@ -61,16 +80,22 @@ pub fn render(
         let Some(bits) = &layer.bitmap.bits else {
             continue;
         };
-        let centers = buffer(gpu, "projected centers", bytes, BufferUsages::STORAGE, true)?;
-        {
-            let mut data = centers.resource().get_mapped_range_mut(..)?;
-            let pixel = [2. / size.width as f32, 2. / size.height as f32];
-            data.slice(..8)
-                .copy_from_slice(bytemuck::cast_slice(&pixel));
-            data.slice(8..)
-                .copy_from_slice(bytemuck::cast_slice(&layer.centers));
+        let centers = buffer(
+            gpu,
+            "projected centers",
+            bytes,
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            false,
+        )?;
+        let opacity = effective_opacity(layer.opacity);
+        let mut data = Vec::with_capacity((rows as usize + 1) * 4);
+        data.extend_from_slice(&[2. / size.width as f32, 2. / size.height as f32, opacity, 0.]);
+        for center in &layer.centers {
+            data.extend_from_slice(&[center[0], center[1], 0., 0.]);
         }
-        centers.resource().unmap();
+        gpu.handles()
+            .queue()
+            .write_buffer(centers.resource(), 0, bytemuck::cast_slice(&data));
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("instance selection"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -120,4 +145,18 @@ pub fn render(
     let command = encoder.finish();
     command.on_submitted_work_done(move || drop(hold));
     Ok(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_opacity;
+
+    #[test]
+    fn opacity_keeps_zero_hidden_and_clamps_visible_markers() {
+        assert_eq!(effective_opacity(0.0), 0.0);
+        assert_eq!(effective_opacity(-1.0), 0.0);
+        assert_eq!(effective_opacity(0.1), 0.2);
+        assert_eq!(effective_opacity(0.6), 0.6);
+        assert_eq!(effective_opacity(1.2), 1.0);
+    }
 }

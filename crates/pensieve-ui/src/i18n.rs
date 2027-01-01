@@ -668,6 +668,139 @@ entries![
     ("dock.history_empty", "暂无历史记录", "No history yet"),
     ("dock.add_group", "添加组", "Add group"),
     ("dock.project_history", "工程历史", "Project history"),
+    ("dock.document_history", "文档历史", "Document history"),
+    (
+        "dock.history_read_only",
+        "暗房历史为只读，请先锁定快照。",
+        "Darkroom history is read-only until a snapshot is locked."
+    ),
+    (
+        "dock.history_undo_disabled",
+        "当前分支没有可撤销记录，或暗房历史为只读。",
+        "Undo is unavailable on this branch or the darkroom history is read-only."
+    ),
+    (
+        "dock.history_summary",
+        "撤销 {undo} · 游标 {cursor} · 分支 {branch} · {bytes} B · {records} 条 · 重做 {redo}",
+        "undo {undo} · cursor {cursor} · branch {branch} · {bytes} B · {records} records · redo {redo}"
+    ),
+    ("dock.history_branch", "目标分支", "Target branch"),
+    (
+        "dock.history_branch_value",
+        "分支 {branch}",
+        "Branch {branch}"
+    ),
+    (
+        "dock.history_record",
+        "v{version} · {bytes} B",
+        "v{version} · {bytes} B"
+    ),
+    (
+        "edit.history_title",
+        "历史 · 游标 {cursor} · {bytes} 字节 · 分支 {undo} / {redo}",
+        "History · cursor {cursor} · {bytes} bytes · branch {undo} / {redo}"
+    ),
+    (
+        "edit.history_left",
+        "撤销 {undo} · 当前 {current} · 代数 {generation}",
+        "undo {undo} · current {current} · generation {generation}"
+    ),
+    (
+        "edit.history_initial",
+        "v0 · 初始状态 · 0 B",
+        "v0 · initial state · 0 B"
+    ),
+    (
+        "edit.history_command",
+        "v{version} · {label} · {bytes} B",
+        "v{version} · {label} · {bytes} B"
+    ),
+    (
+        "edit.history_read_only",
+        "检查点尚未锁定，历史为只读。",
+        "Checkpoint is not locked, so history is read-only."
+    ),
+    (
+        "edit.run_step",
+        "运行 {run} · 步骤 {step} · {status}",
+        "Run {run} · step {step} · {status}"
+    ),
+    ("edit.completed", "已完成", "Completed"),
+    ("edit.unavailable", "不可用", "Unavailable"),
+    (
+        "edit.locked_snapshot",
+        "已锁定编辑 #{epoch} · 快照 {snapshot}",
+        "Edit locked #{epoch} · snapshot {snapshot}"
+    ),
+    (
+        "edit.readonly_lock",
+        "只读 · 锁定快照后可编辑",
+        "Read-only · lock a snapshot to edit"
+    ),
+    (
+        "edit.readonly_pause",
+        "只读 · 暂停训练后可编辑",
+        "Read-only · pause training before editing"
+    ),
+    ("edit.lock_snapshot", "锁定快照", "Lock snapshot"),
+    ("edit.pause", "暂停", "Pause"),
+    ("edit.return", "返回", "Return"),
+    (
+        "edit.instance_summary",
+        "实例 {instance} · 已选 {selected} · 版本 {version}",
+        "Instance {instance} · {selected} selected · version {version}"
+    ),
+    ("edit.undo", "撤销", "Undo"),
+    ("edit.redo", "重做", "Redo"),
+    ("edit.version", "版本", "Version"),
+    ("edit.seek", "跳转", "Seek"),
+    (
+        "edit.edit_guard",
+        "暂停并锁定 Metal 快照后才能编辑或跳转。",
+        "Pause and lock a Metal snapshot before editing or jumping."
+    ),
+    ("editor.waiting_gpu", "等待 GPU…", "Waiting for GPU…"),
+    ("editor.working", "处理中…", "Working…"),
+    (
+        "editor.not_ready",
+        "编辑器尚未就绪",
+        "Editor is not ready yet"
+    ),
+    (
+        "editor.failed",
+        "编辑器启动失败：{error}",
+        "Editor failed to start: {error}"
+    ),
+    ("editor.reopen", "重新打开检查点", "Reopen checkpoint"),
+    ("editor.back_viewer", "返回视图", "Back to viewer"),
+    (
+        "editor.title",
+        "编辑已保存的训练检查点",
+        "Edit a saved training checkpoint"
+    ),
+    (
+        "editor.project_dir",
+        "训练工程目录",
+        "Project training directory"
+    ),
+    (
+        "editor.script_hint",
+        "可选 JSON 脚本，支持 Run、step、instance 和 camera",
+        "Optional JSON script with Run, step, instance and camera"
+    ),
+    ("editor.open_checkpoint", "打开检查点", "Open checkpoint"),
+    ("editor.replay", "回放脚本", "Replay script"),
+    (
+        "editor.worker",
+        "Metal 编辑命令正在工作线程运行。",
+        "The Metal edit command is running on the worker thread."
+    ),
+    (
+        "editor.started_run",
+        "已开始运行 {run}，包含 {points} 个点。源数据已封存。",
+        "Started run {run} with {points} points. Source sealed."
+    ),
+    ("editor.published", "已发布 {format}", "Published {format}"),
     ("dock.edit_run", "编辑运行", "Edit Run"),
     ("inspector.title", "检查器", "Inspector"),
     ("scene.overview", "场景概览", "Scene overview"),
@@ -687,6 +820,44 @@ entries![
     ("scene.sh", "SH 系数 {count}", "SH coefficients {count}"),
     ("scene.parameters", "参数 {bytes} B", "Parameters {bytes} B"),
     ("scene.visible", "可见", "Visible"),
+    ("scene.visible_hotkey", "可见（V）", "Visible (V)"),
+    ("scene.select", "选择", "Select"),
+    (
+        "scene.select_hint",
+        "选择点击、矩形、套索、笔刷、球体或盒体。Esc 或右键取消笔画或世界预览。",
+        "Choose Click, Rectangle, Lasso, Brush, Sphere or Box. Esc or right-click cancels the stroke or world preview."
+    ),
+    ("scene.navigation", "导航", "Navigation"),
+    (
+        "scene.select_instance_before_edit",
+        "请先选择一个实例再编辑",
+        "Select an instance before editing"
+    ),
+    (
+        "scene.select_points_before_hide",
+        "请先选择点再隐藏",
+        "Select points before hiding them"
+    ),
+    (
+        "scene.selected_instance_unavailable",
+        "选中的实例不可用",
+        "Selected instance is unavailable"
+    ),
+    (
+        "scene.modifier_id_exhausted",
+        "修改器 ID 已耗尽",
+        "Modifier ID exhausted"
+    ),
+    (
+        "scene.navigation_studio",
+        "左键拖动旋转，中键拖动平移，滚轮缩放。\n按住右键使用 WASDQE 飞行，Shift 加速，滚轮调速。F 聚焦，Home 重置。",
+        "Left drag to orbit, middle drag to pan, scroll to zoom.\nHold right to fly with WASDQE, Shift to speed up, scroll to adjust speed. F to fit, Home to reset."
+    ),
+    (
+        "scene.navigation_diagnostic",
+        "选择关闭时左键拖动旋转，右键或中键拖动平移，滚轮缩放。\n使用 WASD 飞行，F 聚焦，Home 重置，Esc 停止。",
+        "Left drag to orbit when Select is off, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop."
+    ),
     ("scene.hidden", "隐藏", "Hidden"),
     (
         "scene.restore_all_visibility",
@@ -776,6 +947,7 @@ entries![
     ("drawer.histogram", "数据直方图", "Splat Data"),
     ("drawer.jobs", "任务与训练曲线", "Jobs & Curves"),
     ("overlay.centers", "点中心模式", "Centers"),
+    ("overlay.opacity", "点中心透明度", "Center opacity"),
     ("overlay.xray", "穿透拾取", "X-Ray Pick"),
     ("overlay.wipe", "前后对比", "Split Wipe"),
     ("modifier.stack", "非破坏性修改器栈", "Modifier Stack"),

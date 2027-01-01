@@ -294,7 +294,9 @@ impl Timeline {
         Ok(())
     }
 
-    fn path(&self, mut tip: usize) -> Vec<usize> {
+    /// Return the exact root-to-tip history path used by undo, redo and
+    /// checkout. Version zero is the root and is represented by an empty path.
+    pub fn path(&self, mut tip: usize) -> Vec<usize> {
         let mut path = vec![];
         while tip != 0 {
             path.push(tip);
