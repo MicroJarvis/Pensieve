@@ -81,7 +81,7 @@ mod assets;
 pub use assets::AssetPanel;
 
 mod inspection;
-pub use inspection::ReconstructionPanel;
+pub use inspection::{ReconstructionPanel, inspection_panel_widths};
 
 pub mod training;
 

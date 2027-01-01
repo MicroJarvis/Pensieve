@@ -27,7 +27,25 @@ pub(super) struct Tasks {
     exports: Exports,
     panel: Panel,
     import: Option<Id>,
+    photos_training: Option<Id>,
+    workspace_training: Option<Id>,
     welcome: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum TrainingTaskState {
+    Running,
+    Paused,
+    Stopped,
+    Succeeded,
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TrainingSlot {
+    Photos,
+    Workspace,
 }
 
 impl Tasks {
@@ -37,6 +55,58 @@ impl Tasks {
 
     pub(super) fn dismiss_diagnostic(&mut self) {
         self.panel.dismiss_diagnostic();
+    }
+
+    pub(super) fn sync_training(&mut self, slot: TrainingSlot, state: Option<TrainingTaskState>) {
+        let task = match slot {
+            TrainingSlot::Photos => &mut self.photos_training,
+            TrainingSlot::Workspace => &mut self.workspace_training,
+        };
+        let Some(state) = state else {
+            return;
+        };
+        let needs_new_task = matches!(
+            state,
+            TrainingTaskState::Running | TrainingTaskState::Paused
+        ) && task
+            .and_then(|id| self.queue.get(id))
+            .is_none_or(|job| job.state().terminal());
+        let id = if needs_new_task {
+            let id = self.queue.enqueue(Kind::Training, Instant::now());
+            *task = Some(id);
+            id
+        } else {
+            *task.get_or_insert_with(|| self.queue.enqueue(Kind::Training, Instant::now()))
+        };
+        match state {
+            TrainingTaskState::Running => {
+                self.queue.set_running(id);
+            }
+            TrainingTaskState::Paused => {
+                self.queue.set_running(id);
+                self.queue.pause(id);
+            }
+            TrainingTaskState::Stopped => {
+                self.queue.finish(id, State::Stopped, Instant::now());
+            }
+            TrainingTaskState::Succeeded => {
+                self.queue.finish(
+                    id,
+                    State::Succeeded(Target::File("training".into())),
+                    Instant::now(),
+                );
+            }
+            TrainingTaskState::Cancelled => {
+                self.queue.finish(id, State::Cancelled, Instant::now());
+            }
+            TrainingTaskState::Failed(reason) => {
+                self.queue.finish(
+                    id,
+                    State::Failed(runtime("training", reason, None)),
+                    Instant::now(),
+                );
+            }
+        }
     }
 
     pub(super) fn floating_rect(&self) -> Option<egui::Rect> {
@@ -276,6 +346,12 @@ impl Exports {
                             }
                             State::Cancelled => {
                                 ui.weak(tr("state.canceled"));
+                            }
+                            State::Stopped => {
+                                ui.weak(tr("state.stopped"));
+                            }
+                            State::Paused => {
+                                ui.label(tr("state.paused"));
                             }
                             State::Queued | State::Running | State::Cancelling => {
                                 let p = self.active.as_ref().unwrap().progress();
@@ -743,4 +819,20 @@ fn producer_token_is_shared_and_cancelled_only_once() {
     assert!(queue.finish(id, State::Cancelled, now));
     assert!(!queue.cancel(id, || panic!("late delivery")));
     println!("32 events, Cancellation::cancel called once, consumer observed cancellation");
+}
+
+#[test]
+fn training_task_restarts_with_a_new_shared_job_after_terminal_state() {
+    let mut tasks = Tasks::default();
+    tasks.sync_training(TrainingSlot::Photos, Some(TrainingTaskState::Running));
+    let first = tasks.photos_training.unwrap();
+    assert_eq!(tasks.queue.get(first).unwrap().state(), &State::Running);
+
+    tasks.sync_training(TrainingSlot::Photos, Some(TrainingTaskState::Stopped));
+    assert_eq!(tasks.queue.get(first).unwrap().state(), &State::Stopped);
+
+    tasks.sync_training(TrainingSlot::Photos, Some(TrainingTaskState::Running));
+    let second = tasks.photos_training.unwrap();
+    assert_ne!(first, second);
+    assert_eq!(tasks.queue.get(second).unwrap().state(), &State::Running);
 }

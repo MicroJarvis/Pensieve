@@ -528,6 +528,11 @@ entries![
     ),
     ("training.step", "步数", "Step"),
     ("training.loss", "损失", "Loss"),
+    (
+        "training.loss_missing",
+        "损失缺测 / N/A",
+        "Loss missing / N/A"
+    ),
     ("training.elapsed", "耗时", "Elapsed"),
     (
         "training.no_metrics",
@@ -539,6 +544,21 @@ entries![
         "evaluation.metric_missing",
         "{metric} 缺测 / N/A · {reason}",
         "{metric} missing / N/A · {reason}"
+    ),
+    (
+        "evaluation.view_step",
+        "视角 {view} · 第 {step} 步",
+        "View {view} · step {step}"
+    ),
+    (
+        "evaluation.view_metric_missing",
+        "{view_step} · {metric} 缺测 / N/A · {reason}",
+        "{view_step} · {metric} missing / N/A · {reason}"
+    ),
+    (
+        "evaluation.metric_not_reported",
+        "{view_step} · {metric} 缺测 / N/A · 未返回指标",
+        "{view_step} · {metric} missing / N/A · metric not reported"
     ),
     (
         "evaluation.failed",

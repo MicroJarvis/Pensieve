@@ -148,6 +148,17 @@ fn input(e: impl std::fmt::Display) -> Error {
     Error::Input(e.to_string())
 }
 
+fn optional_original(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "tif" | "tiff"
+            )
+        })
+}
+
 fn fingerprint(root: &Path, source: Source, copy: Option<&Path>) -> Result<String, Error> {
     let names = match source {
         Source::ReviewedFrontend => V1,
@@ -158,17 +169,32 @@ fn fingerprint(root: &Path, source: Source, copy: Option<&Path>) -> Result<Strin
     let mut hash = Sha256::new();
     for name in names {
         let path = root.join(name);
-        if !path.canonicalize().map_err(input)?.starts_with(root)
-            || !path.symlink_metadata().map_err(input)?.is_file()
-        {
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => Some(metadata),
+            Ok(_) => return Err(Error::Input(name.to_string())),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && optional_original(&path) =>
+            {
+                None
+            }
+            Err(error) => return Err(input(error)),
+        };
+        if metadata.is_some() && !path.canonicalize().map_err(input)?.starts_with(root) {
             return Err(Error::Input(name.to_string()));
         }
         let mut data = Vec::new();
-        fs::File::open(&path)
-            .map_err(input)?
-            .take(65537)
-            .read_to_end(&mut data)
-            .map_err(input)?;
+        if metadata.is_some() {
+            fs::File::open(&path)
+                .map_err(input)?
+                .take(65537)
+                .read_to_end(&mut data)
+                .map_err(input)?;
+        }
+        if metadata.is_none() {
+            hash.update(name.as_bytes());
+            hash.update(b"<missing-original>");
+            continue;
+        }
         if data.len() > 65536 {
             return Err(Error::Unreviewed);
         }
@@ -189,9 +215,15 @@ fn job_digest(root: &Path, model: &Reconstruction) -> Result<String, Error> {
     let mut hash = Sha256::new();
     hash.update(model.to_json().map_err(input)?);
     for image in &model.manifest().images {
-        hash.update(Sha256::digest(
-            fs::read(root.join(&image.original.path)).map_err(input)?,
-        ));
+        let path = root.join(&image.original.path);
+        hash.update(image.original.path.as_bytes());
+        match fs::read(path) {
+            Ok(data) => hash.update(Sha256::digest(data)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                hash.update(b"<missing-original>")
+            }
+            Err(error) => return Err(input(error)),
+        }
     }
     Ok(format!("{:x}", hash.finalize()))
 }

@@ -1,6 +1,6 @@
 //! Photo jobs share the application pipeline. The worker owns all GPU work
 //! until its final immutable asset is ready for the scene manager.
-use super::{AssetId, Handles, Studio, egui, egui_wgpu};
+use super::{AssetId, Handles, Studio, egui, egui_wgpu, shell::TrainingTaskState};
 use pensieve_application::{
     offline_eval::MetricResult,
     pipeline::{
@@ -10,7 +10,7 @@ use pensieve_application::{
     },
 };
 use pensieve_core::Cancellation;
-use pensieve_ui::training::TrainingImage;
+use pensieve_ui::training::{TelemetryCurve, TrainingImage, telemetry_curve};
 use pensieve_viewport::{
     NativeImage, Navigation,
     live::{Completed, Latest, Telemetry},
@@ -88,6 +88,7 @@ struct Mailbox {
     control: Control,
     camera: Navigation,
     frames: Option<Latest<Image>>,
+    curve: TelemetryCurve,
     inspection: Option<InspectionSummary>,
     inspection_confirmed: bool,
 }
@@ -144,7 +145,9 @@ impl Observer for Preview {
             .finish(request, Ok(slot));
         Ok(())
     }
-    fn step(&mut self, _: Telemetry) {}
+    fn step(&mut self, sample: Telemetry) {
+        self.shared.lock().unwrap().curve.push(sample);
+    }
 
     fn confirm_inspection(&mut self, summary: &InspectionSummary) -> bool {
         {
@@ -189,6 +192,7 @@ impl Worker {
             control: Control::Run,
             camera: Default::default(),
             frames: None,
+            curve: TelemetryCurve::default(),
             inspection: None,
             inspection_confirmed: false,
         }));
@@ -223,7 +227,10 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
-            self.cancel.cancel();
+            let stopping = self.shared.lock().unwrap().control == Control::Stop;
+            if !stopping {
+                self.cancel.cancel();
+            }
             thread.thread().unpark();
             let _ = thread.join();
         }
@@ -243,6 +250,7 @@ pub(super) struct Workspace {
     cancel_file: Option<PathBuf>,
     error: Option<String>,
     worker: Option<Worker>,
+    last_status: Option<pensieve_application::pipeline::Status>,
     shown: Option<Completed<Image>>,
     preflight_cache: Option<PhotoScan>,
     hide_requested: bool,
@@ -272,6 +280,7 @@ impl Default for Workspace {
             cancel_file: None,
             error: None,
             worker: None,
+            last_status: None,
             shown: None,
             preflight_cache: None,
             hide_requested: false,
@@ -287,6 +296,28 @@ impl Workspace {
                 .thread
                 .as_ref()
                 .is_some_and(|thread| !thread.is_finished())
+        })
+    }
+
+    pub(super) fn task_state(&self) -> Option<TrainingTaskState> {
+        if let Some(worker) = &self.worker {
+            let mailbox = worker.shared.lock().unwrap();
+            if worker.cancel.is_cancelled() {
+                return Some(TrainingTaskState::Cancelled);
+            }
+            return Some(match mailbox.control {
+                Control::Pause => TrainingTaskState::Paused,
+                Control::Stop => TrainingTaskState::Stopped,
+                Control::Run => TrainingTaskState::Running,
+            });
+        }
+        self.last_status.map(|status| match status {
+            pensieve_application::pipeline::Status::Succeeded => TrainingTaskState::Succeeded,
+            pensieve_application::pipeline::Status::Stopped => TrainingTaskState::Stopped,
+            pensieve_application::pipeline::Status::Cancelled => TrainingTaskState::Cancelled,
+            pensieve_application::pipeline::Status::Failed => {
+                TrainingTaskState::Failed("photo training failed".into())
+            }
         })
     }
 
@@ -533,6 +564,7 @@ impl Workspace {
                 .unwrap()
                 .join()
                 .unwrap_or_else(|_| Report::failed("training worker terminated".into()));
+            self.last_status = Some(report.status);
             self.worker = None;
             self.shown = None;
             ui.ctx().request_repaint();
@@ -662,7 +694,7 @@ impl Workspace {
                 .button(pensieve_ui::i18n::text("photos.stop_close", language).unwrap())
                 .clicked()
             {
-                worker.cancel.cancel();
+                mailbox.control = Control::Stop;
                 if let Some(thread) = &worker.thread {
                     thread.thread().unpark();
                 }
@@ -680,10 +712,30 @@ impl Workspace {
             }
             let sample = frame.request.sample();
             ui.horizontal_wrapped(|ui| {
-                ui.monospace(format!("Step {}", sample.step));
-                ui.monospace(format!("Loss {:.6}", sample.loss.unwrap()));
-                ui.monospace(format!("Elapsed {:.2} s", sample.elapsed.as_secs_f64()));
+                ui.monospace(format!(
+                    "{} {}",
+                    pensieve_ui::i18n::text("training.step", language).unwrap_or("Step"),
+                    sample.step
+                ));
+                if let Some(loss) = sample.loss {
+                    ui.monospace(format!(
+                        "{} {:.6}",
+                        pensieve_ui::i18n::text("training.loss", language).unwrap_or("Loss"),
+                        loss
+                    ));
+                } else {
+                    ui.weak(
+                        pensieve_ui::i18n::text("training.loss_missing", language)
+                            .unwrap_or("Loss missing / N/A"),
+                    );
+                }
+                ui.monospace(format!(
+                    "{} {:.2} s",
+                    pensieve_ui::i18n::text("training.elapsed", language).unwrap_or("Elapsed"),
+                    sample.elapsed.as_secs_f64()
+                ));
             });
+            telemetry_curve(ui, &mut mailbox.curve, language);
             let area = ui.available_rect_before_wrap();
             if area.is_positive() {
                 let size = egui::vec2(SIZE[0] as f32, SIZE[1] as f32);
@@ -868,6 +920,7 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
                 .unwrap(),
             );
             let mut evaluation_failed = false;
+            let has_view_metrics = !summary.per_view.is_empty();
             for (name, metric) in &summary.metrics {
                 match metric {
                     MetricResult::Available { value } => {
@@ -875,38 +928,63 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
                     }
                     MetricResult::Unavailable { reason } => {
                         evaluation_failed = true;
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            pensieve_ui::i18n::format(
-                                "evaluation.metric_missing",
-                                studio.preferences.language,
-                                &[("metric", name), ("reason", reason)],
-                            )
-                            .unwrap(),
-                        );
+                        if !has_view_metrics {
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                pensieve_ui::i18n::format(
+                                    "evaluation.metric_missing",
+                                    studio.preferences.language,
+                                    &[("metric", name), ("reason", reason)],
+                                )
+                                .unwrap(),
+                            );
+                        }
                     }
                 }
             }
             for view in &summary.per_view {
-                let prefix = format!("view {} @ step {}", view.id, view.step);
+                let view_step = pensieve_ui::i18n::format(
+                    "evaluation.view_step",
+                    studio.preferences.language,
+                    &[
+                        ("view", &view.id.to_string()),
+                        ("step", &view.step.to_string()),
+                    ],
+                )
+                .unwrap();
                 if let Some(metric) = &view.psnr {
                     match metric {
                         MetricResult::Available { value } => {
-                            ui.monospace(format!("{prefix} PSNR {:.4}", value.as_f64()));
+                            ui.monospace(format!("{view_step} · PSNR {:.4}", value.as_f64()));
                         }
                         MetricResult::Unavailable { reason } => {
                             evaluation_failed = true;
                             ui.colored_label(
                                 ui.visuals().error_fg_color,
                                 pensieve_ui::i18n::format(
-                                    "evaluation.metric_missing",
+                                    "evaluation.view_metric_missing",
                                     studio.preferences.language,
-                                    &[("metric", "PSNR"), ("reason", reason)],
+                                    &[
+                                        ("view_step", &view_step),
+                                        ("metric", "PSNR"),
+                                        ("reason", reason),
+                                    ],
                                 )
                                 .unwrap(),
                             );
                         }
                     }
+                } else {
+                    evaluation_failed = true;
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        pensieve_ui::i18n::format(
+                            "evaluation.metric_not_reported",
+                            studio.preferences.language,
+                            &[("view_step", &view_step), ("metric", "PSNR")],
+                        )
+                        .unwrap(),
+                    );
                 }
             }
             if evaluation_failed {

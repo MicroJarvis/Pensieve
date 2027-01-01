@@ -1,9 +1,8 @@
 //! Studio's local reconstruction inspection panel.
 use egui::{Color32, Pos2, Rect, TextureHandle, Ui, pos2, vec2};
 use pensieve_application::handoff::{Frontend, Inspection, Purpose, Source, Wizard};
-use pensieve_viewport::inspection::{
-    INSPECTION_SAMPLE_LIMIT, ORIGINAL_PREVIEW_FRACTION, WARNING_PX, sample_indices,
-};
+use pensieve_brush::{INSPECTION_SAMPLE_LIMIT, sample_indices};
+use pensieve_viewport::inspection::{ORIGINAL_PREVIEW_FRACTION, WARNING_PX};
 use std::time::Duration;
 
 fn bilingual(key: &str) -> String {
@@ -35,6 +34,12 @@ pub struct ReconstructionPanel {
     message: String,
 }
 
+pub fn inspection_panel_widths(available_width: f32) -> [f32; 2] {
+    let width = available_width.max(1.);
+    let overview = width * ORIGINAL_PREVIEW_FRACTION;
+    [width - overview, overview]
+}
+
 impl Default for ReconstructionPanel {
     fn default() -> Self {
         Self {
@@ -49,6 +54,18 @@ impl Default for ReconstructionPanel {
 }
 
 impl ReconstructionPanel {
+    pub fn set_source(&mut self, source: Source) {
+        if self.source != source {
+            self.source = source;
+            self.reset();
+        }
+    }
+
+    pub fn set_path(&mut self, path: impl Into<String>) {
+        self.path = path.into();
+        self.reset();
+    }
+
     fn reset(&mut self) {
         self.wizard.reset();
         self.selected = 0;
@@ -296,80 +313,98 @@ fn draw(
         ],
         language,
     ));
-    let width = ui.available_width().clamp(1., 600.);
+    let [preview_width, overview_width] = inspection_panel_widths(ui.available_width());
     let size = vec2(c.width as f32, c.height as f32);
-    if data.original_available(index) {
-        let image = texture.get_or_insert_with(|| {
-            let rgb =
-                egui::ColorImage::from_rgb([c.width as usize, c.height as usize], data.rgb(index));
-            ui.ctx()
-                .load_texture("raw photo", rgb, egui::TextureOptions::NEAREST)
-        });
-        let scale = (width / size.x)
-            .min(300. / size.y)
-            .min(ORIGINAL_PREVIEW_FRACTION);
-        let rect = ui.image((image.id(), size * scale)).rect;
-        let painter = ui.painter().with_clip_rect(rect);
-        let pixel = |p: [f64; 2]| rect.min + vec2(p[0] as f32, p[1] as f32) * scale;
-        for track in &view.tracks {
-            let a = pixel(track.observed);
-            let color = if track.warning() {
-                Color32::LIGHT_RED
-            } else {
-                Color32::LIGHT_GREEN
-            };
-            if let Ok(p) = track.projected {
-                let b = pixel(p);
-                painter.line_segment([a, b], (2., color));
-                painter.circle_filled(b, 3., color);
-            }
-            painter.circle_stroke(a, 5., (1.5, Color32::WHITE));
-        }
-    } else {
-        let warning = if ui.visuals().dark_mode {
-            Color32::LIGHT_RED
-        } else {
-            Color32::from_rgb(155, 32, 32)
-        };
-        ui.colored_label(warning, text("inspection.original_missing", language));
-    }
-    ui.label(formatted(
-        "inspection.legend",
-        &[("pixels", WARNING_PX.to_string())],
-        language,
-    ));
-    let warning = if ui.visuals().dark_mode {
-        Color32::LIGHT_RED
-    } else {
-        Color32::from_rgb(155, 32, 32)
-    };
-    if view.tracks.is_empty() {
-        ui.colored_label(warning, text("inspection.no_tracks", language));
-    }
-    for track in &view.tracks {
-        let error = match track.projected {
-            Ok(_) => format!("{:.4} px", track.residual().unwrap()),
-            Err(e) => e.to_string(),
-        };
-        let label = formatted(
-            "inspection.point",
-            &[
-                ("point", track.point.to_string()),
-                ("keypoint", track.keypoint.to_string()),
-                ("error", error),
-            ],
-            language,
+    let panel_height = ui.available_height().max(180.);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            vec2(preview_width, panel_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                if data.original_available(index) {
+                    let image = texture.get_or_insert_with(|| {
+                        let rgb = egui::ColorImage::from_rgb(
+                            [c.width as usize, c.height as usize],
+                            data.rgb(index),
+                        );
+                        ui.ctx()
+                            .load_texture("raw photo", rgb, egui::TextureOptions::NEAREST)
+                    });
+                    let scale = (ui.available_width() / size.x).min(300. / size.y);
+                    let rect = ui.image((image.id(), size * scale)).rect;
+                    let painter = ui.painter().with_clip_rect(rect);
+                    let pixel = |p: [f64; 2]| rect.min + vec2(p[0] as f32, p[1] as f32) * scale;
+                    for track in &view.tracks {
+                        let a = pixel(track.observed);
+                        let color = if track.warning() {
+                            Color32::LIGHT_RED
+                        } else {
+                            Color32::LIGHT_GREEN
+                        };
+                        if let Ok(p) = track.projected {
+                            let b = pixel(p);
+                            painter.line_segment([a, b], (2., color));
+                            painter.circle_filled(b, 3., color);
+                        }
+                        painter.circle_stroke(a, 5., (1.5, Color32::WHITE));
+                    }
+                } else {
+                    let warning = if ui.visuals().dark_mode {
+                        Color32::LIGHT_RED
+                    } else {
+                        Color32::from_rgb(155, 32, 32)
+                    };
+                    ui.colored_label(warning, text("inspection.original_missing", language));
+                }
+                ui.label(formatted(
+                    "inspection.legend",
+                    &[("pixels", WARNING_PX.to_string())],
+                    language,
+                ));
+                let warning = if ui.visuals().dark_mode {
+                    Color32::LIGHT_RED
+                } else {
+                    Color32::from_rgb(155, 32, 32)
+                };
+                if view.tracks.is_empty() {
+                    ui.colored_label(warning, text("inspection.no_tracks", language));
+                }
+                for track in &view.tracks {
+                    let error = match track.projected {
+                        Ok(_) => format!("{:.4} px", track.residual().unwrap()),
+                        Err(e) => e.to_string(),
+                    };
+                    let label = formatted(
+                        "inspection.point",
+                        &[
+                            ("point", track.point.to_string()),
+                            ("keypoint", track.keypoint.to_string()),
+                            ("error", error),
+                        ],
+                        language,
+                    );
+                    if track.warning() {
+                        ui.colored_label(warning, label);
+                    } else {
+                        ui.label(label);
+                    }
+                }
+            },
         );
-        if track.warning() {
-            ui.colored_label(warning, label);
-        } else {
-            ui.label(label);
-        }
-    }
-    ui.label(text("inspection.axes", language));
-    egui::ScrollArea::horizontal().show(ui, |ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(width.max(160.), 130.), egui::Sense::hover());
-        overview(ui, rect, data, index);
+        ui.allocate_ui_with_layout(
+            vec2(overview_width, panel_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.label(text("inspection.axes", language));
+                egui::ScrollArea::horizontal().show(ui, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width().max(160.), 130.),
+                        egui::Sense::hover(),
+                    );
+                    overview(ui, rect, data, index);
+                });
+            },
+        );
     });
 }
 
@@ -449,17 +484,16 @@ fn overview(ui: &Ui, rect: Rect, data: &Inspection, selected: usize) {
     let (left, right) = labels.split_at_mut(mid);
     for (side, group) in [(-1., left), (1., right)] {
         group.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
-        let mut top = rect.top() + 12.;
-        let mut bottom = rect.bottom() - 12. - 18. * group.len().saturating_sub(1) as f32;
-        for (center, view) in group {
+        let positions = label_positions(
+            rect,
+            &group.iter().map(|(center, _)| center.y).collect::<Vec<_>>(),
+        );
+        for ((center, view), y) in group.iter().zip(positions) {
             let color = if view.warning() {
                 Color32::LIGHT_RED
             } else {
                 Color32::LIGHT_BLUE
             };
-            let y = center.y.clamp(top, bottom);
-            top = y + 18.;
-            bottom += 18.;
             let x = rect.center().x + side * 56.;
             let label = painter.text(
                 pos2(x, y),
@@ -472,6 +506,26 @@ fn overview(ui: &Ui, rect: Rect, data: &Inspection, selected: usize) {
             painter.line_segment([*center, end], (1., color));
         }
     }
+}
+
+fn label_positions(rect: Rect, centers: &[f32]) -> Vec<f32> {
+    let top = rect.top() + 12.;
+    let bottom = (rect.bottom() - 12.).max(top);
+    let spacing = if centers.len() > 1 {
+        (bottom - top) / (centers.len() - 1) as f32
+    } else {
+        0.
+    };
+    centers
+        .iter()
+        .enumerate()
+        .map(|(index, center)| {
+            center
+                .clamp(top, bottom)
+                .max(top + spacing * index as f32)
+                .min(bottom)
+        })
+        .collect()
 }
 
 #[cfg(test)]

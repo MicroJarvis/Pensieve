@@ -1,6 +1,6 @@
 //! Studio's asynchronous training attachment. One worker runs GPU operations
 //! serially. UI events only touch the mailbox, never wait on a training step.
-use super::{BrushViewer, Gpu, Handles, egui, egui_wgpu};
+use super::{BrushViewer, Gpu, Handles, egui, egui_wgpu, shell::TrainingTaskState};
 use pensieve_application::{
     RunState, SessionError, StepOutcome, TrainingConfig, TrainingFailure, TrainingSession,
     scheduling::{Priority, ScheduledWork, TrainingScheduler, Work},
@@ -375,6 +375,23 @@ impl Workspace {
                 .thread
                 .as_ref()
                 .is_some_and(|thread| !thread.is_finished())
+        })
+    }
+
+    pub(super) fn task_state(&self) -> Option<TrainingTaskState> {
+        let worker = self.worker.as_ref()?;
+        let run = worker.shared.lock().unwrap();
+        Some(match run.state() {
+            RunState::Paused => TrainingTaskState::Paused,
+            RunState::Stopped => TrainingTaskState::Stopped,
+            RunState::Cancelled => TrainingTaskState::Cancelled,
+            RunState::Failed => TrainingTaskState::Failed(
+                run.error
+                    .clone()
+                    .unwrap_or_else(|| "training failed".into()),
+            ),
+            RunState::Completed => TrainingTaskState::Succeeded,
+            RunState::Configured | RunState::Running => TrainingTaskState::Running,
         })
     }
 

@@ -1,6 +1,6 @@
 //! The scoped desktop and the diagnostic inspector share one Studio and
 //! draw_view. A mode change never reopens an asset or rebuilds a Viewer.
-use super::{Studio, egui, egui_wgpu, photos};
+use super::{Studio, egui, egui_wgpu, photos, training};
 use super::{export, telemetry::TelemetryReadout};
 use egui::{Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui, vec2};
 use pensieve_application::export::{DestinationIdentity, Failure};
@@ -21,6 +21,7 @@ use std::{collections::BTreeSet, time::Duration};
 
 #[path = "jobs.rs"]
 mod jobs;
+pub(super) use jobs::{TrainingSlot, TrainingTaskState};
 
 #[cfg(all(test, target_os = "macos"))]
 #[path = "shell/tests.rs"]
@@ -2466,6 +2467,17 @@ impl Studio {
         let narrow = width < 960.;
         self.retain_live_selections();
         self.job_frame(ui);
+        let photos_task = self.photos.as_ref().and_then(photos::Workspace::task_state);
+        let training_task = self
+            .training
+            .as_ref()
+            .and_then(training::Workspace::task_state);
+        self.shell
+            .jobs
+            .sync_training(TrainingSlot::Photos, photos_task);
+        self.shell
+            .jobs
+            .sync_training(TrainingSlot::Workspace, training_task);
         if self.preferences.language != initial.language {
             self.set_language(ui.ctx(), self.preferences.language);
         }

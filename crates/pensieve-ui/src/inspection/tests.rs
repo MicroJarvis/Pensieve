@@ -268,3 +268,14 @@ fn check_drawing(output: &FullOutput) {
         "paint sparse={white:?} cameras={cameras:?} arrows={arrows:?} ring={ring:?} residual={red:?}"
     );
 }
+
+#[test]
+fn dense_camera_labels_stay_in_bounds_without_reversed_clamp() {
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(220., 130.));
+    let centers = (0..600).map(|index| index as f32).collect::<Vec<_>>();
+    let positions = label_positions(rect, &centers);
+    assert_eq!(positions.len(), centers.len());
+    assert!(positions.iter().all(|position| {
+        position.is_finite() && *position >= rect.top() + 12. && *position <= rect.bottom() - 12.
+    }));
+}
