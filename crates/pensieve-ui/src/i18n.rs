@@ -298,6 +298,31 @@ entries![
     ("photos.stop", "停止", "Stop"),
     ("photos.cancel", "取消", "Cancel"),
     ("photos.cancelling", "正在取消…", "Cancelling…"),
+    (
+        "photos.locked_edit_ready",
+        "快照已锁定 · 只读编辑视图已就绪",
+        "Snapshot locked · read-only edit view ready"
+    ),
+    (
+        "photos.locked_edit_inspect",
+        "只读检查框选",
+        "Inspect selection read-only"
+    ),
+    (
+        "photos.locked_edit_inspect_disabled",
+        "锁定照片快照仅支持只读检查",
+        "Locked photo snapshots only support read-only inspection"
+    ),
+    (
+        "photos.locked_edit_step",
+        "有效步 {step}",
+        "Effective step {step}"
+    ),
+    (
+        "photos.locked_edit_points",
+        "点数 {count}",
+        "Points {count}"
+    ),
     ("photos.stage.config", "配置", "Config"),
     ("photos.stage.extracting", "抽取帧", "Extracting frames"),
     ("photos.stage.preparing", "准备中", "Preparing"),
@@ -742,13 +767,34 @@ entries![
     ),
     ("asset.instantiate", "实例化", "Instantiate"),
     ("asset.replace", "替换选中", "Replace selected"),
+    (
+        "asset.replace_confirm_title",
+        "确认替换资产",
+        "Confirm asset replacement"
+    ),
+    (
+        "asset.replace_confirm_body",
+        "替换将保留兼容的全局修改器，清理不兼容局部修改器和旧选区，且不会迁移旧 StablePointId。是否继续？",
+        "Replacement keeps compatible global modifiers, clears incompatible local modifiers and old selections, and never migrates old StablePointId values. Continue?"
+    ),
+    ("asset.replace_confirm_accept", "确认替换", "Replace"),
     ("asset.reimport", "重导入", "Reimport"),
     ("asset.reload", "重载至 GPU", "Reload to GPU"),
     ("asset.lineage", "血缘", "Lineage"),
     (
         "asset.lineage_hint",
-        "血缘树将在 G6 开放",
-        "The lineage tree will be available in G6."
+        "查看此版本的直接来源资产与版本血缘",
+        "Inspect the direct source assets and version lineage for this version."
+    ),
+    (
+        "asset.replace_cleared",
+        "替换完成：保留 {modifiers} 个全局修改器，清理 {cleared} 个局部修改器和 {selection} 个旧选区。新拓扑未迁移 StablePointId。",
+        "Replacement complete: kept {modifiers} global modifiers and cleared {cleared} local modifiers plus {selection} old selections. StablePointId values were not migrated to the new topology."
+    ),
+    (
+        "asset.lineage_sources",
+        "来源版本：{sources}",
+        "Source versions: {sources}"
     ),
     (
         "asset.metadata_hint",

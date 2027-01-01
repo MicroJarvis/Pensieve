@@ -81,6 +81,10 @@ pub struct AssetCard {
     pub instances: usize,
     pub state: AssetState,
     pub parent: Option<PointVersion>,
+    /// Direct immutable source versions. Merge cards retain every distinct
+    /// input version so the asset panel can inspect provenance without
+    /// resolving or retaining source payloads.
+    pub sources: Vec<PointVersion>,
     pub source: Option<PathBuf>,
 }
 
@@ -130,6 +134,10 @@ impl Viewer {
                     instances,
                     state,
                     parent: record.parent_version,
+                    sources: match &record.origin {
+                        Origin::Merge { sources } => sources.clone(),
+                        _ => record.parent_version.into_iter().collect(),
+                    },
                     source: match &record.origin {
                         Origin::Reimport(path) => Some(path.clone()),
                         _ => None,
@@ -174,6 +182,20 @@ impl Viewer {
 
     pub fn versions(&self) -> &BTreeMap<AssetId, Version> {
         &self.versions
+    }
+
+    /// Read-only direct provenance for an in-memory version. The returned
+    /// values are metadata only and do not acquire a host or device lease.
+    pub fn asset_lineage(&self, version: PointVersion) -> Result<Vec<PointVersion>, AssetError> {
+        let record = self
+            .versions
+            .get(&version.asset)
+            .filter(|record| record.version == version)
+            .ok_or(AssetError::Missing(version.asset))?;
+        Ok(match &record.origin {
+            Origin::Merge { sources } => sources.clone(),
+            _ => record.parent_version.into_iter().collect(),
+        })
     }
 
     pub(super) fn advance(&self) -> Result<u64, AssetError> {

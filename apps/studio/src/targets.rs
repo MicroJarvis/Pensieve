@@ -19,6 +19,13 @@ impl Targets {
         self.active
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_selected_for_tests(&mut self, nodes: impl IntoIterator<Item = SceneNodeId>) {
+        self.selected = nodes.into_iter().collect();
+        self.active = self.selected.iter().next_back().copied();
+        self.anchor = self.selected.iter().next().copied();
+    }
+
     pub(crate) fn adopt_viewer_selection(&mut self, viewer: &Viewer) {
         if let Some(id) = viewer.selected() {
             self.selected.clear();

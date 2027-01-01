@@ -7,9 +7,13 @@ use crate::{
     scheduling::{Priority, QueueState, ScheduledWork, TrainingScheduler, Work},
 };
 use pensieve_core::Cancellation;
+use pensieve_engine::checkpoint::Snapshot as PhotoSnapshot;
 use pensieve_engine::editing::{Optimized, RowError, TrainingRows};
 use pensieve_gpu::{AssetPin, Holder, HostPoints};
-use pensieve_scene::{AssetPoints, PointError, PointRef, PointVersion};
+use pensieve_scene::{
+    AssetPoints, EditMasks, PointAttributes, PointError, PointRef, PointSnapshot, PointVersion,
+    StablePointId,
+};
 use sha2::{Digest, Sha256};
 
 pub use super::command::{
@@ -750,6 +754,59 @@ impl EditScheduler<(), (), ()> {
         session.completed_steps = step;
         session.worker_revision = Some(ModelRevision(generation));
         Ok(view)
+    }
+
+    /// Bind a read-only photo editing view to a fully validated lock snapshot.
+    /// The contract verifies point IDs, the issued-ID watermark, optimizer
+    /// count and sampler cursor before any editor state is exposed. Resume
+    /// still belongs to the owning photo step boundary, which retains the
+    /// exact Adam planes and sampling contract.
+    pub fn checkpoint_view_from_photo_snapshot(
+        config: TrainingConfig,
+        snapshot: &PhotoSnapshot,
+        source: Option<std::sync::Weak<HostPoints>>,
+    ) -> Result<Self, EditError> {
+        snapshot
+            .manifest
+            .contract
+            .validate(snapshot)
+            .map_err(|_| EditError::SnapshotChanged)?;
+        let manifest = &snapshot.manifest;
+        let ids = manifest
+            .ids
+            .iter()
+            .copied()
+            .map(StablePointId)
+            .collect::<Vec<_>>();
+        let masks = EditMasks::new(ids.len()).map_err(|_| EditError::SnapshotChanged)?;
+        let point_snapshot = PointSnapshot {
+            version: PointVersion {
+                asset: pensieve_scene::AssetId(manifest.contract.binding.asset),
+                topology: manifest.topology,
+                data: manifest.data,
+            },
+            last_issued: manifest.last_issued,
+            parents: vec![None; ids.len()],
+            attributes: vec![PointAttributes::default(); ids.len()],
+            masks,
+            parameters: snapshot.model.clone(),
+            ids,
+        };
+        let points =
+            AssetPoints::restore(point_snapshot).map_err(|_| EditError::SnapshotChanged)?;
+        let version = points.version();
+        let restored_ids = (0..snapshot.model.len())
+            .map(|row| points.point_at(version, row).map(|point| point.id.0))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| EditError::SnapshotChanged)?;
+        if version.topology != manifest.topology
+            || version.data != manifest.data
+            || points.last_issued() != manifest.last_issued
+            || restored_ids != manifest.ids
+        {
+            return Err(EditError::SnapshotChanged);
+        }
+        Self::checkpoint_view(config, points, manifest.step, source)
     }
 }
 

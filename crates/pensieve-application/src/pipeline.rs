@@ -13,7 +13,11 @@ use crate::{
 pub use config::{BatchConfig, JobConfig, read_config};
 use pensieve_brush::{BrushViewer, PhotoTrainer, SplatFields};
 use pensieve_core::Cancellation;
-use pensieve_engine::ModelRevision;
+use pensieve_engine::{
+    ModelRevision,
+    checkpoint::{Binding, Rejection, Snapshot},
+    retrain::Schedule,
+};
 use pensieve_gpu::{Gpu, Source};
 use pensieve_io::sog::{self, SogWriteOptions};
 use pensieve_scene::{AssetId, PointVersion};
@@ -22,6 +26,7 @@ use pensieve_viewport::{
     live::{self, PreviewPolicy, PreviewQuality, Telemetry},
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 pub use solver::{LocalSolver, MAX_PHOTOS, MIN_PHOTOS, Solver, loopmap_preflight, stage_photos};
 use std::{
     fs,
@@ -35,6 +40,117 @@ pub use video::{
 };
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Build a self-contained real-image fixture for release Metal integration
+/// probes. The returned directory owns the PNGs for the lifetime of the views.
+/// This helper uses the same validated reconstruction and `View` path as the
+/// photo pipeline, so callers exercise decoding, camera projection and Adam
+/// updates instead of a synthetic view stub.
+#[doc(hidden)]
+pub fn metal_photo_fixture(
+    side: u32,
+) -> Result<
+    (
+        tempfile::TempDir,
+        pensieve_engine::PackedGaussians,
+        Vec<pensieve_io::dataset::View>,
+        Binding,
+    ),
+    Error,
+> {
+    use image::{GrayImage, Luma, Rgb, RgbImage};
+    use pensieve_reconstruction::{
+        Calibration, Camera as Sensor, CameraId, Frame, Image, ImageId, Manifest, Raster,
+        Reconstruction, Scale, ScalePolicy, Source as ReconstructionSource, VERSION, WorldFrame,
+        WorldToCamera,
+    };
+    use pensieve_scene::camera::ClipPlanes;
+
+    if !(8..=128).contains(&side) {
+        return Err("photo fixture side out of range".into());
+    }
+    let dir = tempfile::tempdir()?;
+    let mut manifest = Manifest {
+        version: VERSION,
+        source: ReconstructionSource::External("pensieve-synthetic".into()),
+        source_version: "phase2-g6-t11".into(),
+        world_frame: WorldFrame::RightHandedXRightYDownZForward,
+        scale: Scale::Unknown,
+        cameras: vec![Sensor {
+            id: CameraId(7),
+            calibration: Calibration {
+                width: side,
+                height: side,
+                model: "PINHOLE".into(),
+                parameters: vec![29., 31., f64::from(side) / 2., f64::from(side) / 2.],
+            },
+        }],
+        images: vec![],
+        frames: vec![],
+        points: vec![],
+    };
+    for id in [41_u64, 93, 17] {
+        let original = Raster {
+            path: format!("{id}.png"),
+            width: side,
+            height: side,
+        };
+        let mask = Raster {
+            path: format!("m{id}.png"),
+            width: side,
+            height: side,
+        };
+        RgbImage::from_fn(side, side, |x, y| {
+            Rgb([id as u8, (2 * x + y) as u8, (x + y + 9) as u8])
+        })
+        .save(dir.path().join(&original.path))?;
+        GrayImage::from_fn(side, side, |x, y| {
+            Luma([if x + y > side / 4 { 255 } else { 0 }])
+        })
+        .save(dir.path().join(&mask.path))?;
+        manifest.images.push(Image {
+            id: ImageId(id),
+            original,
+            mask: Some(mask),
+            keypoints: vec![],
+        });
+        manifest.frames.push(Frame {
+            image_id: ImageId(id),
+            camera_id: CameraId(7),
+            world_to_camera: WorldToCamera {
+                rotation_wxyz: [1., 0., 0., 0.],
+                translation: [id as f64 / 1024., 0., 0.],
+            },
+        });
+    }
+    let reconstruction = Reconstruction::new(manifest, dir.path(), ScalePolicy::AllowUnknown)
+        .map_err(|e| format!("photo fixture reconstruction: {e:?}"))?;
+    let views = pensieve_io::dataset::synthetic_views(
+        &reconstruction,
+        dir.path(),
+        ClipPlanes::new(0.1, 10.).map_err(|e| format!("photo fixture clip: {e:?}"))?,
+    )
+    .map_err(|e| format!("photo fixture views: {e:?}"))?;
+    let model = pensieve_engine::PackedGaussians::from_parts(
+        4,
+        4,
+        vec![
+            -0.44, -0.37, 2., 1., 0., 0., 0., -1.9, -2.25, -2.05, 0.38, -0.31, 2.17, 1., 0., 0.,
+            0., -1.9, -2.25, -2.05, -0.32, 0.41, 1.89, 1., 0., 0., 0., -1.9, -2.25, -2.05, 0.41,
+            0.36, 2.09, 1., 0., 0., 0., -1.9, -2.25, -2.05,
+        ],
+        [0.45, -0.2, 0.3, 0., 0., 0., 0., 0., 0., 0., 0., 0.].repeat(4),
+        vec![0.5; 4],
+    )
+    .map_err(|e| format!("photo fixture model: {e:?}"))?;
+    let binding = Binding {
+        dataset: Sha256::digest(b"phase2-g6-t11-photo-dataset").into(),
+        run: 239,
+        asset: 1239,
+        lineage: None,
+    };
+    Ok((dir, model, views, binding))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -172,6 +288,14 @@ pub trait Observer {
     fn confirm_inspection(&mut self, _: &InspectionSummary) -> bool {
         false
     }
+    /// A paused photo boundary is exposed only after its immutable snapshot
+    /// has passed the checkpoint contract and the read-only editor bridge has
+    /// accepted the exact model and sampler identity.
+    fn photo_snapshot_locked(&mut self, _: TrainingConfig, _: &Snapshot) -> Result<(), Error> {
+        Ok(())
+    }
+    fn photo_snapshot_budget_recovery(&mut self) {}
+    fn photo_snapshot_resumed(&mut self) {}
 }
 impl Observer for () {}
 
@@ -294,6 +418,7 @@ fn train(
     brush: &BrushViewer,
     data: &solver::Dataset,
     config: TrainingConfig,
+    asset: AssetId,
     job: &mut Job<'_>,
 ) -> Result<(Queue, PhotoTrainer), Error> {
     let mut session = TrainingSession::new(config, ())?;
@@ -301,12 +426,26 @@ fn train(
     let mut trainer = brush.photo_trainer(id, seed(&data.model))?;
     session.start()?;
     let mut queue = Queue::new(session);
+    let (train_views, _) = split_training_validation(&data.views)?;
+    let schedule = Schedule {
+        initial: config.rates,
+        position_end: config.rates.position,
+        steps: config.max_steps,
+    };
+    let binding = Binding {
+        dataset: Sha256::digest(data.digest.as_bytes()).into(),
+        run: id,
+        asset: asset.0,
+        lineage: None,
+    };
+    let mut boundary = trainer
+        .step_boundary(gpu, binding, train_views, schedule)
+        .map_err(|error| format!("photo boundary: {error:?}"))?;
+    let mut locked_snapshot: Option<Snapshot> = None;
     let started = Instant::now();
     let mut rendered: Option<(Telemetry, Navigation, [u32; 2], PreviewQuality)> = None;
     let mut last = None;
     let mut sequence = 0;
-    // The validation slice is held out of every optimizer update.
-    let (train_views, _) = split_training_validation(&data.views)?;
     job.stage(Stage::Training);
     loop {
         if let Err(error) = job.check() {
@@ -328,9 +467,33 @@ fn train(
                 (Control::Pause, RunState::Running) => {
                     queue.session_mut().pause()?;
                     job.stage(Stage::Paused);
+                    match boundary.lock_snapshot() {
+                        Ok(snapshot) => {
+                            job.observer.photo_snapshot_locked(config, &snapshot)?;
+                            locked_snapshot = Some(snapshot);
+                        }
+                        Err(Rejection::Budget) => {
+                            locked_snapshot = None;
+                            job.observer.photo_snapshot_budget_recovery();
+                        }
+                        Err(Rejection::NotReady) => {
+                            // A pause can arrive before the first committed
+                            // optimizer step. Keep the session paused and
+                            // resume the original trainer when requested.
+                            locked_snapshot = None;
+                        }
+                        Err(error) => return Err(format!("photo lock snapshot: {error:?}").into()),
+                    }
                 }
                 (Control::Run, RunState::Paused) => {
+                    if let Some(snapshot) = locked_snapshot.as_ref() {
+                        boundary
+                            .verify_snapshot(snapshot)
+                            .map_err(|error| format!("photo verify snapshot: {error:?}"))?;
+                    }
+                    job.observer.photo_snapshot_resumed();
                     queue.session_mut().resume()?;
+                    locked_snapshot = None;
                     job.stage(Stage::Training);
                 }
                 _ => {}
@@ -344,9 +507,12 @@ fn train(
                 sequence += 1;
                 queue.request_camera(sequence, camera);
                 let work = queue.dispatch_boundary().ok_or("missing camera ticket")?;
+                let trainer = boundary
+                    .preview_trainer()
+                    .map_err(|error| format!("photo preview boundary: {error:?}"))?;
                 let result = job
                     .observer
-                    .preview_with_plan(&trainer, id, camera, sample, plan);
+                    .preview_with_plan(trainer, id, camera, sample, plan);
                 queue.complete(&work, result.is_ok());
                 result?;
                 let effective = job.observer.preview_plan(gpu);
@@ -366,19 +532,28 @@ fn train(
             .ok_or("missing optimizer ticket")?;
         let task = work.training_task().ok_or("wrong training dispatch")?;
         let view = &train_views[(task.step() as usize - 1) % train_views.len()];
-        let result = trainer
-            .step(view, task.config().rates)
-            .and_then(|m| {
-                if m.revision.0 != u64::from(task.step()) || !m.loss.is_finite() {
-                    return Err("invalid step telemetry".into());
-                }
-                Ok(StepOutcome {
-                    revision: Some(m.revision),
-                    loss: Some(m.loss),
-                    visible: Some(m.visible),
-                })
+        let result: Result<StepOutcome, TrainingFailure> = (|| {
+            let sample = boundary
+                .begin_step()
+                .map_err(|error| TrainingFailure::Message(format!("{error:?}")))?;
+            if sample.0 != view.id().0 {
+                return Err(TrainingFailure::Message("photo sampler drift".into()));
+            }
+            let report = boundary
+                .finish_step()
+                .map_err(|error| TrainingFailure::Message(format!("{error:?}")))?;
+            if report.step != task.step() || !report.loss.is_finite() {
+                return Err(TrainingFailure::Message("invalid step telemetry".into()));
+            }
+            boundary
+                .flush()
+                .map_err(|error| TrainingFailure::Message(format!("{error:?}")))?;
+            Ok(StepOutcome {
+                revision: Some(ModelRevision(report.step.into())),
+                loss: Some(report.loss),
+                visible: Some(report.visible),
             })
-            .map_err(|e| TrainingFailure::Message(e.to_string()));
+        })();
         let record = queue.complete_training(&work, task, result)?;
         let sample = Telemetry {
             step: record.step,
@@ -633,7 +808,7 @@ impl Pipeline<'_> {
             );
         }
         let data = data.confirm()?;
-        let (queue, trainer) = train(self.gpu, self.brush, &data, config, job)?;
+        let (queue, trainer) = train(self.gpu, self.brush, &data, config, asset, job)?;
         job.check()?;
         let session = queue.session();
         if session.completed_steps() == 0 {

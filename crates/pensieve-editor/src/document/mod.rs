@@ -14,6 +14,7 @@ pub use pensieve_application::retrain::{Baseline, Lineage};
 use pensieve_gpu::Gpu;
 use pensieve_scene::{
     AssetPoints, EvaluatedScene, MergeMap, PointRef, PointVersion, SceneNodeId, StablePointId,
+    modifiers::ModifierScope,
 };
 pub use scene::{
     Calibration, Instance, Kind, LiveScene, Node, Scene, SceneEditError, SceneOperation,
@@ -169,7 +170,30 @@ impl SceneChange {
             if left.visible != right.visible {
                 visibility_changes += 1;
             }
-            if left.kind != right.kind || left.local != right.local || left.locked != right.locked {
+            if left.local != right.local || left.locked != right.locked {
+                return false;
+            }
+            if matches!(self.operation, SceneOperation::Replace) {
+                match (&left.kind, &right.kind) {
+                    (Kind::Instance(left), Kind::Instance(right)) => {
+                        if left.version == right.version && left != right {
+                            return false;
+                        }
+                        if left.version != right.version
+                            && (!right.selected.is_empty()
+                                || !right.selections.is_empty()
+                                || right
+                                    .modifiers
+                                    .iter()
+                                    .any(|modifier| !matches!(modifier.scope, ModifierScope::All)))
+                        {
+                            return false;
+                        }
+                    }
+                    (left, right) if left != right => return false,
+                    _ => {}
+                }
+            } else if left.kind != right.kind {
                 return false;
             }
         }
@@ -200,6 +224,20 @@ impl SceneChange {
                     && parent_changes <= 1
                     && name_changes == 0
                     && visibility_changes == 0
+            }
+            SceneOperation::Replace => {
+                let changed = before
+                    .iter()
+                    .filter(|(id, left)| {
+                        matches!((&left.kind, &after[id].kind),
+                            (Kind::Instance(left), Kind::Instance(right))
+                                if left.version != right.version)
+                    })
+                    .count();
+                changed > 0
+                    && name_changes == 0
+                    && visibility_changes == 0
+                    && structure_changes == 0
             }
         }
     }
@@ -314,6 +352,17 @@ pub struct References {
     pub history: usize,
 }
 
+/// Result of synchronizing a viewer replacement into the editor document.
+/// Stable point IDs are scoped to a PointVersion, so only modifiers that are
+/// independent of point IDs survive a topology change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplaceReport {
+    pub replaced_nodes: usize,
+    pub preserved_global_modifiers: usize,
+    pub cleared_modifiers: usize,
+    pub cleared_selection: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     root: Scene,
@@ -411,20 +460,79 @@ impl Document {
         scene: Scene,
         points: impl IntoIterator<Item = Arc<AssetPoints>>,
     ) -> Result<()> {
+        self.sync_scene_report(scene, points).map(|_| ())
+    }
+
+    /// Synchronize a viewer scene and report compatibility cleanup explicitly.
+    /// A replacement never remaps old StablePointId values into a new
+    /// topology. Global modifiers are rebuilt against the new source and
+    /// point-scoped modifiers and selections are discarded with a report.
+    pub fn sync_scene_report(
+        &mut self,
+        scene: Scene,
+        points: impl IntoIterator<Item = Arc<AssetPoints>>,
+    ) -> std::result::Result<ReplaceReport, &'static str> {
         let scene = scene
             .canonicalize()
             .map_err(|_| "node identity or parent")?;
+        let mut assets = self.assets.clone();
         for points in points {
-            if !self.assets.0.contains_key(&points.version()) {
-                self.assets.insert(points)?;
+            if !assets.0.contains_key(&points.version()) {
+                assets.insert(points)?;
             }
         }
         if sync_scene_equal(&self.live.scene, &scene) {
-            return Ok(());
+            return Ok(ReplaceReport::default());
         }
 
         let old = self.live.clone();
-        let mut next = LiveScene::build(scene, &self.assets)?;
+        let mut scene = scene;
+        let mut report = ReplaceReport::default();
+        for node in &mut scene.nodes {
+            let Kind::Instance(instance) = &mut node.kind else {
+                continue;
+            };
+            let Some(previous) = old.instance(node.id).ok() else {
+                continue;
+            };
+            if previous.version == instance.version {
+                continue;
+            }
+            report.replaced_nodes += 1;
+            let previous_editor = old.editor(node.id).ok();
+            let points = assets.points(instance.version)?;
+            let snapshot = points
+                .snapshot_at(instance.version)
+                .map_err(|_| "missing replacement snapshot")?;
+            let mut compatible = ModifierEvaluator::from_snapshot(snapshot);
+            let mut kept = Vec::new();
+            if let Some(editor) = previous_editor {
+                for modifier in editor.modifiers.nodes() {
+                    if matches!(modifier.scope, ModifierScope::All)
+                        && compatible.add(modifier.clone()).is_ok()
+                    {
+                        kept.push(modifier.clone());
+                        report.preserved_global_modifiers += 1;
+                    } else {
+                        report.cleared_modifiers += 1;
+                    }
+                }
+                report.cleared_selection += editor.selected.len();
+            }
+            report.cleared_selection += instance.selected.len();
+            report.cleared_selection += instance
+                .selections
+                .values()
+                .map(BTreeSet::len)
+                .sum::<usize>();
+            instance.modifiers = kept;
+            instance.selected.clear();
+            instance.selections.clear();
+            instance.stack_version = compatible.stack_version();
+            instance.enabled =
+                previous_editor.is_none_or(|editor| editor.modifiers.stack_enabled());
+        }
+        let mut next = LiveScene::build(scene.clone(), &assets)?;
         let preserved = next
             .scene
             .nodes
@@ -450,8 +558,44 @@ impl Document {
             next.sync(id)?;
         }
         next.maps = old.maps;
+        let before_nodes = old
+            .scene
+            .nodes
+            .iter()
+            .map(|node| (node.id, node))
+            .collect::<BTreeMap<_, _>>();
+        let after_nodes = scene
+            .nodes
+            .iter()
+            .map(|node| (node.id, node))
+            .collect::<BTreeMap<_, _>>();
+        let operation = before_nodes
+            .iter()
+            .any(|(id, before)| {
+                let Some(after) = after_nodes.get(id) else {
+                    return false;
+                };
+                {
+                    matches!((&before.kind, &after.kind),
+                    (Kind::Instance(before), Kind::Instance(after))
+                        if before.version != after.version)
+                }
+            })
+            .then_some(SceneOperation::Replace);
+        if let Some(operation) = operation {
+            let change = SceneChange {
+                operation,
+                before: old.scene.clone(),
+                after: scene,
+            };
+            if !change.valid() {
+                return Err("scene replacement delta");
+            }
+            self.history.append(Change::Scene(change));
+        }
+        self.assets = assets;
         self.live = next;
-        Ok(())
+        Ok(report)
     }
 
     pub fn can_undo(&self) -> bool {

@@ -45,6 +45,14 @@ fn label(v: PointVersion) -> String {
     format!("#{} v{}.{}", v.asset.0, v.topology, v.data)
 }
 
+fn lineage_label(sources: &[PointVersion]) -> String {
+    sources
+        .iter()
+        .map(|version| label(*version))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn badge(state: AssetState) -> (&'static str, egui::Color32) {
     match state {
         AssetState::InUse => ("asset.in_use", theme::SUCCESS),
@@ -80,11 +88,10 @@ impl AssetPanel {
         if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
             self.pressed = intent;
         }
-        if response.clicked() {
-            if ui.input(|i| i.pointer.primary_pressed() || !i.pointer.primary_released()) {
-                return intent;
-            }
-            return self.pressed.take();
+        if response.clicked()
+            && ui.input(|i| i.pointer.primary_released() && !i.pointer.primary_down())
+        {
+            return self.pressed.take().or(intent);
         }
         None
     }
@@ -100,6 +107,7 @@ impl AssetPanel {
         let (status, color) = badge(card.state);
         let version = card.version;
         let details = label(version);
+        let sources = lineage_label(&card.sources);
         let tr = |key| i18n::text(key, language).unwrap();
         let title = prefixed_highlighted_job(
             ui,
@@ -120,6 +128,11 @@ impl AssetPanel {
             )
             .unwrap(),
         );
+        if !sources.is_empty() {
+            ui.monospace(
+                i18n::format("asset.lineage_sources", language, &[("sources", &sources)]).unwrap(),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 Label::new(prefixed_highlighted_job(
@@ -174,16 +187,13 @@ impl AssetPanel {
             ui.weak(tr("asset.empty"));
             return (true, None);
         }
-        if ui.input(|i| i.pointer.primary_pressed() || i.key_pressed(egui::Key::Escape)) {
-            self.pressed = None;
-        }
         let mut found = false;
         let mut action = None;
         for card in cards {
             let version = card.version;
             let details = label(version);
             let (status, _) = badge(card.state);
-            let lineage = card.parent.map(label).unwrap_or_default();
+            let lineage = lineage_label(&card.sources);
             if !query.trim().is_empty()
                 && ![&card.name, &details, &lineage, tr(status)]
                     .into_iter()
@@ -203,11 +213,11 @@ impl AssetPanel {
                 AssetState::Training => Some("asset.lock"),
                 _ => None,
             });
-            let replace_hint = unavailable.or(match target {
+            let replace_hint = match target {
                 None => Some("asset.need_instance"),
                 Some(t) if t.expected == version => Some("asset.same"),
-                _ => None,
-            });
+                Some(_) => unavailable,
+            };
             let card_id = (version.asset.0, version.topology, version.data);
             let frame = Frame::new()
                 .inner_margin(7)
@@ -274,8 +284,22 @@ impl AssetPanel {
                                 {
                                     action = Some(a);
                                 }
-                                ui.add_enabled(false, Button::new(tr("asset.lineage")))
-                                    .on_disabled_hover_text(tr("asset.lineage_hint"));
+                                let lineage = ui.add_enabled(
+                                    !card.sources.is_empty(),
+                                    Button::new(tr("asset.lineage")),
+                                );
+                                if !card.sources.is_empty() {
+                                    let keyboard_activate = lineage.has_focus()
+                                        && ui.input(|input| {
+                                            input.key_pressed(egui::Key::Enter)
+                                                || input.key_pressed(egui::Key::Space)
+                                        });
+                                    if lineage.clicked() || keyboard_activate {
+                                        self.browsing = Some(version);
+                                    }
+                                } else {
+                                    lineage.on_disabled_hover_text(tr("asset.lineage_hint"));
+                                }
                             });
                         })
                         .response

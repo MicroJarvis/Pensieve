@@ -486,6 +486,10 @@ mod metal {
             let new_source = sources(&d.native.app, 1);
             d.snapshot("before-replace");
             click(d, "Replace selected");
+            click(
+                d,
+                i18n::text("asset.replace_confirm_accept", Language::En).unwrap(),
+            );
             refs(&d.native.app, &[(1, 2, 0), (2, 0, 1)]);
             assert!(d.native.app.exit_dirty());
             assert_eq!(d.native.app.scene_bridge.cursor(), before.2 + 1);
@@ -617,7 +621,15 @@ mod metal {
             // Check every failure across idle frames, including a clean save point
             // with a pending redo. All four ledger values must be unchanged.
             for label in ["Instantiate", "Replace selected"] {
-                rejected(d, |d| click(d, label));
+                rejected(d, |d| {
+                    click(d, label);
+                    if label == "Replace selected" {
+                        click(
+                            d,
+                            i18n::text("asset.replace_confirm_accept", Language::En).unwrap(),
+                        );
+                    }
+                });
             }
             rejected(d, |d| history(d, true));
             history(d, true);
@@ -719,6 +731,10 @@ mod metal {
             history(d, false);
             d.click(card(d, "Replace selected", 2));
             d.draw(vec![]);
+            click(
+                d,
+                i18n::text("asset.replace_confirm_accept", Language::En).unwrap(),
+            );
             refs(&d.native.app, &[(1, 1, 0), (2, 0, 1), (new_id, 1, 0)]);
             rendered(d, 4, new_id);
             history(d, false);

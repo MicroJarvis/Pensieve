@@ -364,9 +364,48 @@ impl EditCommandHistory {
             selected: BTreeSet::new(),
             application_mode: 0,
         };
+        Self::bind_state(scheduler, lease, frame, gpu, target, state)
+    }
+
+    /// Bind a merge or a resumed editor view to an already published editor
+    /// state. The caller supplies the exact modifier stack from the document,
+    /// so evaluated viewport output and the merge admission fence share one
+    /// immutable state instead of silently falling back to an empty stack.
+    pub fn bind_with_state<T, A, S>(
+        scheduler: &EditScheduler<T, A, S>,
+        lease: EditLease,
+        frame: &EditFrame,
+        gpu: &Gpu,
+        target: EditCommandTarget,
+        state: EditCommandState,
+    ) -> Result<Self, EditCommandError>
+    where
+        A: Clone + Default,
+        S: Clone + Default,
+    {
+        Self::bind_state(scheduler, lease, frame, gpu, target, state)
+    }
+
+    fn bind_state<T, A, S>(
+        scheduler: &EditScheduler<T, A, S>,
+        lease: EditLease,
+        frame: &EditFrame,
+        gpu: &Gpu,
+        target: EditCommandTarget,
+        state: EditCommandState,
+    ) -> Result<Self, EditCommandError>
+    where
+        A: Clone + Default,
+        S: Clone + Default,
+    {
+        let source = Self::validate_scheduler_target(scheduler, lease, frame, target)?;
+        let evaluated = state.modifiers.clone().evaluate(source.input().points)?;
+        state
+            .modifiers
+            .validate_result(source.input().points, &evaluated)?;
         let mut selection = SelectionSet::default();
         selection
-            .replace_ids(gpu, &source, std::iter::empty())
+            .replace_ids(gpu, &source, state.selected.iter().copied())
             .map_err(|error| EditCommandError::Selection(error.to_string()))?;
         Ok(Self {
             target,

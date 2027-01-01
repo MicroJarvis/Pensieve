@@ -1216,6 +1216,21 @@ impl Studio {
         }
     }
 
+    fn document_history_edge(&self, undo: bool) -> Option<usize> {
+        let history = &self.editor_document.as_ref()?.document.history();
+        if undo {
+            let edge = history.cursor.checked_sub(1)?;
+            (history.entries.get(edge)?.parent < history.cursor).then_some(edge)
+        } else {
+            let tip = *history.tips.get(history.branch)?;
+            history
+                .path(tip)
+                .into_iter()
+                .find(|edge| history.entries[*edge - 1].parent == history.cursor)
+                .map(|edge| edge - 1)
+        }
+    }
+
     pub(super) fn open_export(&mut self, scope: Scope) {
         if self.export_active()
             || self.export_sources().scene.points == 0
@@ -1317,6 +1332,8 @@ impl Studio {
     pub(super) fn sync_shell(&mut self) {
         let read_only = self.scene_read_only();
         self.scene_bridge.set_read_only(read_only);
+        let merge_undo = self.merge_history.can_undo();
+        let merge_redo = self.merge_history.can_redo();
         let document_undo = self
             .editor_document
             .as_ref()
@@ -1335,10 +1352,10 @@ impl Studio {
                 .selections
                 .values()
                 .any(|selection| selection.can_redo());
-        let can_undo =
-            !read_only && (self.scene_bridge.undo_len() > 0 || document_undo || selection_undo);
-        let can_redo =
-            !read_only && (self.scene_bridge.redo_len() > 0 || document_redo || selection_redo);
+        let can_undo = !read_only
+            && (self.scene_bridge.undo_len() > 0 || merge_undo || document_undo || selection_undo);
+        let can_redo = !read_only
+            && (self.scene_bridge.redo_len() > 0 || merge_redo || document_redo || selection_redo);
         let point_selection = self
             .active
             .or_else(|| self.viewer.preview())
@@ -1438,7 +1455,7 @@ impl Studio {
         self.sync_shell();
     }
 
-    fn restore_document_selections(&mut self) {
+    pub(super) fn restore_document_selections(&mut self) {
         let Some(document) = &self.editor_document else {
             return;
         };
@@ -1728,6 +1745,7 @@ impl Studio {
             return;
         }
         if matches!(command, Undo | Redo) {
+            self.replace_confirmation = None;
             if self.scene_read_only() {
                 return;
             }
@@ -1756,6 +1774,118 @@ impl Studio {
             // point selections and modifiers. Asset graph transactions are the
             // fallback after editor and temporary selection history are empty.
             let asset_edit = self.scene_bridge.asset_history(command == Undo);
+            let history_edge = self.document_history_edge(command == Undo);
+            let merge_edit = history_edge.is_some_and(|index| {
+                matches!(
+                    self.editor_document
+                        .as_ref()
+                        .and_then(|document| document.document.history().entries.get(index))
+                        .map(|entry| &entry.change),
+                    Some(pensieve_editor::document::Change::Merge(_))
+                )
+            });
+            let replace_edit = history_edge.is_some_and(|index| {
+                matches!(
+                    self.editor_document
+                        .as_ref()
+                        .and_then(|document| document.document.history().entries.get(index))
+                        .map(|entry| &entry.change),
+                    Some(pensieve_editor::document::Change::Scene(change))
+                        if matches!(
+                            change.operation,
+                            pensieve_editor::document::SceneOperation::Replace
+                        )
+                )
+            });
+            if merge_edit {
+                let result = if command == Undo {
+                    self.merge_history.undo(&mut self.viewer)
+                } else {
+                    self.merge_history.redo(&mut self.viewer)
+                };
+                match result {
+                    Ok(true) => {
+                        let changed = if let Some(document) = &mut self.editor_document {
+                            if command == Undo {
+                                document.document.undo().map_err(|error| error.to_string())
+                            } else {
+                                document.document.redo().map_err(|error| error.to_string())
+                            }
+                        } else {
+                            Ok(false)
+                        };
+                        if let Err(error) = changed {
+                            self.error = Some(error);
+                            return;
+                        }
+                        if let Some(document) = &mut self.editor_document {
+                            document.refresh_history_bytes();
+                        }
+                        self.evaluated_instances.clear();
+                        self.targets = Default::default();
+                        self.targets.adopt_viewer_selection(&self.viewer);
+                        self.clear_stale_point_selections();
+                        self.restore_document_selections();
+                    }
+                    Ok(false) => {}
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+                return;
+            }
+            if replace_edit {
+                let result = if command == Undo {
+                    self.scene_bridge.undo(&mut self.viewer)
+                } else {
+                    self.scene_bridge.redo(&mut self.viewer)
+                };
+                match result {
+                    Ok(true) => {
+                        let changed = if let Some(document) = &mut self.editor_document {
+                            if command == Undo {
+                                document.document.undo().map_err(|error| error.to_string())
+                            } else {
+                                document.document.redo().map_err(|error| error.to_string())
+                            }
+                        } else {
+                            Ok(false)
+                        };
+                        if let Err(error) = changed {
+                            self.error = Some(error);
+                            return;
+                        }
+                        if let Some(document) = &mut self.editor_document {
+                            document.refresh_history_bytes();
+                        }
+                        self.clear_asset_feedback();
+                        self.targets = Default::default();
+                        self.targets.adopt_viewer_selection(&self.viewer);
+                        self.clear_stale_point_selections();
+                        let nodes = self
+                            .viewer
+                            .rows()
+                            .into_iter()
+                            .filter_map(|row| {
+                                (row.effective
+                                    && matches!(
+                                        row.node.kind,
+                                        pensieve_application::viewer::NodeKind::Instance(_)
+                                    ))
+                                .then_some(row.id)
+                            })
+                            .collect::<Vec<_>>();
+                        if let Err(error) = self.refresh_evaluated_instances(nodes) {
+                            self.error = Some(error);
+                        }
+                        self.restore_document_selections();
+                    }
+                    Ok(false) => {}
+                    Err(error) if asset_edit => {
+                        self.shell.warning = Some(Self::asset_error_key(&error))
+                    }
+                    Err(error) => self.scene_error(error),
+                }
+                return;
+            }
             let changed = if let Some(document) = &mut self.editor_document {
                 if command == Undo {
                     document.document.undo().map_err(|error| error.to_string())
@@ -1804,6 +1934,22 @@ impl Studio {
                     self.targets = Default::default();
                     self.targets.adopt_viewer_selection(&self.viewer);
                     self.clear_stale_point_selections();
+                    let nodes = self
+                        .viewer
+                        .rows()
+                        .into_iter()
+                        .filter_map(|row| {
+                            (row.effective
+                                && matches!(
+                                    row.node.kind,
+                                    pensieve_application::viewer::NodeKind::Instance(_)
+                                ))
+                            .then_some(row.id)
+                        })
+                        .collect::<Vec<_>>();
+                    if let Err(error) = self.refresh_evaluated_instances(nodes) {
+                        self.error = Some(error);
+                    }
                     self.restore_document_selections();
                 }
                 Ok(false) => {}
@@ -2045,6 +2191,7 @@ impl Studio {
         self.queued_reimport = None;
         self.loading_reimport = None;
         self.scene_bridge = super::scene_bridge::SceneBridge::new(&self.viewer);
+        self.merge_history = pensieve_application::viewer::MergeHistory::new(&self.viewer);
         self.targets = Default::default();
         self.overwrite = None;
         self.selections.clear();
@@ -2060,6 +2207,8 @@ impl Studio {
         self.toast = None;
         self.result = None;
         self.document = Default::default();
+        self.read_only_override = false;
+        self.last_dispatched_read_only = false;
         self.shell.clear_filter();
         self.shell.collapsed_groups.clear();
         self.shell.page = Page::Scene;
@@ -2714,6 +2863,27 @@ impl Studio {
                 }
                 if let Some(asset) = self.viewer.selected_asset() {
                     ui.strong(asset.name);
+                    if !asset.sources.is_empty() {
+                        let sources = asset
+                            .sources
+                            .iter()
+                            .map(|version| {
+                                format!(
+                                    "#{} v{}.{}",
+                                    version.asset.0, version.topology, version.data
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.monospace(
+                            i18n::format(
+                                "asset.lineage_sources",
+                                self.preferences.language,
+                                &[("sources", &sources)],
+                            )
+                            .unwrap(),
+                        );
+                    }
                     for (key, arg, value) in [
                         ("scene.points", "count", asset.points.to_string()),
                         (
@@ -2752,6 +2922,27 @@ impl Studio {
                         .find(|asset| asset.version == version)
                 {
                     ui.strong(asset.name);
+                    if !asset.sources.is_empty() {
+                        let sources = asset
+                            .sources
+                            .iter()
+                            .map(|version| {
+                                format!(
+                                    "#{} v{}.{}",
+                                    version.asset.0, version.topology, version.data
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.monospace(
+                            i18n::format(
+                                "asset.lineage_sources",
+                                self.preferences.language,
+                                &[("sources", &sources)],
+                            )
+                            .unwrap(),
+                        );
+                    }
                     for (key, arg, value) in [
                         ("scene.points", "count", asset.points.to_string()),
                         ("asset.sh", "count", asset.sh_degree.to_string()),
