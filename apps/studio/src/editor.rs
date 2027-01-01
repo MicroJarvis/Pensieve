@@ -363,10 +363,12 @@ impl Desktop {
         if !self.message.is_empty() {
             ui.label(&self.message);
         }
-        if !busy
-            && self.pending_since.is_none()
-            && let Some(action) = self.panel.show(ui, &self.state, &self.centers)
-        {
+        let action = ui
+            .add_enabled_ui(!busy && self.pending_since.is_none(), |ui| {
+                self.panel.show(ui, &self.state, &self.centers)
+            })
+            .inner;
+        if let Some(action) = action {
             if let Err(error) = self.begin(action) {
                 self.message = error;
                 self.failed = self.connection.stopped();

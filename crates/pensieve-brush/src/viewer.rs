@@ -829,6 +829,11 @@ fn upload_center_markers(
                     .map(|p| ids.contains(&p.id))
             })
             .unwrap_or(false);
+        let opacity = if request.center_overlay() || selected {
+            opacity
+        } else {
+            0.
+        };
         data.extend([
             position[0],
             position[1],

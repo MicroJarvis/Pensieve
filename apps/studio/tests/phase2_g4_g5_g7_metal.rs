@@ -19,6 +19,7 @@ use pensieve_scene::{
 use pensieve_viewport::ModelRequest;
 use pensieve_viewport::{DoubleBuffer, ProjectionMode};
 use serde_json::{Value, json};
+use std::{thread::sleep, time::Duration};
 
 #[test]
 fn phase2_g4_g5_g7_history_and_atomic_metal() {
@@ -67,6 +68,37 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
     desktop.submit(Action::Seek { version: 0 }).unwrap();
     assert_eq!(desktop.state()["history"]["current"], 0);
     assert_eq!(desktop.state()["history"]["branch"]["redo"], 1);
+
+    desktop
+        .submit(Action::Add {
+            id: 2,
+            value: Modifier::Hide,
+            scope: Scope::All,
+        })
+        .unwrap();
+    let branched = desktop.state().clone();
+    assert_eq!(branched["history"]["current"], 2);
+    assert_eq!(branched["history"]["records"].as_array().unwrap().len(), 1);
+    assert_eq!(branched["history"]["records"][0]["version"], 2);
+    let branch_error = desktop.submit(Action::Seek { version: 1 }).unwrap_err();
+    assert!(branch_error.contains("unknown") || branch_error.contains("version"));
+    assert_eq!(desktop.state(), &branched);
+    desktop.submit(Action::Seek { version: 0 }).unwrap();
+    assert_eq!(desktop.state()["history"]["current"], 0);
+
+    desktop.submit(Action::Return).unwrap();
+    let read_only_error = desktop
+        .submit(Action::Add {
+            id: 9,
+            value: Modifier::Hide,
+            scope: Scope::All,
+        })
+        .unwrap_err();
+    assert!(
+        read_only_error.contains("training running")
+            || read_only_error.contains("read-only")
+            || read_only_error.contains("locked")
+    );
     drop(desktop);
     let script = Script::parse(SCRIPT).unwrap();
     assert!(
@@ -113,6 +145,65 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
         .point_at(version, 1)
         .unwrap()
         .id;
+    let script_camera = script.view.camera().unwrap();
+    let mut stepped = pensieve_studio::editor::Desktop::open_sync(
+        gpu.clone(),
+        brush.clone(),
+        root.path(),
+        SCRIPT,
+    )
+    .unwrap();
+    stepped.submit(Action::Pause).unwrap();
+    stepped.submit(Action::Lock).unwrap();
+    let mut stepped_frames = DoubleBuffer::default();
+    for (step, action) in script.commands.iter().enumerate().skip(3).take(17) {
+        stepped.submit(action.clone()).unwrap();
+        let id = 10_000 + step as u64;
+        let request = ModelRequest::from_camera(AssetId(901), script_camera)
+            .with_instance_node(SceneNodeId(script.instance))
+            .with_center_overlay(true, 0.6);
+        brush
+            .render_selection(&gpu, &mut stepped_frames, id, request.clone())
+            .unwrap();
+        gpu.handles().wait(None).unwrap();
+        let frame = stepped_frames.take(Some(id)).expect("step Metal frame");
+        assert_eq!(frame.id(), id);
+        assert!(frame.generation() > 0);
+        let diagnostic_2d = brush.export_rgb(&gpu, request).unwrap();
+        assert!(
+            !diagnostic_2d.is_empty(),
+            "independent 2D diagnostic is blank"
+        );
+    }
+    stepped_frames.close();
+    drop(stepped);
+
+    let invalid_root = root.path().join("missing-startup-root");
+    let mut failed_start =
+        pensieve_studio::editor::Desktop::start(gpu.clone(), brush.clone(), &invalid_root, SCRIPT)
+            .unwrap();
+    let context = eframe::egui::Context::default();
+    for _ in 0..40 {
+        let _ = context.run_ui(
+            eframe::egui::RawInput {
+                screen_rect: Some(eframe::egui::Rect::from_min_size(
+                    eframe::egui::Pos2::ZERO,
+                    eframe::egui::vec2(320., 240.),
+                )),
+                ..Default::default()
+            },
+            |ui| failed_start.show_nonblocking(ui),
+        );
+        if failed_start.failed() {
+            break;
+        }
+        sleep(Duration::from_millis(5));
+    }
+    assert!(
+        failed_start.failed(),
+        "invalid Desktop startup did not settle"
+    );
+    drop(failed_start);
     let camera = Camera {
         pose: Pose::new(Default::default(), Default::default()).unwrap(),
         clip: ClipPlanes::new(0.1, 10.).unwrap(),
@@ -217,7 +308,10 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
         m_off, plain,
         "selected center must remain visible with M disabled"
     );
-    assert_ne!(m_off, alpha100, "M changes the unselected center pass");
+    assert_ne!(
+        m_off, selected_alpha100,
+        "M=off must hide unselected center markers"
+    );
     let m_off_golden = m_off
         .as_chunks::<3>()
         .0

@@ -649,6 +649,11 @@ fn upload_centers(
         let selected = request
             .selected_ids(identity.instance)
             .is_some_and(|ids| ids.contains(&identity.stable_id));
+        let opacity = if request.center_overlay() || selected {
+            opacity
+        } else {
+            0.
+        };
         packed.extend_from_slice(&[
             position[0],
             position[1],
