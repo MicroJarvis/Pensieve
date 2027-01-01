@@ -1,31 +1,38 @@
-//! Bind Studio's single import producer to the shared task drawer.
+//! Bind the import and export producers to the shared task drawer.
 use super::{Studio, egui};
 use egui::Ui;
 use pensieve_application::{
+    export::{Export, Failure, Stage},
     loading::{Load, LoadError},
-    viewer::NodeKind,
+    viewer::{NodeKind, PointVersion},
 };
 use pensieve_io::ply::{DecodeError, PlyError, Problem as PlyProblem};
 use pensieve_ui::{
     chrome::Chrome,
     drawer::Drawer,
+    export::{Draft, Format},
+    i18n::{self, Language},
     jobs::{Action, Diagnostic, Id, Jobs, Kind, Panel, Problem, State, Target},
+    theme,
 };
 use serde_json::{Value, json};
-use std::{path::Path, time::Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub(super) struct Tasks {
     queue: Jobs,
+    exports: Exports,
     panel: Panel,
     import: Option<Id>,
     welcome: bool,
-    located: Option<Id>,
 }
 
 impl Tasks {
     pub(super) fn covered(&self) -> bool {
-        self.panel.covered()
+        self.exports.details.is_some() || self.panel.covered()
     }
 
     pub(super) fn floating_rect(&self) -> Option<egui::Rect> {
@@ -33,7 +40,12 @@ impl Tasks {
     }
 
     pub(super) fn badge(&mut self, ui: &mut Ui, chrome: &mut Chrome, loaded: bool) {
-        if self.panel.badge(ui, &self.queue) {
+        let (active, failed) = self.queue.counts();
+        let (export_active, export_failed) = self.exports.queue.counts();
+        if self
+            .panel
+            .badge_counts(ui, active + export_active, failed + export_failed)
+        {
             if loaded {
                 if !chrome.layout.tray.open || chrome.layout.tray.tab != Drawer::Tasks {
                     chrome.toggle_drawer(Drawer::Tasks);
@@ -45,8 +57,16 @@ impl Tasks {
         }
     }
 
-    pub(super) fn dialog(&mut self, ui: &Ui) {
+    fn dialog(&mut self, ui: &Ui) {
         self.panel.dialog(ui.ctx(), &self.queue);
+    }
+
+    pub(super) fn dialog_with_language(&mut self, ui: &Ui, language: Language) {
+        if self.exports.details.is_some() {
+            self.exports.dialog(ui.ctx(), language);
+        } else {
+            self.dialog(ui);
+        }
     }
 
     pub(super) fn floating(
@@ -71,35 +91,6 @@ impl Tasks {
     fn fail(&mut self, id: Id, error: Diagnostic) {
         if self.queue.finish(id, State::Failed(error), Instant::now()) {
             self.panel.inspect(id);
-        }
-    }
-
-    pub(super) fn begin_export(&mut self) -> Id {
-        self.queue.enqueue(Kind::Export, Instant::now())
-    }
-
-    pub(super) fn exported(
-        &mut self,
-        id: Id,
-        path: &str,
-        saved: Result<(), impl ToString>,
-    ) -> String {
-        match saved {
-            Ok(()) => {
-                self.queue.finish(
-                    id,
-                    State::Succeeded(Target::File(path.into())),
-                    Instant::now(),
-                );
-                "Export complete".into()
-            }
-            Err(error) => {
-                self.fail(
-                    id,
-                    runtime("export", error.to_string(), Some(Path::new(path))),
-                );
-                "Export failed. See Tasks for details.".into()
-            }
         }
     }
 
@@ -134,6 +125,288 @@ impl Tasks {
             self.panel.inspect(id);
         }
         self.queue.finish(id, state, Instant::now());
+    }
+}
+
+/// DRAW-09's import panel assumes read/upload stages and a delayed card.
+/// Keep the same Jobs state machine and Diagnostic contract, with dedicated
+/// export rows so even quick files are immediately locatable in the drawer.
+#[derive(Default)]
+struct Exports {
+    queue: Jobs,
+    rows: Vec<ExportRow>,
+    active: Option<Export>,
+    details: Option<Id>,
+    located: Option<Id>,
+    toast: Option<Instant>,
+    focus: bool,
+}
+
+struct ExportRow {
+    id: Id,
+    version: PointVersion,
+    draft: Draft,
+    reason: Option<&'static str>,
+}
+
+impl Exports {
+    fn cancel(&mut self) {
+        if let (Some(task), Some(row)) = (&self.active, self.rows.last()) {
+            self.queue.cancel(row.id, || task.cancel());
+        }
+    }
+
+    fn finish(&mut self, result: Result<(), Failure>) {
+        self.active = None;
+        let row = self.rows.last_mut().unwrap();
+        let state = match result {
+            Ok(()) => {
+                self.toast = Some(Instant::now() + Duration::from_secs(4));
+                State::Succeeded(Target::File(row.draft.path.clone().into()))
+            }
+            Err(Failure::Cancelled) => State::Cancelled,
+            Err(failure) => {
+                let (key, detail) = match failure {
+                    Failure::Exists => ("export.exists", None),
+                    Failure::Source => ("export.unavailable", None),
+                    Failure::V2Sh4 => ("export.v2_sh4", None),
+                    Failure::Extension => ("export.bad_extension", None),
+                    Failure::Encode(e) => ("export.encode_error", Some(e)),
+                    Failure::Io(e) => ("export.write_error", Some(e)),
+                    Failure::Worker => ("export.failed", None),
+                    Failure::Cancelled => unreachable!(),
+                };
+                row.reason = Some(key);
+                self.details = Some(row.id);
+                let format = match row.draft.format {
+                    Format::Ply => "binary PLY",
+                    Format::SogV2 => "SOG v2",
+                    Format::SogV3 => "SOG v3",
+                };
+                let mut fields = json!({
+                    "source": "export",
+                    "version": row.version,
+                    "format": format,
+                    "path": row.draft.path,
+                    "reason": key
+                });
+                if let Some(detail) = detail {
+                    fields["detail"] = json!(detail);
+                }
+                State::Failed(Diagnostic::new(Problem::Runtime, fields))
+            }
+        };
+        self.queue.finish(row.id, state, Instant::now());
+    }
+
+    fn dialog(&mut self, ctx: &egui::Context, language: Language) {
+        let Some(id) = self.details else { return };
+        let Some(State::Failed(failure)) = self.queue.get(id).map(|job| job.state()) else {
+            self.details = None;
+            return;
+        };
+        let tr = |key| i18n::text(key, language).unwrap();
+        let key = self
+            .rows
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap()
+            .reason
+            .unwrap();
+        let response = egui::Modal::new(egui::Id::new("export.failure")).show(ctx, |ui| {
+            ui.set_max_width(480.);
+            ui.heading(tr("export.failed"));
+            ui.label(tr(key));
+            egui::ScrollArea::vertical()
+                .max_height(170.)
+                .show(ui, |ui| {
+                    ui.monospace(failure.details());
+                });
+            ui.horizontal(|ui| {
+                if ui.button(tr("export.copy_details")).clicked() {
+                    ctx.copy_text(failure.details());
+                }
+                if ui.button(tr("action.close")).clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if response.should_close() {
+            self.details = None;
+        }
+    }
+
+    fn cards(&mut self, ui: &mut Ui, language: Language) {
+        let tr = |key| i18n::text(key, language).unwrap();
+        let mut cancel = false;
+        let mut completed = false;
+        for row in self.rows.iter().rev() {
+            let state = self.queue.get(row.id).unwrap().state();
+            completed |= state.terminal();
+            let card = egui::Frame::group(ui.style())
+                .fill(theme::ELEVATED)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(tr("export.title"));
+                        match state {
+                            State::Succeeded(_) => {
+                                ui.colored_label(theme::SUCCESS, tr("state.completed"));
+                                if ui.small_button(tr("export.locate")).clicked() {
+                                    self.located = Some(row.id);
+                                }
+                            }
+                            State::Failed(_) => {
+                                ui.colored_label(theme::DANGER, tr(row.reason.unwrap()));
+                                if ui.small_button(tr("export.details")).clicked() {
+                                    self.details = Some(row.id);
+                                }
+                            }
+                            State::Cancelled => {
+                                ui.weak(tr("state.canceled"));
+                            }
+                            State::Queued | State::Running | State::Cancelling => {
+                                let p = self.active.as_ref().unwrap().progress();
+                                let key = match p.stage {
+                                    Stage::Encoding => "export.encoding",
+                                    Stage::Writing => "export.writing",
+                                    Stage::Publishing => "export.publishing",
+                                    Stage::Cancelling => "loading.cancelling",
+                                };
+                                ui.label(tr(key));
+                                ui.add(
+                                    egui::ProgressBar::new(f32::from(p.percent) / 100.)
+                                        .desired_width(140.)
+                                        .show_percentage(),
+                                );
+                                let enabled = matches!(p.stage, Stage::Encoding | Stage::Writing)
+                                    && p.result.is_none();
+                                let mut response =
+                                    ui.add_enabled(enabled, egui::Button::new(tr("export.cancel")));
+                                if !enabled {
+                                    response =
+                                        response.on_disabled_hover_text(tr("export.busy_hint"));
+                                }
+                                cancel = response.clicked();
+                            }
+                        }
+                        ui.add(egui::Label::new(&row.draft.path).truncate())
+                            .on_hover_text(&row.draft.path);
+                    });
+                    if self.located == Some(row.id) {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button(tr("project.copy_path")).clicked() {
+                                ui.ctx().copy_text(row.draft.path.clone());
+                            }
+                            ui.monospace(&row.draft.path);
+                        });
+                    }
+                });
+            if self.focus {
+                card.response.scroll_to_me(Some(egui::Align::Min));
+                self.focus = false;
+            }
+        }
+        if cancel {
+            self.cancel();
+        }
+        if completed && ui.small_button(tr("export.clear")).clicked() {
+            self.queue.clear_completed();
+            self.rows.retain(|row| self.queue.get(row.id).is_some());
+            self.located = None;
+            self.toast = None;
+        }
+    }
+}
+
+impl Studio {
+    pub(crate) fn export_active(&self) -> bool {
+        self.shell.jobs.exports.active.is_some()
+    }
+
+    pub(crate) fn cancel_export(&mut self) {
+        self.shell.jobs.exports.cancel();
+    }
+
+    pub(crate) fn enqueue_export(
+        &mut self,
+        version: PointVersion,
+        draft: Draft,
+        task: Result<Export, Failure>,
+    ) {
+        let exports = &mut self.shell.jobs.exports;
+        let id = exports.queue.enqueue(Kind::Export, Instant::now());
+        exports.rows.push(ExportRow {
+            id,
+            version,
+            draft,
+            reason: None,
+        });
+        exports.toast = None;
+        exports.focus = true;
+        self.export_status = None;
+        match task {
+            Ok(task) => exports.active = Some(task),
+            Err(e) => exports.finish(Err(e)),
+        }
+    }
+
+    pub(crate) fn poll_export(&mut self, ctx: &egui::Context) {
+        let exports = &mut self.shell.jobs.exports;
+        let language = self.preferences.language;
+        if let Some(task) = &exports.active {
+            if let Some(result) = task.progress().result {
+                self.export_status = Some(match result {
+                    Ok(()) => "menu.export_complete",
+                    Err(Failure::Cancelled) => "state.canceled",
+                    _ => "menu.export_error",
+                });
+                exports.finish(result);
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
+        if exports.toast.is_some_and(|until| Instant::now() < until) {
+            let path = &exports.rows.last().unwrap().draft.path;
+            egui::Area::new(egui::Id::new("studio.export.toast"))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0., 48.))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(400.);
+                        ui.colored_label(
+                            theme::SUCCESS,
+                            i18n::text("menu.export_complete", language).unwrap(),
+                        );
+                        ui.add(egui::Label::new(path).truncate());
+                    });
+                });
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    pub(super) fn export_button(&mut self, ui: &mut Ui) -> bool {
+        let exports = &mut self.shell.jobs.exports;
+        let Some(task) = &exports.active else {
+            return false;
+        };
+        let p = task.progress();
+        let label = i18n::format(
+            "export.busy",
+            self.preferences.language,
+            &[("percent", &p.percent.to_string())],
+        )
+        .unwrap();
+        if ui.button(label).clicked() {
+            let chrome = &mut self.shell.chrome;
+            if !chrome.layout.tray.open || chrome.layout.tray.tab != Drawer::Tasks {
+                chrome.toggle_drawer(Drawer::Tasks);
+            }
+            exports.focus = true;
+            self.shell.jobs.welcome = !self.populated();
+        }
+        true
     }
 }
 
@@ -202,12 +475,25 @@ impl Studio {
 
     pub(super) fn job_cards(&mut self, ui: &mut Ui) {
         let tasks = &mut self.shell.jobs;
-        match tasks.panel.show_with_language(
-            ui,
-            &mut tasks.queue,
-            Instant::now(),
-            self.preferences.language,
-        ) {
+        tasks.exports.cards(ui, self.preferences.language);
+        let language = self.preferences.language;
+        let history_only = !tasks.exports.rows.is_empty() && tasks.queue.counts() == (0, 0);
+        let mut imports = |ui: &mut Ui| {
+            tasks
+                .panel
+                .show_with_language(ui, &mut tasks.queue, Instant::now(), language)
+        };
+        let action = if history_only {
+            ui.collapsing(
+                i18n::text("export.import_history", language).unwrap(),
+                &mut imports,
+            )
+            .body_returned
+            .flatten()
+        } else {
+            imports(ui)
+        };
+        match action {
             Some(Action::Cancel(id)) if tasks.import == Some(id) => {
                 tasks
                     .queue
@@ -230,24 +516,12 @@ impl Studio {
                     } else {
                         self.error = Some("This asset is no longer in the scene.".into());
                     }
-                } else {
-                    tasks.located = Some(id);
                 }
             }
             _ => {}
         }
         self.input.as_mut().unwrap().load_focused =
             tasks.import.is_some() && tasks.panel.cancel_focus() == tasks.import;
-        if let Some(State::Succeeded(Target::File(path))) = tasks
-            .located
-            .and_then(|id| tasks.queue.get(id))
-            .map(|j| j.state())
-        {
-            ui.monospace(path.display().to_string());
-            if ui.small_button("Copy path").clicked() {
-                ui.ctx().copy_text(path.display().to_string());
-            }
-        }
     }
 
     pub(super) fn welcome_jobs(&mut self, ui: &mut Ui) {
@@ -348,8 +622,12 @@ fn clear_history_preserves_artifact_and_live_job() {
     let path = root.path().join("result.ply");
     std::fs::write(&path, b"published bytes").unwrap();
     let mut tasks = Tasks::default();
-    let export = tasks.begin_export();
-    tasks.exported(export, path.to_str().unwrap(), Ok::<(), String>(()));
+    let export = tasks.queue.enqueue(Kind::Export, Instant::now());
+    tasks.queue.finish(
+        export,
+        State::Succeeded(Target::File(path.clone())),
+        Instant::now(),
+    );
     assert_eq!(
         tasks.queue.get(export).unwrap().state(),
         &State::Succeeded(Target::File(path.clone()))

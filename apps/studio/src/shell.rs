@@ -3,6 +3,7 @@
 use super::{Studio, egui, egui_wgpu, photos};
 use super::{export, telemetry::TelemetryReadout};
 use egui::{Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui, vec2};
+use pensieve_gpu::Budget;
 use pensieve_studio::input::Action;
 use pensieve_ui::export::{self as wizard, Scope};
 use pensieve_ui::{
@@ -164,7 +165,8 @@ pub(super) struct Shell {
     overlay: Option<Rect>,
     pub(super) scene_rect: Option<Rect>,
     pub(super) popup_buttons: Vec<egui::PointerButton>,
-    vram: pensieve_ui::budget::CapsuleState,
+    pub(super) vram: pensieve_ui::budget::CapsuleState,
+    pub(super) budget_request: Option<Budget>,
     pub(super) rename: Option<(pensieve_application::viewer::SceneNodeId, String)>,
 }
 
@@ -269,7 +271,10 @@ impl Shell {
 
 impl Studio {
     pub(super) fn open_export(&mut self, scope: Scope) {
-        if self.export_sources().scene.points == 0 || self.shell.dialog != Dialog::None {
+        if self.export_active()
+            || self.export_sources().scene.points == 0
+            || self.shell.dialog != Dialog::None
+        {
             return;
         }
         self.shell.chrome.layout.overlay = None;
@@ -542,7 +547,10 @@ impl Studio {
                     Play if self.shell.mode == Mode::Animate => {
                         self.shell.playing = !self.shell.playing
                     }
-                    Grid => self.guides = !self.guides,
+                    Grid => self.update_overlays(pensieve_ui::hud::Overlays {
+                        grid: !self.preferences.overlays.grid,
+                        ..self.preferences.overlays
+                    }),
                     _ => {}
                 }
                 return;
@@ -589,6 +597,7 @@ impl Studio {
             Import if self.document.mounted.as_ref().is_some_and(|m| m.external) => {
                 Some("project.loaded")
             }
+            Export if self.export_active() => Some("export.busy_hint"),
             Export if self.export_sources().scene.points == 0 => Some("export.load_first"),
             LegacyExport if self.viewer.preview().is_none() && self.result.is_none() => {
                 Some("state.empty_scene")
@@ -616,6 +625,7 @@ impl Studio {
         self.load = None;
         self.path = None;
         self.toast = None;
+        self.result = None;
         self.document = Default::default();
         self.shell.clear_filter();
         self.shell.collapsed_groups.clear();
@@ -1026,24 +1036,33 @@ impl Studio {
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let enabled = self.export_sources().scene.points > 0;
-            ui.scope(|ui| {
-                let widgets = &mut ui.visuals_mut().widgets;
-                widgets.inactive.weak_bg_fill = if enabled { theme::ACCENT } else { theme::MUTED };
-                widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(37, 99, 235);
-                let button = Button::new(
-                    egui::RichText::new(self.tr("export.title")).color(egui::Color32::WHITE),
-                );
-                if ui
-                    .add_enabled(enabled, button)
-                    .on_disabled_hover_text(self.tr("export.load_first"))
-                    .clicked()
-                {
-                    self.open_export(Scope::Scene);
-                }
-            });
+            if !self.export_button(ui) {
+                ui.scope(|ui| {
+                    let widgets = &mut ui.visuals_mut().widgets;
+                    widgets.inactive.weak_bg_fill =
+                        if enabled { theme::ACCENT } else { theme::MUTED };
+                    widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(37, 99, 235);
+                    let button = Button::new(
+                        egui::RichText::new(self.tr("export.title")).color(egui::Color32::WHITE),
+                    );
+                    if ui
+                        .add_enabled(enabled, button)
+                        .on_disabled_hover_text(self.tr("export.load_first"))
+                        .clicked()
+                    {
+                        self.open_export(Scope::Scene);
+                    }
+                });
+            }
             ui.add_enabled_ui(loaded, |ui| self.side_toggle(ui, Side::Right, compact));
             ui.add_space(4.);
-            self.shell.vram.show(ui, telemetry, compact);
+            self.shell
+                .vram
+                .show_with_language(ui, telemetry, compact, self.preferences.language);
+            if let Some(request) = self.shell.vram.take_budget_request() {
+                self.shell.budget_request = Some(request);
+                ui.ctx().request_repaint();
+            }
             if self.path.is_some()
                 && !self.scene_read_only()
                 && !self.shell.busy
@@ -1217,8 +1236,6 @@ impl Studio {
                         self.scene_error(error);
                     }
                 }
-                let axes = self.tr("menu.axes");
-                ui.checkbox(&mut self.guides, axes);
                 if let Some(asset) = self.viewer.selected_asset() {
                     ui.strong(asset.name);
                     for (key, arg, value) in [
@@ -1414,6 +1431,7 @@ impl Studio {
                     }
                     // A suspended inline editor must not reclaim keyboard
                     // focus from the wizard or commit on the next blur.
+                    let export_active = self.export_active();
                     let mut inactive = None;
                     let rename = if self.export.is_some() {
                         &mut inactive
@@ -1425,6 +1443,7 @@ impl Studio {
                         &mut self.viewer,
                         self.targets.selected(),
                         read_only,
+                        export_active,
                         language,
                         &visible_filter,
                         &self.shell.collapsed_groups,
@@ -1606,7 +1625,7 @@ impl Studio {
 
     pub(super) fn export_modal(&mut self, ctx: &egui::Context) {
         pensieve_ui::scene::cancel_drag(ctx);
-        let sources = self.export_sources();
+        let scope = self.export_scope();
         let language = self.preferences.language;
         let session = self.export.as_mut().expect("open export session");
         let response = egui::Modal::new(egui::Id::new("studio.export")).show(ctx, |ui| {
@@ -1616,7 +1635,14 @@ impl Studio {
             if let Some(key) = session.warning {
                 ui.colored_label(theme::WARNING, i18n::text(key, language).unwrap());
             }
-            wizard::wizard(ui, language, &mut session.draft, sources, export::inspect)
+            wizard::wizard(
+                ui,
+                language,
+                &mut session.draft,
+                scope.sources,
+                |s| scope.single(s).is_some(),
+                export::inspect,
+            )
         });
         if response.inner == Some(wizard::Action::Browse) {
             session.browse = true;
@@ -1627,8 +1653,13 @@ impl Studio {
                 Some(wizard::Action::Confirm | wizard::Action::Cancel)
             )
         {
-            self.export = None;
+            let draft = self.export.take().unwrap().draft;
             self.shell.dialog = Dialog::None;
+            if response.inner == Some(wizard::Action::Confirm)
+                && let Some(version) = scope.single(draft.scope)
+            {
+                self.start_export(version, draft, ctx);
+            }
             ctx.memory_mut(|memory| {
                 if let Some(id) = memory.focused() {
                     memory.surrender_focus(id);
@@ -1759,42 +1790,21 @@ impl Studio {
                         ui.text_edit_singleline(&mut self.save_as);
                         ui.label(self.tr("menu.sog_path"));
                         ui.text_edit_singleline(&mut self.save_sog_as);
-                        let ply = ui.button(self.tr("menu.export_ply")).clicked();
-                        if ui.button(self.tr("menu.export_sog")).clicked() || ply {
-                            let path = if ply {
-                                &self.save_as
-                            } else {
-                                &self.save_sog_as
-                            };
-                            let job = self.shell.jobs.begin_export();
-                            let saved = if ply {
-                                pensieve_application::pipeline::export_model(
-                                    self.viewer.gpu(),
-                                    &self.brush,
-                                    version,
-                                    std::path::Path::new(path),
-                                    &pensieve_core::Cancellation::default(),
-                                )
-                            } else {
-                                pensieve_application::pipeline::export_model_version(
-                                    self.viewer.gpu(),
-                                    &self.brush,
-                                    version,
-                                    std::path::Path::new(path),
-                                    Some(pensieve_io::sog::SogVersion::V3),
-                                    &pensieve_core::Cancellation::default(),
-                                )
-                            };
-                            let key = if saved.is_ok() {
-                                "menu.export_complete"
-                            } else {
-                                "menu.export_error"
-                            };
-                            self.shell.jobs.exported(job, path, saved);
-                            self.export_status = Some(self.tr(key).into());
+                        let ready = !self.export_active();
+                        let ply = ui
+                            .add_enabled(ready, Button::new(self.tr("menu.export_ply")))
+                            .on_disabled_hover_text(self.tr("export.busy_hint"))
+                            .clicked();
+                        if ui
+                            .add_enabled(ready, Button::new(self.tr("menu.export_sog")))
+                            .on_disabled_hover_text(self.tr("export.busy_hint"))
+                            .clicked()
+                            || ply
+                        {
+                            self.direct_export(version, ply, ui.ctx());
                         }
-                        if let Some(s) = &self.export_status {
-                            ui.label(s);
+                        if let Some(key) = self.export_status {
+                            ui.label(self.tr(key));
                         }
                     }
                 }
@@ -1856,6 +1866,7 @@ impl Studio {
         {
             self.invoke_shell(id);
         }
+        self.apply_budget_request(ui.ctx());
         let telemetry = self.telemetry.sample();
         chrome::bar(ui, true, |ui| self.top(ui, width, telemetry));
         chrome::bar(ui, false, |ui| self.bottom(ui, width));
@@ -1900,10 +1911,14 @@ impl Studio {
             .layout
             .overlay
             .map(|side| chrome::overlay(ui, center, side, |ui| self.sidebar(ui, side)));
-        if self.shell.jobs.covered() {
-            self.shell.jobs.dialog(ui);
-        } else {
-            self.dialogs(ui, frame);
+        if self.exit_guard.pending().is_none() && self.leaving.is_none() {
+            if self.shell.jobs.covered() {
+                self.shell
+                    .jobs
+                    .dialog_with_language(ui, self.preferences.language);
+            } else {
+                self.dialogs(ui, frame);
+            }
         }
         if let Some(reason) = self.shell.warning {
             egui::Area::new(egui::Id::new("studio.preference.warning"))
@@ -2010,6 +2025,8 @@ mod r2_vram_tests {
         let mut native = Native::new(owner, state.renderer.clone(), studio);
         native.app.input.as_mut().unwrap().set_fly(true);
         native.app.shell.vram.open = true;
+        // Match the real foreground Area geometry so dispatcher hit testing
+        // sees the same popup rectangle that egui owns.
         native.app.shell.vram.capsule_rect =
             Some(Rect::from_min_size(Pos2::new(700., 16.), vec2(168., 28.)));
         native.app.shell.vram.popup_rect =
@@ -2037,7 +2054,7 @@ mod r2_vram_tests {
             ..Default::default()
         };
         native.raw_input_hook(&ctx, &mut raw);
-        assert!(raw.events.is_empty());
+        assert_eq!(raw.events.len(), 3);
         assert!(native.app.input.as_ref().unwrap().flying());
         assert!(native.app.shell.vram.open);
 

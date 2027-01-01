@@ -520,10 +520,29 @@ entries![
     ("top.vram_unavailable", "不可用", "Unavailable"),
     ("top.vram_gpu", "GPU", "GPU"),
     ("top.vram_host", "主机", "Host"),
+    ("top.vram_budget", "显存预算", "VRAM budget"),
     (
-        "top.vram_reserved_b5b6",
-        "B5/B6 数据位预留",
-        "B5/B6 data slots reserved"
+        "top.vram_budget_failed",
+        "无法应用显存预算",
+        "Could not apply VRAM budget"
+    ),
+    (
+        "top.vram_budget_in_use",
+        "当前占用高于目标预算",
+        "Current usage exceeds the target budget"
+    ),
+    ("top.vram_budget_started", "预算已更新", "Budget updated"),
+    ("top.vram_budget_current", "当前预算", "Current budget"),
+    ("top.vram_custom_bytes", "自定义（字节）", "Custom (bytes)"),
+    (
+        "top.vram_budget_invalid",
+        "预算必须是正整数（字节）",
+        "Budget must be a positive integer in bytes"
+    ),
+    (
+        "top.vram_budget_startup",
+        "预算低于启动固定开销",
+        "Budget is below fixed startup overhead"
     ),
     (
         "export.contract_notice",
@@ -634,9 +653,63 @@ entries![
     ),
     (
         "export.draft_only",
-        "体积估算不含文件头，实际压缩率取决于内容。确认草稿不会写入文件。",
-        "Size excludes headers and varies with compression. Confirming this draft will not write a file."
+        "多模型合并仅支持预检。请选择单个实例后导出，确认草稿不会写入文件。",
+        "Multi-model merging is preview only. Select one instance to export. Confirming this draft writes no file."
     ),
+    (
+        "export.import_history",
+        "导入记录与诊断",
+        "Import history and diagnostics"
+    ),
+    ("export.publish", "开始导出", "Start export"),
+    (
+        "export.no_replace",
+        "仅导出该资产的原始版本，不合并场景变换。已有文件将保留，请使用新文件名。",
+        "Exports the asset in its own frame. Choose a new name to preserve existing files."
+    ),
+    ("export.busy", "导出中 {percent}%", "Exporting {percent}%"),
+    (
+        "export.busy_hint",
+        "当前导出正在进行，请等待完成后再开始新的导出。",
+        "An export is already running. Wait for it to finish before starting another."
+    ),
+    ("export.encoding", "正在编码", "Encoding"),
+    ("export.writing", "正在写入", "Writing"),
+    ("export.publishing", "正在发布", "Publishing"),
+    (
+        "export.wait",
+        "正在等待导出安全结束…",
+        "Waiting for export to finish safely…"
+    ),
+    (
+        "export.exists",
+        "目标文件已存在。请改用新文件名。",
+        "File already exists. Choose a new name."
+    ),
+    (
+        "export.unavailable",
+        "源版本不可用，请重新选择模型。",
+        "Source version unavailable. Select the model again."
+    ),
+    (
+        "export.encode_error",
+        "编码失败，请检查模型数据和参数。",
+        "Encoding failed. Check the model and settings."
+    ),
+    (
+        "export.write_error",
+        "写入失败，请检查输出路径、权限和磁盘空间。",
+        "Write failed. Check the path, permissions and free space."
+    ),
+    ("export.failed", "导出失败", "Export failed"),
+    ("export.details", "查看原因", "View reason"),
+    ("export.copy_details", "复制详情", "Copy details"),
+    ("export.locate", "定位结果", "Locate result"),
+    ("export.clear", "清除导出记录", "Clear completed exports"),
+    ("export.dismiss", "收起", "Dismiss"),
+    ("export.version", "SOG 版本", "SOG version"),
+    ("export.exported", "已导出 {path}", "Exported {path}"),
+    ("export.step", "第 {step} 步", "Step {step}"),
     ("export.start", "确认草稿", "Confirm draft"),
     ("export.cancel", "取消", "Cancel"),
     ("menu.legacy_export", "旧版直接导出", "Legacy direct export"),
@@ -741,6 +814,14 @@ entries![
     ("numeric.copy_current", "复制当前值", "Copy current value"),
     ("numeric.copy_xyz", "复制 XYZ", "Copy XYZ"),
     ("numeric.paste_triple", "粘贴三元组", "Paste XYZ tuple"),
+    ("hud.overlays", "叠层 ▾", "Overlays ▾"),
+    ("hud.grid", "地平面网格", "Ground grid"),
+    ("hud.backdrop", "底色", "Backdrop"),
+    ("hud.charcoal", "炭黑", "Charcoal"),
+    ("hud.dark", "极暗", "Dark"),
+    ("hud.gray", "中灰", "Gray"),
+    ("hud.checker", "棋盘格", "Checker"),
+    ("hud.inspect_view", "浏览视图", "Inspect view"),
     ("hud.focus", "聚焦  F", "Focus  F"),
     ("hud.reset", "复位  Home", "Reset  Home"),
     ("hud.front", "前视", "Front"),

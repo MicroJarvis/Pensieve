@@ -65,6 +65,7 @@ pub(crate) struct Desktop {
     pub(crate) fills: Vec<(Rect, egui::Color32)>,
     pub(crate) copied: Option<String>,
     pub(crate) dots: Vec<(Pos2, egui::Color32)>,
+    pub(crate) circles: Vec<(Pos2, f32)>,
     pub(crate) lines: Vec<([Pos2; 2], egui::Stroke)>,
     drop: Option<Arc<File>>,
     target: Option<Texture>,
@@ -117,6 +118,7 @@ impl Desktop {
             fills: vec![],
             copied: None,
             dots: vec![],
+            circles: vec![],
             lines: vec![],
             drop: None,
             target: None,
@@ -151,13 +153,22 @@ impl Desktop {
                 _ => None,
             });
         self.dots.clear();
+        self.circles.clear();
         self.lines.clear();
         self.fills.clear();
         for shape in &output.shapes {
             match &shape.shape {
                 egui::Shape::LineSegment { points, stroke } => self.lines.push((*points, *stroke)),
                 egui::Shape::Circle(c) if c.center.y < 40. => self.dots.push((c.center, c.fill)),
+                egui::Shape::Circle(c) => self.circles.push((c.center, c.radius)),
                 egui::Shape::Rect(r) => self.fills.push((r.rect, r.fill)),
+                // Popup frames with a shadow group the two rectangles.
+                egui::Shape::Vec(parts) => {
+                    self.fills.extend(parts.iter().filter_map(|s| match s {
+                        egui::Shape::Rect(r) => Some((r.rect, r.fill)),
+                        _ => None,
+                    }))
+                }
                 _ => (),
             }
         }
@@ -295,6 +306,13 @@ impl Desktop {
     }
     pub(crate) fn composite_ppm(&self) -> Vec<u8> {
         let target = self.target.as_ref().unwrap();
+        let mut ppm = format!("P6\n{} {}\n255\n", target.width(), target.height()).into_bytes();
+        ppm.extend(self.composite_rgb());
+        ppm
+    }
+
+    pub(crate) fn composite_rgb(&self) -> Vec<u8> {
+        let target = self.target.as_ref().unwrap();
         let h = &self.native.app.owner;
         let pitch = (target.width() * 4).next_multiple_of(256);
         let buffer = h.device().create_buffer(&BufferDescriptor {
@@ -320,7 +338,7 @@ impl Desktop {
         buffer.map_async(MapMode::Read, .., |r| r.unwrap());
         h.wait(Some(index)).unwrap();
         let data = buffer.get_mapped_range(..).unwrap();
-        let mut ppm = format!("P6\n{} {}\n255\n", target.width(), target.height()).into_bytes();
+        let mut ppm = Vec::with_capacity((target.width() * target.height() * 3) as usize);
         let red = match target.format() {
             TextureFormat::Bgra8Unorm => 2,
             TextureFormat::Rgba8Unorm => 0,
@@ -332,6 +350,10 @@ impl Desktop {
             }
         }
         ppm
+    }
+
+    pub(crate) fn start_drop(&mut self, path: PathBuf) {
+        self.drop = Some(Arc::new(File(path)));
     }
     fn sample(&mut self) -> Rect {
         for _ in 0..12 {
@@ -443,7 +465,7 @@ impl Desktop {
         );
     }
     pub(crate) fn drop_model(&mut self, path: PathBuf) {
-        self.drop = Some(Arc::new(File(path)));
+        self.start_drop(path);
         wait_for_load(self);
         self.draw(vec![]);
     }
@@ -640,6 +662,16 @@ impl Desktop {
         for (label, path) in [("Export PLY", ply), ("Export SOG", sog)] {
             self.draw(vec![]);
             self.click(self.label(label));
+            let started = std::time::Instant::now();
+            while self.native.app.export_active() {
+                assert!(started.elapsed().as_secs() < 30, "{label} timed out");
+                self.draw(vec![]);
+            }
+            assert_eq!(
+                self.native.app.export_status,
+                Some("menu.export_complete"),
+                "{label} failed, was cancelled or did not start"
+            );
             assert!(path.exists(), "{:?}", self.native.app.export_status);
             println!("ENTRY {label} bytes={}", path.metadata().unwrap().len());
         }

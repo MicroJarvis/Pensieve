@@ -6,7 +6,7 @@ use crate::{
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use pensieve_brush::{BrushPly, BrushViewer};
 use pensieve_core::AssetId;
-use pensieve_gpu::{Gpu, Source};
+use pensieve_gpu::{Budget, Gpu, Source};
 use pensieve_viewport::Navigation;
 use std::{path::Path, time::Duration};
 
@@ -49,6 +49,11 @@ impl Shot {
 
 impl Headless {
     pub fn open(path: &Path) -> Result<Self, Failure> {
+        Self::open_with_budget(path, Budget::default())
+    }
+
+    pub fn open_with_budget(path: &Path, budget: Budget) -> Result<Self, Failure> {
+        budget.validate()?;
         let backends = if cfg!(target_os = "macos") {
             // MoltenVK can be selected ahead of native Metal by PRIMARY on macOS.
             // Headless rendering shares the native brush path with Studio, so use
@@ -58,7 +63,7 @@ impl Headless {
             wgpu::Backends::PRIMARY
         };
         let source = pollster::block_on(Source::request(backends))?;
-        let gpu = Gpu::register(pollster::block_on(source.open())?)?;
+        let gpu = Gpu::register_with_budget(pollster::block_on(source.open())?, budget)?;
         let (brush, _preview) = BrushViewer::attach(&gpu)?;
         let load = if path
             .extension()
@@ -88,6 +93,10 @@ impl Headless {
                 .into_owned(),
         )?;
         Ok(Self { viewer, brush })
+    }
+
+    pub fn budget(&self) -> Budget {
+        self.viewer.gpu().ledger().budget()
     }
 
     /// Studio selection metadata, plus the AABB of Gaussian centers (XYZ).
@@ -141,6 +150,17 @@ impl Headless {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reject_too_small_before_device_or_file_access() {
+        let err = Headless::open_with_budget(Path::new("missing"), Budget::Custom(63))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.downcast_ref(),
+            Some(&pensieve_gpu::BudgetError::Startup)
+        );
+    }
+
     #[test]
     fn reject_silent_clamps_and_overflow() {
         for size in [[0, 1], [1, u32::MAX], [8192, 8192]] {

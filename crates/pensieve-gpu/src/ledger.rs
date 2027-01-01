@@ -1,7 +1,7 @@
 //! Logical byte accounting. Pool pages and driver allocations are observed separately.
 use std::sync::{Arc, Mutex};
 
-/// Initial configuration targets only. All four modes need hardware calibration.
+/// Point capacity supplements the hard logical byte ceiling.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Budget {
     Lite,
@@ -12,6 +12,32 @@ pub enum Budget {
 }
 
 impl Budget {
+    // BrushViewer::attach holds a scalar alongside the 3x5 RGBA8 target.
+    pub const STARTUP_BYTES: u64 = 4 + 3 * 5 * 4;
+
+    pub fn validate(self) -> Result<Self, BudgetError> {
+        if self.bytes() < Self::STARTUP_BYTES {
+            Err(BudgetError::Startup)
+        } else {
+            Ok(self)
+        }
+    }
+
+    /// Use the architecture's SH3 training layout. Eight rows include exactly
+    /// one selection byte. Uploads reserve their actual SH and staging separately.
+    pub fn point_limit(self) -> u64 {
+        match self {
+            Self::Lite => 500_000,
+            Self::Standard => 1_000_000,
+            Self::Pro => 3_000_000,
+            Self::Custom(bytes) => {
+                // Custom is a conservative admission hint for the smallest
+                // legal upload stride. Actual reservations remain authoritative.
+                bytes.saturating_sub(Self::STARTUP_BYTES) / 56
+            }
+        }
+    }
+
     pub const fn bytes(self) -> u64 {
         match self {
             Self::Lite => 2 << 30,
@@ -21,6 +47,72 @@ impl Budget {
         }
     }
 }
+
+impl std::fmt::Display for Budget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lite => f.write_str("lite"),
+            Self::Standard => f.write_str("standard"),
+            Self::Pro => f.write_str("pro"),
+            Self::Custom(bytes) => write!(f, "custom:{bytes}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Budget {
+    type Err = BudgetError;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "lite" => Ok(Self::Lite),
+            "standard" => Ok(Self::Standard),
+            "pro" => Ok(Self::Pro),
+            value => value
+                .strip_prefix("custom:")
+                .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|n| n.parse().ok())
+                .map(Self::Custom)
+                .ok_or(BudgetError::Syntax),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum BudgetError {
+    Syntax,
+    Startup,
+    InUse {
+        bytes: u64,
+    },
+    Points {
+        used: u64,
+        requested: u64,
+        limit: u64,
+    },
+}
+impl std::fmt::Display for BudgetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Syntax => f.write_str("expected lite, standard, pro or custom:BYTES"),
+            Self::Startup => write!(
+                f,
+                "GPU budget cannot cover fixed startup cost of {} bytes",
+                Budget::STARTUP_BYTES
+            ),
+            Self::InUse { bytes } => {
+                write!(f, "GPU budget below {bytes} active and reserved bytes")
+            }
+            Self::Points {
+                used,
+                requested,
+                limit,
+            } => write!(
+                f,
+                "GPU point limit {limit} exceeded ({used} used, {requested} requested)"
+            ),
+        }
+    }
+}
+impl std::error::Error for BudgetError {}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -55,8 +147,14 @@ impl std::error::Error for OverBudget {}
 /// One shared account per registered process owner. No GPU work holds this lock.
 #[derive(Clone, Debug)]
 pub struct AllocationLedger {
+    state: Arc<Mutex<Account>>,
+}
+
+#[derive(Debug, Default)]
+struct Account {
     budget: Budget,
-    state: Arc<Mutex<Snapshot>>,
+    snapshot: Snapshot,
+    points: u64,
 }
 
 impl AllocationLedger {
@@ -67,23 +165,75 @@ impl AllocationLedger {
 
     pub(crate) fn new(budget: Budget) -> Self {
         Self {
-            budget,
-            state: Arc::default(),
+            state: Arc::new(Mutex::new(Account {
+                budget,
+                ..Default::default()
+            })),
         }
     }
 
     pub fn budget(&self) -> Budget {
-        self.budget
+        self.state.lock().unwrap().budget
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        *self.state.lock().unwrap()
+        self.state.lock().unwrap().snapshot
+    }
+
+    pub fn readout(&self) -> (Budget, Snapshot, u64) {
+        let account = self.state.lock().unwrap();
+        (account.budget, account.snapshot, account.points)
+    }
+
+    pub fn change_budget(&self, budget: Budget) -> Result<(), BudgetError> {
+        budget.validate()?;
+        let mut account = self.state.lock().unwrap();
+        let bytes = account.snapshot.active + account.snapshot.reserved;
+        if bytes > budget.bytes() {
+            return Err(BudgetError::InUse { bytes });
+        }
+        let limit = budget.point_limit();
+        if account.points > limit {
+            return Err(BudgetError::Points {
+                used: account.points,
+                requested: 0,
+                limit,
+            });
+        }
+        account.budget = budget;
+        Ok(())
     }
 
     pub fn reserve(&self, bytes: u64) -> Result<Reservation, OverBudget> {
-        let mut state = self.state.lock().unwrap();
-        // Subtract before adding. Every transition preserves reserved + active <= limit.
-        let limit = self.budget.bytes();
+        self.reserve_locked(&mut self.state.lock().unwrap(), bytes, 0)
+    }
+
+    pub(crate) fn reserve_model(
+        &self,
+        bytes: u64,
+        points: u64,
+    ) -> Result<Reservation, crate::AssetError> {
+        let mut account = self.state.lock().unwrap();
+        let limit = account.budget.point_limit();
+        if points > limit - account.points {
+            return Err(crate::AssetError::PointBudget(BudgetError::Points {
+                used: account.points,
+                requested: points,
+                limit,
+            }));
+        }
+        self.reserve_locked(&mut account, bytes, points)
+            .map_err(|e| crate::AssetError::Allocation(crate::AllocationError::Budget(e)))
+    }
+
+    fn reserve_locked(
+        &self,
+        account: &mut Account,
+        bytes: u64,
+        points: u64,
+    ) -> Result<Reservation, OverBudget> {
+        let limit = account.budget.bytes();
+        let state = &mut account.snapshot;
         let available = limit - state.active - state.reserved;
         if bytes > available {
             return Err(OverBudget {
@@ -92,18 +242,20 @@ impl AllocationLedger {
                 limit,
             });
         }
+        account.points += points;
         state.reserved += bytes;
         state.peak_reserved = state.peak_reserved.max(state.reserved);
         state.peak_total = state.peak_total.max(state.active + state.reserved);
         Ok(Reservation(Charge {
             ledger: self.clone(),
             bytes,
+            points,
             active: false,
         }))
     }
 
     pub(crate) fn count_create(&self) -> Result<(), super::AllocationError> {
-        let mut state = self.state.lock().unwrap();
+        let state = &mut self.state.lock().unwrap().snapshot;
         state.create_calls = state
             .create_calls
             .checked_add(1)
@@ -117,11 +269,14 @@ struct Charge {
     ledger: AllocationLedger,
     bytes: u64,
     active: bool,
+    points: u64,
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
-        let mut state = self.ledger.state.lock().unwrap();
+        let mut account = self.ledger.state.lock().unwrap();
+        account.points -= self.points;
+        let state = &mut account.snapshot;
         if self.active {
             state.active -= self.bytes;
         } else {
@@ -145,6 +300,7 @@ impl Reservation {
         Self(Charge {
             ledger: self.0.ledger.clone(),
             bytes,
+            points: 0, // staging bytes never own model capacity
             active: false,
         })
     }
@@ -152,7 +308,7 @@ impl Reservation {
     pub fn commit(self) -> Allocation {
         let mut charge = self.0;
         {
-            let mut state = charge.ledger.state.lock().unwrap();
+            let state = &mut charge.ledger.state.lock().unwrap().snapshot;
             state.reserved -= charge.bytes;
             state.active += charge.bytes;
             state.peak_active = state.peak_active.max(state.active);
@@ -185,6 +341,68 @@ mod tests {
     use std::{sync::Barrier, thread};
 
     #[test]
+    fn quota_boundaries_and_shared_hot_switch() {
+        let ledger = AllocationLedger::new(Budget::default());
+        let uploader = ledger.clone();
+        for (tier, cap) in [
+            (Budget::Lite, 500_000),
+            (Budget::Standard, 1_000_000),
+            (Budget::Pro, 3_000_000),
+            (Budget::Custom(64 + 448), 8),
+        ] {
+            ledger.change_budget(tier).unwrap();
+            assert_eq!(uploader.budget(), tier);
+            assert_eq!(tier.point_limit(), cap);
+            assert_eq!(tier.to_string().parse::<Budget>().unwrap(), tier);
+            let mut pending = uploader.reserve_model(128, cap - 1).unwrap();
+            let staging = pending.split_off(32);
+            let last = ledger.reserve_model(1, 1).unwrap();
+            assert!(matches!(
+                ledger.reserve_model(1, 1),
+                Err(crate::AssetError::PointBudget(_))
+            ));
+            drop(staging);
+            let live = pending.commit();
+            assert_eq!(ledger.readout().2, cap);
+            assert_eq!(
+                ledger.change_budget(Budget::Custom(96)),
+                Err(BudgetError::InUse { bytes: 97 })
+            );
+            assert!(matches!(
+                ledger.change_budget(Budget::Custom(200)),
+                Err(BudgetError::Points { .. })
+            ));
+            assert_eq!(ledger.budget(), tier);
+            drop((last, live));
+            assert_eq!(ledger.readout().2, 0);
+            let hold = ledger.reserve(tier.bytes() - 1).unwrap();
+            assert!(matches!(
+                ledger.reserve_model(2, 1),
+                Err(crate::AssetError::Allocation(_))
+            ));
+            let exact = ledger.reserve_model(1, 1).unwrap();
+            assert!(ledger.reserve(1).is_err());
+            ledger.change_budget(tier).unwrap();
+            drop((hold, exact));
+        }
+    }
+
+    #[test]
+    fn custom_layout_and_overflow() {
+        for bytes in [0, 1, 63] {
+            assert_eq!(Budget::Custom(bytes).validate(), Err(BudgetError::Startup));
+        }
+        assert_eq!(Budget::Custom(64).validate().unwrap().point_limit(), 0);
+        for points in [1, 7, 8, 9, 1_000_000] {
+            let bytes = 64 + points * 56;
+            assert_eq!(Budget::Custom(bytes - 1).point_limit(), points - 1);
+            assert_eq!(Budget::Custom(bytes).point_limit(), points);
+        }
+        assert_eq!(Budget::Custom(u64::MAX).point_limit(), (u64::MAX - 64) / 56);
+        assert!("custom:18446744073709551616".parse::<Budget>().is_err());
+    }
+
+    #[test]
     fn targets_and_limits() {
         for (target, gib) in [(Budget::Lite, 2), (Budget::Standard, 4), (Budget::Pro, 8)] {
             assert_eq!(target.bytes(), gib * 1_073_741_824);
@@ -206,7 +424,7 @@ mod tests {
         let zero = AllocationLedger::new(Budget::Custom(0));
         drop(zero.reserve(0).unwrap().commit());
         assert!(zero.reserve(1).is_err());
-        ledger.state.lock().unwrap().create_calls = u64::MAX;
+        ledger.state.lock().unwrap().snapshot.create_calls = u64::MAX;
         assert!(ledger.count_create().is_err());
         assert_eq!(ledger.snapshot().create_calls, u64::MAX);
     }

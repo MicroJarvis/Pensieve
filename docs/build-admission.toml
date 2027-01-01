@@ -6,8 +6,75 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "12fb8c4388397f50b56e6e867c60baed62ac60ee14700378de6859b8b9058b83"
-inputs_sha256 = "98372583289b4e32a0d766e5ee6207ab4f2a57a5f30c02f51ca3fa248c2efea9"
+inputs_sha256 = "06fbf9421ab70dec2e2339f94e60bc3fc47c0b0c7ea6573ec0d5c4624b404e4b"
 
+
+# UI-P1-F2 (#231), item 611. One published asset per background job.
+[ui_p1_f2]
+base_commit = "0cfb9eab69c451de7c43c4daae965f11d359e84b"
+branch = "ui-p1-f2-single-asset-async-export"
+spec = ["TOP-12", "DRAW-09", "DRAW-10", "DLG-12", "DLG-13"]
+source_inputs = [
+  "apps/studio/src/app.rs",
+  "apps/studio/src/export.rs",
+  "apps/studio/src/jobs.rs",
+  "apps/studio/src/photos.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/src/shell/tests.rs",
+  "apps/studio/tests/single_asset_async_export.rs",
+  "crates/pensieve-application/src/export.rs",
+  "crates/pensieve-application/src/lib.rs",
+  "crates/pensieve-application/src/pipeline.rs",
+  "crates/pensieve-io/src/ply_export.rs",
+  "crates/pensieve-io/src/sog.rs",
+  "crates/pensieve-ui/src/export.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-studio single_asset_async_export::binary_ply_known_frames_and_frozen_revision",
+  "pensieve-studio single_asset_async_export::sog_round_trip_and_v2_rejects_sh4",
+  "pensieve-studio single_asset_async_export::cancellation_and_no_replace_during_writes",
+  "pensieve-studio single_asset_async_export::cancellation_publish_has_one_winner",
+  "pensieve-studio single_asset_async_export::metal::single_asset_native_metal_frames",
+  "pensieve-studio app::shell::fixed_layout_mode_shell_metal",
+  "pensieve-studio export_draft_preflight::export_draft_native_metal_frames",
+  "pensieve-studio asset_versions_instantiate::metal::c6_asset_versions_native_metal",
+  "pensieve-studio exit_workbench_guard::native_metal_close_guard_covers_clean_and_dirty_frames",
+  "pensieve-studio loading_stages::four_stages_keep_point_and_byte_counters_and_card_delay",
+  "pensieve-application pipeline::tests::cancellation_before_final_commit_drops_staging_and_preserves_destination",
+  "pensieve-application pipeline::tests::manual_ply_commit_never_replaces_a_foreign_destination",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
+]
+
+# UI-P1-D5 (#228), item 608. Display preferences only, with the existing
+# transparent native attachment and the existing local synthetic PLY fixture.
+[ui_p1_d5]
+base_commit = "2b6a21d45873a316dc0d64791bcddb0946bf59a2"
+branch = "ui-p1-d5-overlays-backdrop-corners"
+spec = ["VP-06", "VP-08", "VP-10", "VP-11"]
+source_inputs = [
+  "apps/studio/src/app.rs",
+  "apps/studio/src/preferences.rs",
+  "apps/studio/src/shell.rs",
+  "apps/studio/src/shell/tests.rs",
+  "apps/studio/tests/overlays_backdrop_layout.rs",
+  "crates/pensieve-ui/src/hud.rs",
+  "crates/pensieve-ui/src/i18n.rs",
+  "crates/pensieve-viewport/src/model.rs",
+  "crates/pensieve-viewport/src/tests.rs",
+  "docs/build-admission.toml",
+]
+tests = [
+  "pensieve-viewport tests::guide_lines_are_independent_clipped_and_share_display_projection",
+  "pensieve-ui hud::tests::overlay_gesture_keeps_all_button_releases_and_clears_on_empty",
+  "pensieve-ui i18n::tests::keys_and_placeholders_are_equal",
+  "pensieve-studio preferences::tests::overlays_round_trip_independently_and_legacy_preferences_keep_their_language",
+  "pensieve-studio overlays_backdrop_layout::overlays_backdrop_native_metal",
+  "pensieve-studio focus_gizmo_presets::focus_gizmo_presets_native_metal_frames",
+  "pensieve-studio orthographic_picking_projection::native_metal_projection_capsules_and_disabled_hover",
+  "pensieve-studio export_draft_preflight::export_draft_native_metal_frames",
+]
 
 # UI-P1-C6 (#222), item 607. Shared version cards and reversible scene bindings.
 [ui_p1_c6]
@@ -327,9 +394,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "fac9dba8ec7c87085e6e8b00361cdab150a1c52865c2cb469d4202491ef44010"
-test = "fac9dba8ec7c87085e6e8b00361cdab150a1c52865c2cb469d4202491ef44010"
-clippy = "fac9dba8ec7c87085e6e8b00361cdab150a1c52865c2cb469d4202491ef44010"
+all = "c84adfc46ce096b26ba7e177febd297b66ea6967f123a8c0f48334cd6447f417"
+test = "c84adfc46ce096b26ba7e177febd297b66ea6967f123a8c0f48334cd6447f417"
+clippy = "c84adfc46ce096b26ba7e177febd297b66ea6967f123a8c0f48334cd6447f417"
 
 
 [code]
@@ -456,9 +523,9 @@ brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-rend
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"
-all = "c82a428b16c86b647b7ffc2b1c484803964bc0af33407f55cda59fe566939bde"
-test = "c82a428b16c86b647b7ffc2b1c484803964bc0af33407f55cda59fe566939bde"
-clippy = "c82a428b16c86b647b7ffc2b1c484803964bc0af33407f55cda59fe566939bde"
+all = "d7dc7441447a2982aed9908f5451a7200b3e64be34ee8c498c59f28565e8aa14"
+test = "d7dc7441447a2982aed9908f5451a7200b3e64be34ee8c498c59f28565e8aa14"
+clippy = "d7dc7441447a2982aed9908f5451a7200b3e64be34ee8c498c59f28565e8aa14"
 
 # UI-P1-D1 (#224): frame-level Orbit/Fly arbitration with bounded zoom,
 # Clean-mode selection precedence, focus-safe temporary Fly and bilingual HUD.

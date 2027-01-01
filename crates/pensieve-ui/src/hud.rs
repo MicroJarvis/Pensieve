@@ -30,13 +30,113 @@ pub enum Action {
     Projection(ProjectionMode),
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Backdrop {
+    #[default]
+    Charcoal,
+    Dark,
+    Gray,
+    Checker,
+}
+
+impl Backdrop {
+    pub const ALL: [Self; 4] = [Self::Charcoal, Self::Dark, Self::Gray, Self::Checker];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Charcoal => "charcoal",
+            Self::Dark => "dark",
+            Self::Gray => "gray",
+            Self::Checker => "checker",
+        }
+    }
+
+    /// Draw underneath the premultiplied, transparent native viewport.
+    pub fn paint(self, painter: &Painter, rect: Rect, cell: f32) {
+        let color = match self {
+            Self::Charcoal => Color32::from_rgb(18, 19, 21),
+            Self::Dark => Color32::from_rgb(9, 9, 11),
+            Self::Gray => Color32::from_rgb(42, 45, 52),
+            Self::Checker => Color32::from_gray(72),
+        };
+        painter.rect_filled(rect, 0., color);
+        if self == Self::Checker {
+            let mut mesh = egui::Mesh::default();
+            let cell = cell.max(1.);
+            for y in 0..(rect.height() / cell).ceil() as usize {
+                for x in ((y % 2)..(rect.width() / cell).ceil() as usize).step_by(2) {
+                    let tile = Rect::from_min_size(
+                        rect.min + Vec2::new(x as f32, y as f32) * cell,
+                        Vec2::splat(cell),
+                    );
+                    mesh.add_colored_rect(tile.intersect(rect), Color32::from_gray(104));
+                }
+            }
+            painter.add(mesh);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Overlays {
+    pub grid: bool,
+    pub axes: bool,
+    pub backdrop: Backdrop,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameHudState {
+    pub fps: Option<f64>,
+    pub frame_ms: Option<f64>,
+    pub points: u64,
+    pub sh_degree: Option<u32>,
+    pub selected: u64,
+}
+impl FrameHudState {
+    pub fn health_color(self) -> Color32 {
+        match self.fps {
+            None => crate::theme::MUTED,
+            Some(fps) if !fps.is_finite() || fps < 12.0 => crate::theme::DANGER,
+            Some(fps) if fps < 24.0 => crate::theme::WARNING,
+            Some(_) => crate::theme::SUCCESS,
+        }
+    }
+    pub fn line(self, compact: bool) -> String {
+        let fps = self.fps.map_or(String::from("--"), |v| format!("{v:.0}"));
+        let mut out = format!(
+            "● {fps} FPS · {} pts · 选 {} 点",
+            self.points, self.selected
+        );
+        if !compact {
+            let ms = self
+                .frame_ms
+                .map_or(String::from("--"), |v| format!("{v:.1}"));
+            let sh = self
+                .sh_degree
+                .map_or(String::from("SH mixed"), |v| format!("SH{v}"));
+            out = format!(
+                "● {fps} FPS · {ms} ms · {} pts · {sh} · 选 {} 点",
+                self.points, self.selected
+            );
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 pub struct Hud {
+    pub overlays: Overlays,
+    trigger: Option<Rect>,
+    card: Option<Rect>,
+    badge: Option<Rect>,
+    inspect_label: Option<Rect>,
+    buttons: Vec<PointerButton>,
     axis_rect: Option<Rect>,
     focus_rect: Option<Rect>,
     inspect_rect: Option<Rect>,
     mode_rect: Option<Rect>,
     projection_rect: Option<Rect>,
+    telemetry_rect: Option<Rect>,
     ortho_disabled: bool,
     axis_points: [(Pos2, AxisPreset, f32); 6],
     pointer: Option<Pos2>,
@@ -48,28 +148,257 @@ pub struct Hud {
 }
 
 impl Hud {
-    pub fn clear(&mut self) {
-        self.axis_rect = None;
-        self.focus_rect = None;
-        self.inspect_rect = None;
-        self.mode_rect = None;
-        self.projection_rect = None;
-        self.dragging = false;
-        self.drag_last = None;
-        self.pending.clear();
-        self.pointer = None;
-        self.ortho_disabled = false;
-        self.focus_enabled = false;
+    pub fn show_telemetry(&mut self, painter: &Painter, viewport: Rect, state: FrameHudState) {
+        self.telemetry_rect = None;
+        if !viewport.is_positive() {
+            return;
+        }
+        let compact = viewport.width() < 960.;
+        let text = state.line(compact);
+        let rect = Rect::from_min_size(
+            viewport.left_bottom() + Vec2::new(12., -32.),
+            Vec2::new(
+                (text.len() as f32 * 7.2 + 18.)
+                    .min(viewport.width() - 24.)
+                    .max(120.),
+                22.,
+            ),
+        );
+        self.telemetry_rect = Some(rect);
+        painter.rect_filled(rect, 7., Color32::from_rgba_unmultiplied(22, 28, 40, 220));
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::monospace(11.5),
+            state.health_color(),
+        );
     }
 
-    pub fn rects(&self) -> [Option<Rect>; 5] {
+    pub fn clear(&mut self) {
+        *self = Self {
+            overlays: self.overlays,
+            ..Default::default()
+        };
+    }
+
+    pub fn rects(&self) -> [Option<Rect>; 10] {
         [
             self.axis_rect,
             self.focus_rect,
             self.inspect_rect,
             self.mode_rect,
             self.projection_rect,
+            self.trigger,
+            self.card,
+            self.badge,
+            self.inspect_label,
+            self.telemetry_rect,
         ]
+    }
+
+    pub fn open(&self) -> bool {
+        self.card.is_some()
+    }
+
+    fn options(card: Rect) -> [Rect; 6] {
+        let at = |x, y, w, h| Rect::from_min_size(card.min + Vec2::new(x, y), Vec2::new(w, h));
+        [
+            at(8., 6., 208., 25.),
+            at(8., 32., 208., 25.),
+            at(8., 82., 49., 43.),
+            at(61., 82., 49., 43.),
+            at(114., 82., 49., 43.),
+            at(167., 82., 49., 43.),
+        ]
+    }
+
+    /// Process edges in their original order. An outside press owns its
+    /// matching release even after dismissal, including across frames.
+    pub fn overlay_event(&mut self, event: &Event) -> bool {
+        match *event {
+            Event::PointerGone | Event::WindowFocused(false) => {
+                self.buttons.clear();
+                self.card = None;
+                false
+            }
+            Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                ..
+            } => {
+                let trigger = self.trigger.filter(|r| r.contains(pos));
+                if !pressed {
+                    let owned = self.buttons.contains(&button);
+                    self.buttons.retain(|b| *b != button);
+                    return owned || self.open();
+                }
+                if !self.buttons.is_empty() {
+                    self.buttons.push(button);
+                    return true;
+                }
+                if let Some(rect) = trigger {
+                    if button == PointerButton::Primary {
+                        self.card = (!self.open()).then(|| {
+                            Rect::from_min_size(
+                                rect.right_bottom() + Vec2::new(-224., 6.),
+                                Vec2::new(224., 132.),
+                            )
+                        });
+                    }
+                } else if let Some(card) = self.card {
+                    if !card.contains(pos) {
+                        self.card = None;
+                    } else if button == PointerButton::Primary
+                        && let Some(i) = Self::options(card).iter().position(|r| r.contains(pos))
+                    {
+                        match i {
+                            0 => self.overlays.grid = !self.overlays.grid,
+                            1 => self.overlays.axes = !self.overlays.axes,
+                            _ => self.overlays.backdrop = Backdrop::ALL[i - 2],
+                        }
+                    }
+                } else {
+                    return false;
+                }
+                self.buttons.push(button);
+                true
+            }
+            Event::Key {
+                key: Key::Escape,
+                pressed: true,
+                ..
+            } if self.open() => {
+                self.card = None;
+                true
+            }
+            Event::PointerMoved(pos) => {
+                self.pointer = Some(pos);
+                self.open() || !self.buttons.is_empty()
+            }
+            Event::MouseMoved(_)
+            | Event::MouseWheel { .. }
+            | Event::Zoom(_)
+            | Event::Rotate(_)
+            | Event::Touch { .. } => self.open() || !self.buttons.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn paint_overlays(&mut self, painter: &Painter, trigger: Rect, language: Language) {
+        let tr = |key| i18n::text(key, language).unwrap();
+        let font = egui::TextStyle::Small.resolve(&painter.ctx().global_style());
+        let blue = Color32::from_rgb(59, 130, 246);
+        let panel = Color32::from_rgba_unmultiplied(29, 32, 38, 242);
+        let white = Color32::from_rgb(229, 233, 241);
+        let muted = Color32::from_rgb(172, 182, 199);
+        let line = Color32::from_rgb(72, 80, 96);
+        self.trigger = Some(trigger);
+        painter.rect_filled(trigger, 7., if self.open() { blue } else { panel });
+        // The bundled Latin font lacks U+25BE. Preserve the accessible
+        // label and draw its disclosure triangle even without that glyph.
+        let label = tr("hud.overlays");
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            label.trim_end_matches('▾'),
+            0.,
+            egui::TextFormat::simple(font.clone(), Color32::WHITE),
+        );
+        job.append(
+            "▾",
+            0.,
+            egui::TextFormat::simple(font.clone(), Color32::TRANSPARENT),
+        );
+        let galley = painter.layout_job(job);
+        let origin = trigger.center() - galley.size() * 0.5;
+        let tip = trigger.center() + Vec2::new(galley.size().x * 0.5 - 3., 2.);
+        painter.galley(origin, galley, Color32::WHITE);
+        painter.add(egui::Shape::convex_polygon(
+            vec![tip, tip + Vec2::new(-3.5, -4.), tip + Vec2::new(3.5, -4.)],
+            Color32::WHITE,
+            Stroke::NONE,
+        ));
+        let Some(card) = &mut self.card else {
+            return;
+        };
+        *card = Rect::from_min_size(trigger.right_bottom() + Vec2::new(-224., 6.), card.size());
+        painter.rect_filled(*card, 9., panel);
+        painter.rect_stroke(*card, 9., (1., line), egui::StrokeKind::Inside);
+        let options = Self::options(*card);
+        for (i, (key, on)) in [
+            ("hud.grid", self.overlays.grid),
+            ("menu.axes", self.overlays.axes),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = options[i];
+            if self.pointer.is_some_and(|p| r.contains(p)) {
+                painter.rect_filled(r, 5., Color32::from_white_alpha(16));
+            }
+            painter.text(
+                r.left_center() + Vec2::new(6., 0.),
+                egui::Align2::LEFT_CENTER,
+                tr(key),
+                font.clone(),
+                white,
+            );
+            if i == 0 {
+                painter.text(
+                    r.right_center() - Vec2::new(44., 0.),
+                    egui::Align2::RIGHT_CENTER,
+                    "G",
+                    font.clone(),
+                    muted,
+                );
+            }
+            let center = r.right_center() - Vec2::new(19., 0.);
+            painter.rect_filled(
+                Rect::from_center_size(center, Vec2::new(28., 16.)),
+                8.,
+                if on { blue } else { line },
+            );
+            painter.circle_filled(
+                center + Vec2::new(if on { 6. } else { -6. }, 0.),
+                6.,
+                Color32::WHITE,
+            );
+        }
+        painter.hline(
+            card.left() + 12. ..=card.right() - 12.,
+            card.top() + 59.,
+            (1., line),
+        );
+        painter.text(
+            card.min + Vec2::new(14., 70.),
+            egui::Align2::LEFT_CENTER,
+            tr("hud.backdrop"),
+            font.clone(),
+            muted,
+        );
+        for ((value, key), rect) in Backdrop::ALL
+            .into_iter()
+            .zip(["hud.charcoal", "hud.dark", "hud.gray", "hud.checker"])
+            .zip(&options[2..])
+        {
+            let mut swatch = rect.shrink(4.);
+            swatch.set_height(17.);
+            value.paint(painter, swatch, 5.);
+            let stroke = if value == self.overlays.backdrop {
+                (2., blue)
+            } else {
+                (1., line)
+            };
+            painter.rect_stroke(*rect, 5., stroke, egui::StrokeKind::Inside);
+            painter.text(
+                rect.center_bottom() - Vec2::new(0., 11.),
+                egui::Align2::CENTER_CENTER,
+                tr(key),
+                egui::FontId::proportional(10.),
+                white,
+            );
+        }
     }
 
     pub fn captures(&self, pos: Pos2) -> bool {
@@ -269,6 +598,8 @@ impl Hud {
             return;
         }
         self.focus_enabled = focus_enabled;
+        self.badge = None;
+        self.inspect_label = None;
 
         let axis = Rect::from_min_size(
             Pos2::new(viewport.right() - 12. - 64., viewport.top() + 12.),
@@ -287,7 +618,7 @@ impl Hud {
                 AxisPreset::NegativeZ,
             ])
             .map(|([x, y, z], preset)| {
-                let point = axis.center() + Vec2::new(x, -y) * 24.;
+                let point = axis.center() + Vec2::new(x, -y) * 20.;
                 (point, preset, z)
             })
             .collect::<Vec<_>>()
@@ -325,7 +656,7 @@ impl Hud {
             let radius = if hovered { 7.5 } else { 6.5 };
             let alpha = if near { 245 } else { 105 };
             if hovered {
-                painter.circle_stroke(point, radius + 4., Stroke::new(2., Color32::WHITE));
+                painter.circle_stroke(point, radius + 3., Stroke::new(2., Color32::WHITE));
             }
             painter.circle_filled(
                 point,
@@ -338,18 +669,25 @@ impl Hud {
                 AxisPreset::PositiveZ | AxisPreset::NegativeZ => "hud.axis_z",
                 _ => "hud.axis_x",
             };
+            // Keep labels inside the projected dots so that text never
+            // extends into a neighboring capsule or over a different axis.
+            let label = i18n::text(label_key, language)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
             painter.text(
-                point + Vec2::new(0., 12.),
-                egui::Align2::CENTER_TOP,
-                i18n::text(label_key, language).unwrap_or(label_key),
-                egui::TextStyle::Small.resolve(&egui::Style::default()),
-                Color32::from_rgba_unmultiplied(220, 230, 245, alpha),
+                point,
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(10.),
+                Color32::from_white_alpha(alpha),
             );
         }
         if hover {
             painter.circle_stroke(
                 axis.center(),
-                33.,
+                31.5,
                 Stroke::new(1., Color32::from_rgba_unmultiplied(220, 230, 255, 130)),
             );
         }
@@ -361,18 +699,38 @@ impl Hud {
                 ("hud.right", AxisPreset::Right),
                 ("hud.isometric", AxisPreset::Isometric),
             ];
-            let width = (labels.len() as f32 * 64. + 16.).min(viewport.width() - 16.);
-            let left = (viewport.center().x - width * 0.5)
-                .min(axis.left() - width - 8.)
-                .max(viewport.left() + 8.);
-            let top = if left + width <= axis.left() - 8. {
-                viewport.top() + 12.
-            } else {
-                (axis.bottom() + 8.).min(viewport.bottom() - 36.)
-            };
-            let bar = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, 28.));
+            let top = viewport.top() + if fly { 76. } else { 12. };
+            let label =
+                Rect::from_min_size(Pos2::new(viewport.left() + 12., top), Vec2::new(96., 28.));
+            self.inspect_label = Some(label);
+            let bg = Color32::from_rgba_unmultiplied(39, 42, 48, 235);
+            painter.rect_filled(label, 8., bg);
+            painter.text(
+                label.center(),
+                egui::Align2::CENTER_CENTER,
+                i18n::text("hud.inspect_view", language).unwrap(),
+                egui::TextStyle::Small.resolve(&painter.ctx().global_style()),
+                Color32::WHITE,
+            );
+            let width = (viewport.width() - 340.).clamp(144., 272.);
+            let mut bar = Rect::from_center_size(
+                Pos2::new(viewport.center().x, top + 14.),
+                Vec2::new(width, 28.),
+            );
+            if bar.left() < label.right() + 8. || bar.right() > viewport.right() - 124. {
+                bar = Rect::from_min_size(
+                    Pos2::new(viewport.left() + 12., label.bottom() + 8.),
+                    bar.size(),
+                );
+            }
             self.inspect_rect = Some(bar);
-            painter.rect_filled(bar, 8., Color32::from_rgba_unmultiplied(22, 28, 40, 230));
+            painter.rect_filled(bar, 12., bg);
+            painter.rect_stroke(
+                bar,
+                12.,
+                (1., Color32::from_rgb(46, 50, 58)),
+                egui::StrokeKind::Inside,
+            );
             let item_width = (bar.width() - 16.) / labels.len() as f32;
             for (index, (key, _)) in labels.into_iter().enumerate() {
                 let item = Rect::from_min_size(
@@ -387,7 +745,11 @@ impl Hud {
                 painter.text(
                     item.center(),
                     egui::Align2::CENTER_CENTER,
-                    i18n::text(key, language).unwrap_or(key),
+                    if width < 252. && language == Language::En {
+                        ["F", "T", "R", "Iso"][index]
+                    } else {
+                        i18n::text(key, language).unwrap()
+                    },
                     egui::TextStyle::Small.resolve(&egui::Style::default()),
                     color,
                 );
@@ -457,15 +819,18 @@ impl Hud {
         self.ortho_disabled = playing;
         let fits = |rect: Rect| {
             viewport.shrink(6.).contains_rect(rect)
-                && [Some(axis), Some(focus), self.inspect_rect, avoid]
-                    .into_iter()
-                    .flatten()
-                    .all(|other| !rect.intersects(other))
+                && [
+                    Some(axis),
+                    Some(focus),
+                    self.inspect_rect,
+                    self.telemetry_rect,
+                    avoid,
+                ]
+                .into_iter()
+                .flatten()
+                .all(|other| !rect.intersects(other))
         };
-        let top = self
-            .inspect_rect
-            .map_or(axis.bottom(), |bar| bar.bottom().max(axis.bottom()))
-            + 12.;
+        let top = axis.bottom() + 8.;
         let size = Vec2::new(112., 24.);
         let mode = Rect::from_min_size(Pos2::new(axis.right() - size.x, top), size);
         let lens = mode.translate(Vec2::new(0., 28.));
@@ -526,7 +891,19 @@ impl Hud {
                 viewport.left_bottom() + Vec2::new(12., -36.),
                 Vec2::new(56., 24.),
             );
-            if fits(badge) && !self.projection_rect.is_some_and(|r| r.intersects(badge)) {
+            let badge = [
+                badge,
+                self.telemetry_rect
+                    .map(|rect| badge.translate(Vec2::new(rect.right() + 8. - badge.left(), 0.)))
+                    .unwrap_or(badge),
+                self.telemetry_rect
+                    .map(|rect| badge.translate(Vec2::new(0., rect.top() - 8. - badge.bottom())))
+                    .unwrap_or(badge),
+            ]
+            .into_iter()
+            .find(|candidate| fits(*candidate));
+            if let Some(badge) = badge {
+                self.badge = Some(badge);
                 painter.rect_filled(badge, 8., background);
                 painter.text(
                     badge.center(),
@@ -536,6 +913,13 @@ impl Hud {
                     Color32::WHITE,
                 );
             }
+        }
+        let trigger = lens.translate(Vec2::new(0., 30.));
+        if self.projection_rect.is_some() && viewport.contains_rect(trigger) {
+            self.paint_overlays(painter, trigger, language);
+        } else {
+            self.trigger = None;
+            self.card = None;
         }
     }
 
@@ -610,5 +994,91 @@ impl AxisPreset {
             }
         }
         target
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_gesture_keeps_all_button_releases_and_clears_on_empty() {
+        let mut hud = Hud::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(924., 832.));
+        let ctx = egui::Context::default();
+        let draw = |hud: &mut Hud, scene| {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                hud.show(
+                    ui.painter(),
+                    viewport,
+                    Navigation::default(),
+                    scene,
+                    true,
+                    false,
+                    Language::En,
+                )
+            });
+            output.textures_delta.clear();
+        };
+        draw(&mut hud, true);
+        let trigger = hud.trigger.unwrap().center();
+        let edge = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        };
+        use PointerButton::{Primary, Secondary};
+        assert!(hud.overlay_event(&edge(trigger, Secondary, true)));
+        assert!(hud.overlay_event(&edge(trigger, Secondary, false)));
+        assert!(!hud.open());
+        for pressed in [true, false] {
+            assert!(hud.overlay_event(&edge(trigger, Primary, pressed)));
+        }
+        let card = hud.card.unwrap();
+        assert!(hud.overlay_event(&edge(viewport.center(), Secondary, true)));
+        assert!(!hud.open());
+        assert!(hud.overlay_event(&edge(viewport.center(), Primary, true)));
+        assert!(hud.overlay_event(&edge(trigger, Secondary, false)));
+        assert!(hud.overlay_event(&Event::PointerMoved(viewport.center())));
+        assert!(hud.overlay_event(&edge(viewport.center(), Primary, false)));
+        assert!(!hud.overlay_event(&edge(card.center(), Primary, true)));
+        assert!(hud.overlay_event(&edge(trigger, Primary, true)));
+        draw(&mut hud, false);
+        assert!(hud.rects().iter().all(Option::is_none));
+        assert!(!hud.overlay_event(&edge(trigger, Primary, true)));
+        assert!(!hud.captures(card.center()));
+    }
+}
+
+#[cfg(test)]
+mod frame_hud_tests {
+    use super::*;
+    #[test]
+    fn frame_hud_exact_thresholds_and_mixed_label() {
+        assert_eq!(
+            FrameHudState {
+                fps: Some(12.),
+                ..Default::default()
+            }
+            .health_color(),
+            crate::theme::WARNING
+        );
+        assert_eq!(
+            FrameHudState {
+                fps: Some(24.),
+                ..Default::default()
+            }
+            .health_color(),
+            crate::theme::SUCCESS
+        );
+        assert!(
+            FrameHudState {
+                sh_degree: None,
+                ..Default::default()
+            }
+            .line(false)
+            .contains("SH mixed")
+        );
     }
 }

@@ -389,3 +389,92 @@ impl ModelRequest {
         }
     }
 }
+
+impl crate::Frustum {
+    /// Transient navigation guides in NDC. Keep these separate from baked
+    /// crop/selection wires so toggling them does not invalidate a frame.
+    /// Batches are the neutral grid followed by X, Y and Z respectively.
+    pub fn guide_lines(
+        &self,
+        projection: ProjectionMode,
+        grid: bool,
+        axes: bool,
+    ) -> [Vec<[[f32; 2]; 2]>; 4] {
+        let camera = self.0;
+        let k = camera.intrinsics;
+        let near = camera.clip.near();
+        let far = camera.clip.far();
+        // Navigation::camera sets near to one quarter of the clamped
+        // eye-to-pivot distance. Use the displayed pose even during a drag.
+        let distance = near * 4.;
+        let project = |p: DVec3| {
+            let denominator = match projection {
+                ProjectionMode::Perspective => p.z,
+                ProjectionMode::Orthographic => distance,
+            };
+            k.screen_ndc(k.focal() * (p.truncate() / denominator) + k.center())
+        };
+        let mut batches: [Vec<_>; 4] = Default::default();
+        let mut segment = |index: usize, start, end| {
+            let [mut a, mut b] = [start, end].map(|p| camera.pose.view_point(p, camera.clip));
+            if a.z > b.z {
+                std::mem::swap(&mut a, &mut b);
+            }
+            if b.z < near || a.z > far {
+                return;
+            }
+            if a.z < near {
+                a = a.lerp(b, (near - a.z) / (b.z - a.z));
+            }
+            if b.z > far {
+                b = a.lerp(b, (far - a.z) / (b.z - a.z));
+            }
+            let [a, b] = [a, b].map(project);
+            // Clip in f64 before converting to egui points. A line may cross
+            // the image even when neither endpoint is on screen.
+            let delta = b - a;
+            let (mut lo, mut hi) = (0_f64, 1_f64);
+            for i in 0..2 {
+                if delta[i] == 0. {
+                    if a[i].abs() > 1. {
+                        return;
+                    }
+                } else {
+                    let s = (-1. - a[i]) / delta[i];
+                    let t = (1. - a[i]) / delta[i];
+                    lo = lo.max(s.min(t));
+                    hi = hi.min(s.max(t));
+                }
+            }
+            if lo < hi && delta.is_finite() && delta.length_squared() > 1e-14 {
+                batches[index].push([lo, hi].map(|t| (a + t * delta).as_vec2().to_array()));
+            }
+        };
+        // Snap spacing to powers of two and anchor to the world origin. A
+        // bounded patch follows the eye along the horizontal XZ plane.
+        let step = 2_f64.powf((distance / 12.).log2().round());
+        let extent = 32. * step;
+        if grid {
+            let eye = camera.pose.center();
+            let center = DVec3::new(eye.x, 0., eye.z);
+            for (line, other) in [(DVec3::X, DVec3::Z), (DVec3::Z, DVec3::X)] {
+                let base = (center.dot(other) / step).round();
+                for offset in -32..=32 {
+                    let n = base + f64::from(offset);
+                    if axes && n == 0. {
+                        continue;
+                    }
+                    let mid = other * (n * step) + line * center.dot(line);
+                    segment(0, mid - extent * line, mid + extent * line);
+                }
+            }
+        }
+        if axes {
+            for (i, direction) in [DVec3::X, DVec3::Y, DVec3::Z].into_iter().enumerate() {
+                let mid = direction * camera.pose.center().dot(direction);
+                segment(i + 1, mid - extent * direction, mid + extent * direction);
+            }
+        }
+        batches
+    }
+}

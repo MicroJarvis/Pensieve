@@ -247,6 +247,7 @@ pub fn scene_panels(
             collapsed: &BTreeSet::new(),
             rect: &mut None,
             rename: &mut rename,
+            export_active: false,
         },
         selected,
         active,
@@ -260,6 +261,7 @@ pub struct ScenePanelState<'a> {
     pub collapsed: &'a BTreeSet<SceneNodeId>,
     pub rect: &'a mut Option<egui::Rect>,
     pub rename: &'a mut Option<(SceneNodeId, String)>,
+    pub export_active: bool,
 }
 
 pub fn scene_panels_with_state(
@@ -289,6 +291,7 @@ pub fn scene_panels_with_state(
                             viewer,
                             selected,
                             read_only,
+                            state.export_active,
                             language,
                             "",
                             state.collapsed,
@@ -315,6 +318,7 @@ pub fn scene_panels_with_state(
                         viewer,
                         selected,
                         read_only,
+                        state.export_active,
                         language,
                         "",
                         state.collapsed,
@@ -342,6 +346,7 @@ pub fn scene_tree(
     viewer: &mut Viewer,
     selected: &BTreeSet<SceneNodeId>,
     read_only: bool,
+    export_active: bool,
     language: Language,
     query: &str,
     collapsed: &BTreeSet<SceneNodeId>,
@@ -576,6 +581,7 @@ pub fn scene_tree(
                     node_menu(
                         menu,
                         read_only,
+                        export_active,
                         is_selected && merge_available(viewer, selected),
                         language,
                         &mut actions,
@@ -634,6 +640,7 @@ pub fn scene_tree(
 fn node_menu(
     menu: &mut Ui,
     read_only: bool,
+    export_active: bool,
     merge_available: bool,
     language: Language,
     actions: &mut Vec<SceneAction>,
@@ -686,14 +693,20 @@ fn node_menu(
         actions.push(SceneAction::Menu(MenuAction::MergeSelected));
         menu.close();
     }
-    menu_item(
-        menu,
-        "scene.menu.export_selected",
-        menu_enabled(MenuAction::ExportSelected, read_only, merge_available),
-        language,
-        actions,
-        MenuAction::ExportSelected,
-    );
+    let export = menu
+        .add_enabled(
+            menu_enabled(MenuAction::ExportSelected, read_only, merge_available) && !export_active,
+            Button::new(text("scene.menu.export_selected", language)),
+        )
+        .on_disabled_hover_text(if export_active {
+            text("export.busy_hint", language)
+        } else {
+            text("project.readonly_hint", language)
+        });
+    if export.clicked() {
+        actions.push(SceneAction::Menu(MenuAction::ExportSelected));
+        menu.close();
+    }
     menu_item(
         menu,
         "scene.menu.import_model",

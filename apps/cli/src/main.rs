@@ -1,13 +1,46 @@
 //! One JSON line on stdout. Backend tracing is confined to stderr.
 mod project;
 use pensieve_application::headless::{Headless, Shot, ShotError};
-use pensieve_application::pipeline::{BatchConfig, read_config, run_queue};
+use pensieve_application::pipeline::{BatchConfig, read_config, run_queue_with_budget};
 use pensieve_cli::checkpoint;
+use pensieve_gpu::Budget;
 use serde_json::{Value, json};
 use std::{env, path::Path, process::ExitCode};
 
-const USAGE: &str = "project apply PATH ACTION.json [--interactive] | project check PATH | project recover PATH --generation N | edit TRAINING_DIR --script FILE.json | run --config job.json | batch --config batch.json | inspect INPUT.(ply|sog) | render INPUT.(ply|sog) --camera YAW PITCH ZOOM --size WIDTH HEIGHT --output FILE.png";
+const USAGE: &str = "project apply PATH ACTION.json [--interactive] | project check PATH | project recover PATH --generation N | edit TRAINING_DIR --script FILE.json | run --config job.json | batch --config batch.json | inspect INPUT.(ply|sog) | render INPUT.(ply|sog) --camera YAW PITCH ZOOM --size WIDTH HEIGHT --output FILE.png (inspect/render/run/batch accept trailing --budget lite|standard|pro|custom:BYTES or --budget-config FILE.json)";
 type Error = (&'static str, String);
+
+fn budget_args(args: &[String]) -> Result<(&[String], Budget), Error> {
+    let [rest @ .., flag, value] = args else {
+        return Ok((args, Budget::default()));
+    };
+    let invalid = |e: pensieve_gpu::BudgetError| ("budget", e.to_string());
+    let budget: Budget = match flag.as_str() {
+        "--budget" => value.parse().map_err(invalid)?,
+        "--budget-config" => {
+            let bytes = read_config(Path::new(value)).map_err(|e| ("config", e.to_string()))?;
+            let config: Value =
+                serde_json::from_slice(&bytes).map_err(|e| ("config", e.to_string()))?;
+            let object = config
+                .as_object()
+                .ok_or_else(|| ("config", "expected JSON object".into()))?;
+            match object.get("gpu_budget") {
+                None => Budget::default(),
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| invalid(pensieve_gpu::BudgetError::Syntax))?
+                    .parse()
+                    .map_err(invalid)?,
+            }
+        }
+        _ => return Ok((args, Budget::default())),
+    };
+    Ok((rest, budget.validate().map_err(invalid)?))
+}
+
+fn readout(budget: Budget) -> Value {
+    json!({"gpu_budget":budget.to_string(),"bytes":budget.bytes(),"point_limit":budget.point_limit()})
+}
 
 fn run(args: &[String]) -> Result<Value, Error> {
     let usage = || ("usage", USAGE.to_owned());
@@ -57,6 +90,7 @@ fn run(args: &[String]) -> Result<Value, Error> {
         }
         return project::run::<pensieve_project::Project>(input, rest);
     }
+    let (rest, budget) = budget_args(rest)?;
     if matches!(command.as_str(), "run" | "batch") {
         let [path] = rest else { return Err(usage()) };
         if input != "--config" {
@@ -69,8 +103,11 @@ fn run(args: &[String]) -> Result<Value, Error> {
             BatchConfig::parse(&bytes)
         }
         .map_err(|e| ("config", format!("{path}: {e}")))?;
-        let queue = run_queue(batch).map_err(|e| ("config", e.to_string()))?;
+        let queue = run_queue_with_budget(batch, budget).map_err(|e| ("config", e.to_string()))?;
         let mut value = serde_json::to_value(&queue).map_err(|e| ("summary", e.to_string()))?;
+        if let Some(ledger) = pensieve_gpu::Gpu::global_ledger() {
+            value["budget"] = readout(ledger.budget());
+        }
         value["schema"] = json!(1);
         value["command"] = json!(command);
         value["status"] = json!(match queue.exit_code {
@@ -116,12 +153,12 @@ fn run(args: &[String]) -> Result<Value, Error> {
         }
         _ => return Err(usage()),
     };
-    let session =
-        Headless::open(Path::new(input)).map_err(|e| ("load", format!("{input}: {e}")))?;
+    let session = Headless::open_with_budget(Path::new(input), budget)
+        .map_err(|e| ("load", format!("{input}: {e}")))?;
     let (info, [min, max]) = session.inspect();
     let mut report = json!({
         "schema":1, "status":"ok", "command":command, "input":input,
-        "points":info.points,"bounds":{"min":min, "max":max},
+        "budget":readout(session.budget()),"points":info.points,"bounds":{"min":min, "max":max},
         "metadata":{"name":info.name,"sh_count":info.sh_count,"bytes":info.bytes,
             "asset":info.version.asset.0,"topology":info.version.topology,"data":info.version.data}
     });
@@ -175,4 +212,45 @@ fn batch(p: pensieve_project::save_generation::Progress) -> bool {
         json!({"writing":p.generation,"units":p.completed_units,"pid":std::process::id()})
     );
     proceed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn budget_config_matches_studio_and_rejects_bad_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("prefs.json");
+        let args = ["--budget-config".into(), file.display().to_string()];
+        std::fs::write(&file, b"{}").unwrap();
+        assert_eq!(budget_args(&args).unwrap().1, Budget::Standard);
+        for tier in [
+            Budget::Lite,
+            Budget::Standard,
+            Budget::Pro,
+            Budget::Custom(4 << 30),
+        ] {
+            std::fs::write(&file, readout(tier).to_string()).unwrap();
+            assert_eq!(budget_args(&args).unwrap().1, tier);
+            assert_eq!(
+                budget_args(&["--budget".into(), tier.to_string()])
+                    .unwrap()
+                    .1,
+                tier
+            );
+        }
+        for invalid in [
+            "custom:63",
+            "custom:-1",
+            "other",
+            "custom:18446744073709551616",
+        ] {
+            assert_eq!(
+                budget_args(&["--budget".into(), invalid.into()])
+                    .unwrap_err()
+                    .0,
+                "budget"
+            );
+        }
+    }
 }
