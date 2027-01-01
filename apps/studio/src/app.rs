@@ -3318,6 +3318,19 @@ impl Studio {
                     ui.toggle_value(&mut self.compact_scene, "Scene");
                 }
                 let clicked = ui.checkbox(&mut visible, if self.input.is_some() { "Visible" } else { "Visible (V)" }).changed();
+                let mut center_alpha = self.preferences.overlays.centers_alpha;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut center_alpha, 20..=100)
+                            .text(pensieve_ui::i18n::text("overlay.opacity", self.preferences.language).unwrap()),
+                    )
+                    .changed()
+                {
+                    self.update_overlays(pensieve_ui::hud::Overlays {
+                        centers_alpha: center_alpha,
+                        ..self.preferences.overlays
+                    });
+                }
                 let toggle = self.input.is_none() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::V));
                 if toggle && !clicked {
                     visible = !visible;
@@ -3541,6 +3554,10 @@ impl Studio {
                 self.hud.clear();
                 request
             };
+            let request = request.with_center_overlay(
+                self.preferences.overlays.centers && editing.is_none(),
+                self.preferences.overlays.centers_opacity(),
+            );
             let presented_instances = request
                 .instances()
                 .map(|instances| {

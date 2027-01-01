@@ -394,6 +394,12 @@ entries![
         "LEFT-{undo} · 游标 {cursor} · 分支 {branch} · {bytes} B · {records} 条 · 重做 {redo}",
         "LEFT-{undo} · cursor {cursor} · branch {branch} · {bytes} B · {records} records · redo {redo}"
     ),
+    ("dock.history_branch", "目标分支", "Target branch"),
+    (
+        "dock.history_branch_value",
+        "分支 {branch}",
+        "Branch {branch}"
+    ),
     (
         "dock.history_record",
         "v{version} · {bytes} B",
@@ -426,6 +432,35 @@ entries![
     ),
     ("editor.waiting_gpu", "等待 GPU…", "Waiting for GPU…"),
     ("editor.working", "处理中…", "Working…"),
+    (
+        "editor.not_ready",
+        "编辑器尚未就绪",
+        "Editor is not ready yet"
+    ),
+    (
+        "editor.failed",
+        "编辑器启动失败：{error}",
+        "Editor failed to start: {error}"
+    ),
+    ("editor.reopen", "重新打开检查点", "Reopen checkpoint"),
+    ("editor.back_viewer", "返回视图", "Back to viewer"),
+    (
+        "editor.title",
+        "编辑已保存的训练检查点",
+        "Edit a saved training checkpoint"
+    ),
+    (
+        "editor.project_dir",
+        "训练工程目录",
+        "Project training directory"
+    ),
+    (
+        "editor.script_hint",
+        "可选 JSON 脚本，支持 Run、step、instance 和 camera",
+        "Optional JSON script with Run, step, instance and camera"
+    ),
+    ("editor.open_checkpoint", "打开检查点", "Open checkpoint"),
+    ("editor.replay", "回放脚本", "Replay script"),
     (
         "editor.worker",
         "Metal 编辑命令正在工作线程运行。",
@@ -539,6 +574,7 @@ entries![
     ("drawer.histogram", "数据直方图", "Splat Data"),
     ("drawer.jobs", "任务与训练曲线", "Jobs & Curves"),
     ("overlay.centers", "点中心模式", "Centers"),
+    ("overlay.opacity", "点中心透明度", "Center opacity"),
     ("overlay.xray", "穿透拾取", "X-Ray Pick"),
     ("overlay.wipe", "前后对比", "Split Wipe"),
     ("modifier.stack", "非破坏性修改器栈", "Modifier Stack"),

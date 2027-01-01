@@ -279,6 +279,49 @@ impl Shell {
 }
 
 impl Studio {
+    fn checkout_document_history(&mut self, branch: usize, cursor: usize) -> Result<(), String> {
+        let (old_branch, old_cursor) = self
+            .editor_document
+            .as_ref()
+            .map(|document| {
+                let history = document.document.history();
+                (history.branch, history.cursor)
+            })
+            .ok_or("Studio document is unavailable")?;
+        let result = self
+            .editor_document
+            .as_mut()
+            .ok_or("Studio document is unavailable")?
+            .document
+            .checkout(branch, cursor)
+            .map_err(str::to_owned);
+        result?;
+        self.evaluated_instances.clear();
+        let nodes = self
+            .viewer
+            .rows()
+            .into_iter()
+            .filter_map(|row| {
+                (row.effective
+                    && matches!(
+                        row.node.kind,
+                        pensieve_application::viewer::NodeKind::Instance(_)
+                    ))
+                .then_some(row.id)
+            })
+            .collect::<Vec<_>>();
+        if let Err(error) = self.refresh_evaluated_instances(nodes) {
+            if let Some(document) = &mut self.editor_document {
+                let _ = document.document.checkout(old_branch, old_cursor);
+            }
+            self.evaluated_instances.clear();
+            self.restore_document_selections();
+            return Err(error);
+        }
+        self.restore_document_selections();
+        Ok(())
+    }
+
     fn hide_selected_points_in_edit(&mut self) {
         let Some(node) = self.targets.active().or(self.viewer.preview()) else {
             self.notice = Some("Select an instance before editing".into());
@@ -1816,13 +1859,53 @@ impl Studio {
                             .unwrap(),
                         );
                     });
-                    if let Some(document) = self.editor_document.as_ref() {
-                        let records = document
-                            .document
-                            .history()
+                    if let Some(history_snapshot) = self
+                        .editor_document
+                        .as_ref()
+                        .map(|document| document.document.history().clone())
+                    {
+                        let branch_count = history_snapshot.tips.len();
+                        if branch_count > 1 {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(self.tr("dock.history_branch"));
+                                for candidate in 0..branch_count {
+                                    let selected = branch == candidate;
+                                    if ui
+                                        .selectable_label(
+                                            selected,
+                                            i18n::format(
+                                                "dock.history_branch_value",
+                                                language,
+                                                &[("branch", &candidate.to_string())],
+                                            )
+                                            .unwrap(),
+                                        )
+                                        .clicked()
+                                        && !self.scene_read_only()
+                                    {
+                                        let tip = history_snapshot
+                                            .tips
+                                            .get(candidate)
+                                            .copied()
+                                            .unwrap_or_default();
+                                        if let Err(error) =
+                                            self.checkout_document_history(candidate, tip)
+                                        {
+                                            self.error = Some(error);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        let records = history_snapshot
                             .entries
                             .iter()
                             .enumerate()
+                            .filter(|(index, _)| {
+                                history_snapshot
+                                    .path(history_snapshot.tips[branch])
+                                    .contains(&(index + 1))
+                            })
                             .map(|(index, entry)| {
                                 (
                                     index + 1,
@@ -1849,10 +1932,10 @@ impl Studio {
                                 ),
                             );
                             if response.clicked()
-                                && let Some(document) = &mut self.editor_document
-                                && let Err(error) = document.document.checkout(branch, version)
+                                && !self.scene_read_only()
+                                && let Err(error) = self.checkout_document_history(branch, version)
                             {
-                                self.error = Some(error.to_owned());
+                                self.error = Some(error);
                             }
                             if self.scene_read_only() {
                                 response.on_disabled_hover_text(self.tr("dock.history_read_only"));

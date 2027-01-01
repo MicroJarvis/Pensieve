@@ -44,6 +44,8 @@ pub struct ModelRequest {
     world_preview: bool,
     sphere: Option<pensieve_gpu::SphereSelectQuery>,
     box_guide: Option<pensieve_gpu::BoxSelectQuery>,
+    center_overlay: bool,
+    center_opacity: f32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +92,8 @@ impl PartialEq for ModelRequest {
             && self.sphere == other.sphere
             && self.box_guide == other.box_guide
             && self.crop_overlay == other.crop_overlay
+            && self.center_overlay == other.center_overlay
+            && self.center_opacity == other.center_opacity
             && self.navigation == other.navigation
             && self.projection == other.projection
             && self.camera == other.camera
@@ -127,6 +131,8 @@ impl ModelRequest {
             world_preview: false,
             sphere: None,
             box_guide: None,
+            center_overlay: false,
+            center_opacity: 1.0,
         })
     }
 
@@ -176,6 +182,8 @@ impl ModelRequest {
             world_preview: true,
             sphere: None,
             box_guide: None,
+            center_overlay: false,
+            center_opacity: 1.0,
         })
     }
 
@@ -286,6 +294,8 @@ impl ModelRequest {
             world_preview: false,
             sphere: None,
             box_guide: None,
+            center_overlay: false,
+            center_opacity: 1.0,
         }
     }
     /// Keep the physical extent when an ancestor gates this preview.
@@ -304,6 +314,8 @@ impl ModelRequest {
             world_preview: false,
             sphere: None,
             box_guide: None,
+            center_overlay: false,
+            center_opacity: 1.0,
         }
     }
 
@@ -426,6 +438,26 @@ impl ModelRequest {
             self.camera = None;
         }
         self
+    }
+
+    /// Request the GPU center-marker pass as part of the same Metal frame.
+    /// The marker pass never samples or reads back the display attachment.
+    pub fn with_center_overlay(mut self, enabled: bool, opacity: f32) -> Self {
+        self.center_overlay = enabled;
+        self.center_opacity = if opacity <= 0. {
+            0.
+        } else {
+            opacity.clamp(0.2, 1.)
+        };
+        self
+    }
+
+    pub fn center_overlay(&self) -> bool {
+        self.center_overlay
+    }
+
+    pub fn center_opacity(&self) -> f32 {
+        self.center_opacity
     }
 
     pub fn navigation(&self) -> Navigation {

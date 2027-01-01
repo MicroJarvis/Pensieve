@@ -622,7 +622,7 @@ fn draw(
     splats: Option<(BindGroupEntry<'_>, u32)>,
     lines: &[[f32; 2]],
 ) -> Result<CommandBuffer, Failure> {
-    draw_frame(gpu, image, splats, None, lines, false)
+    draw_frame(gpu, image, splats, None, None, lines, false)
 }
 
 fn project_orthographic(
@@ -710,7 +710,15 @@ fn draw_owned(
         binding: 0,
         resource: buffer.resource().as_entire_binding(),
     };
-    let command = draw_frame(gpu, image, Some((entry, count)), None, lines, orthographic)?;
+    let command = draw_frame(
+        gpu,
+        image,
+        Some((entry, count)),
+        None,
+        None,
+        lines,
+        orthographic,
+    )?;
     command.on_submitted_work_done(move || drop(buffer));
     Ok(command)
 }
@@ -720,6 +728,7 @@ fn draw_frame(
     image: &NativeImage,
     splats: Option<(BindGroupEntry<'_>, u32)>,
     scene: Option<pensieve_gpu::Managed<Buffer>>,
+    centers: Option<pensieve_gpu::Managed<Buffer>>,
     lines: &[[f32; 2]],
     orthographic: bool,
 ) -> Result<CommandBuffer, Failure> {
@@ -804,13 +813,58 @@ fn draw_frame(
         pass.set_bind_group(0, &bind, &[]);
         pass.draw(0..6, 0..n);
     }
+    if let Some(centers) = centers.as_ref() {
+        let shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("GPU center overlay"),
+            source: ShaderSource::Wgsl(include_str!("viewer/centers.wgsl").into()),
+        });
+        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("GPU center overlay"),
+            layout: None,
+            vertex: VertexState {
+                module: &shader,
+                entry_point: None,
+                buffers: &[],
+                compilation_options: PipelineCompilationOptions {
+                    constants: &[("width", size.width.into()), ("height", size.height.into())],
+                    ..Default::default()
+                },
+            },
+            fragment: Some(FragmentState {
+                module: &shader,
+                entry_point: None,
+                compilation_options: Default::default(),
+                targets: &[Some(ColorTargetState {
+                    format: view.texture().format(),
+                    blend: Some(BlendState::ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let bind = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("GPU center positions"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: centers.resource().as_entire_binding(),
+            }],
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..6, 0..(centers.resource().size() / 16) as u32);
+    }
     let vertices = (!lines.is_empty())
         .then(|| overlay::draw(gpu, &mut pass, view.texture().format(), lines))
         .transpose()?;
     drop(pass);
     let command = encoder.finish();
     if coverage.is_some() || vertices.is_some() {
-        command.on_submitted_work_done(move || drop((scene, coverage, vertices)));
+        command.on_submitted_work_done(move || drop((scene, centers, coverage, vertices)));
     }
     Ok(command)
 }

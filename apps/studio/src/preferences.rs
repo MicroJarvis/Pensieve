@@ -216,6 +216,7 @@ impl UiPreferences {
             "grid": self.overlays.grid,
             "axes": self.overlays.axes,
             "centers": self.overlays.centers,
+            "centers_alpha": self.overlays.centers_alpha,
             "backdrop": self.overlays.backdrop.id(),
             "interface_scale": self.interface_scale,
             "show_tooltips": self.show_tooltips,
@@ -274,6 +275,12 @@ impl UiPreferences {
                 grid: flag("grid")?,
                 axes: flag("axes")?,
                 centers: flag("centers")?,
+                centers_alpha: object
+                    .get("centers_alpha")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u8::try_from(value).ok())
+                    .filter(|value| (20..=100).contains(value))
+                    .unwrap_or(100),
                 backdrop,
             },
             language,
@@ -373,6 +380,7 @@ mod tests {
                 grid: true,
                 axes: false,
                 centers: false,
+                centers_alpha: 100,
                 backdrop: Backdrop::Checker,
             },
             interface_scale: 1.25,
@@ -455,6 +463,7 @@ mod tests {
                         grid,
                         axes,
                         centers: false,
+                        centers_alpha: 100,
                         backdrop,
                     };
                     assert_eq!(UiPreferences::from_json(&prefs.to_json()).unwrap(), prefs);

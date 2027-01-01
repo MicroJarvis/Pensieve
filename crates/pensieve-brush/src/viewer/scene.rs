@@ -8,7 +8,9 @@ use pensieve_gpu::{
 use pensieve_scene::PointRef;
 use pensieve_scene::camera::Camera;
 use pensieve_viewport::picking::{PickInstance, PickingMode, VISIBLE_CONTRIBUTION_THRESHOLD};
-use pensieve_viewport::{ProjectionMode, SceneInstance, picking::PickQuery};
+use pensieve_viewport::{
+    Frustum, OrthographicProjection, ProjectionMode, SceneInstance, picking::PickQuery,
+};
 use std::sync::Arc;
 
 struct Prepared<'a> {
@@ -43,6 +45,7 @@ struct Batch<'a> {
 struct Projection {
     camera: Camera,
     buffer: Option<Managed<Buffer>>,
+    centers: Option<Managed<Buffer>>,
     ids: Vec<Identity>,
     _host: pensieve_gpu::Reservation,
 }
@@ -62,6 +65,7 @@ impl BrushViewer {
             image,
             None,
             projection.buffer,
+            projection.centers,
             &request.guide_lines(projection.camera),
             request.projection() == ProjectionMode::Orthographic,
         )
@@ -262,11 +266,25 @@ impl BrushViewer {
             return Ok(Projection {
                 camera,
                 buffer: None,
+                centers: None,
                 ids: vec![],
                 _host: host,
             });
         }
         if let Some(ortho) = ortho {
+            let centers = request
+                .center_overlay()
+                .then(|| {
+                    upload_centers(
+                        gpu,
+                        &batches,
+                        &order,
+                        camera,
+                        Some(ortho),
+                        request.center_opacity(),
+                    )
+                })
+                .transpose()?;
             let mut packed = Vec::with_capacity(order.len() * 9);
             let mut ids = Vec::with_capacity(order.len());
             for (id, source, i) in &order {
@@ -277,6 +295,7 @@ impl BrushViewer {
             return Ok(Projection {
                 camera,
                 buffer: Some(buffer),
+                centers,
                 ids,
                 _host: host,
             });
@@ -288,6 +307,19 @@ impl BrushViewer {
         {
             return Err("scene projection exceeds device limits".into());
         }
+        let centers = request
+            .center_overlay()
+            .then(|| {
+                upload_centers(
+                    gpu,
+                    &batches,
+                    &order,
+                    camera,
+                    None,
+                    request.center_opacity(),
+                )
+            })
+            .transpose()?;
         let mut ids = Vec::with_capacity(order.len());
         for (rank, (id, source, i)) in order.into_iter().enumerate() {
             batches[source].ranks[i + 1] = rank as u32;
@@ -322,6 +354,7 @@ impl BrushViewer {
         Ok(Projection {
             camera,
             buffer: Some(buffer),
+            centers,
             ids,
             _host: host,
         })
@@ -578,4 +611,38 @@ pub(super) fn upload_projection(gpu: &Gpu, packed: &[f32]) -> Result<Managed<Buf
         brush_cube::bytemuck::cast_slice(packed),
     );
     Ok(buffer)
+}
+
+fn upload_centers(
+    gpu: &Gpu,
+    batches: &[Batch<'_>],
+    order: &[(Identity, usize, usize)],
+    camera: Camera,
+    ortho: Option<OrthographicProjection>,
+    opacity_scale: f32,
+) -> Result<Managed<Buffer>, Failure> {
+    let mut packed = Vec::with_capacity(order.len() * 4);
+    for &(_, source, index) in order {
+        let batch = &batches[source];
+        let row = batch.rows[index] as usize;
+        let transform = batch.world.transforms().as_chunks::<10>().0[row];
+        let world = glam::Vec3::from_slice(&transform).as_dvec3();
+        let projected = ortho
+            .map(|projection| projection.project_unbounded(world))
+            .unwrap_or_else(|| Frustum(camera).project(world));
+        let (position, opacity) = match projected {
+            Ok(point) => {
+                let alpha = f32::from(batch.instance.state.opacity) / 255. * opacity_scale;
+                let alpha = if alpha <= 0. {
+                    0.
+                } else {
+                    alpha.clamp(0.2, 1.)
+                };
+                (point.ndc.truncate().as_vec2().to_array(), alpha)
+            }
+            Err(_) => ([2.; 2], 0.),
+        };
+        packed.extend_from_slice(&[position[0], position[1], opacity, 0.]);
+    }
+    upload_projection(gpu, &packed)
 }

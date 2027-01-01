@@ -77,12 +77,33 @@ impl Backdrop {
     }
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Overlays {
     pub grid: bool,
     pub axes: bool,
     pub centers: bool,
+    /// Center marker alpha in percent. Zero is reserved for hiding markers
+    /// through `centers`, visible values are clamped to 20%-100% by the GPU.
+    pub centers_alpha: u8,
     pub backdrop: Backdrop,
+}
+
+impl Default for Overlays {
+    fn default() -> Self {
+        Self {
+            grid: false,
+            axes: false,
+            centers: false,
+            centers_alpha: 100,
+            backdrop: Backdrop::default(),
+        }
+    }
+}
+
+impl Overlays {
+    pub fn centers_opacity(self) -> f32 {
+        f32::from(self.centers_alpha.clamp(20, 100)) / 100.
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

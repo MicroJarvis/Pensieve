@@ -92,6 +92,7 @@ pub struct Desktop {
     state: Value,
     centers: Vec<Center>,
     message: String,
+    failed: bool,
     commands: Vec<Action>,
     pending_since: Option<Instant>,
     replay_queue: VecDeque<Action>,
@@ -118,6 +119,7 @@ impl Desktop {
             state: json!({}),
             centers: Vec::new(),
             message: String::new(),
+            failed: false,
             commands,
             pending_since: Some(Instant::now()),
             replay_queue: VecDeque::new(),
@@ -144,6 +146,7 @@ impl Desktop {
             state,
             centers,
             message: String::new(),
+            failed: false,
             commands,
             pending_since: None,
             replay_queue: VecDeque::new(),
@@ -153,12 +156,25 @@ impl Desktop {
     pub fn state(&self) -> &Value {
         &self.state
     }
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+    fn state_ready(&self) -> bool {
+        self.state.is_object()
+            && self.state.get("epoch").and_then(Value::as_u64).is_some()
+            && self.state.get("nodes").and_then(Value::as_array).is_some()
+            && self
+                .state
+                .get("selected")
+                .and_then(Value::as_array)
+                .is_some()
+    }
     pub fn set_language(&mut self, language: Language) {
         self.language = language;
         self.panel.set_language(language);
     }
     pub fn submit(&mut self, action: Action) -> Result<(), String> {
-        let epoch = self.state["epoch"].as_u64().unwrap();
+        let epoch = self.state["epoch"].as_u64().unwrap_or_default();
         match self.connection.submit(action, epoch) {
             Ok((state, centers)) => {
                 self.state = state;
@@ -177,6 +193,7 @@ impl Desktop {
             }
             Err(e) => {
                 self.message = e.clone();
+                self.failed = true;
                 Err(e)
             }
         }
@@ -217,13 +234,18 @@ impl Desktop {
             }
             Err(error) => {
                 self.message = error.clone();
+                self.failed = true;
                 Err(error)
             }
         }
     }
     /// Synchronous facade retained for headless egui and replay fixtures.
     pub fn show(&mut self, ui: &mut egui::Ui) {
-        if !self.commands.is_empty() && ui.button("Replay script").clicked() {
+        if !self.commands.is_empty()
+            && ui
+                .button(pensieve_ui::i18n::text("editor.replay", self.language).unwrap())
+                .clicked()
+        {
             for action in self.commands.clone() {
                 if self.submit(action).is_err() {
                     break;
@@ -262,7 +284,32 @@ impl Desktop {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
             return;
         }
-        if !self.commands.is_empty() && ui.button("Replay script").clicked() {
+        if !self.state_ready() {
+            let key = if self.failed {
+                "editor.failed"
+            } else {
+                "editor.not_ready"
+            };
+            let message = if self.failed {
+                pensieve_ui::i18n::format(key, self.language, &[("error", self.message.as_str())])
+                    .unwrap()
+            } else {
+                pensieve_ui::i18n::text(key, self.language)
+                    .unwrap()
+                    .to_owned()
+            };
+            ui.heading(message);
+            if !self.failed {
+                ui.label(pensieve_ui::i18n::text("editor.worker", self.language).unwrap());
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
+            }
+            return;
+        }
+        if !self.commands.is_empty()
+            && ui
+                .button(pensieve_ui::i18n::text("editor.replay", self.language).unwrap())
+                .clicked()
+        {
             self.replay_queue = self.commands.iter().cloned().collect();
         }
         if self.pending_since.is_none()
@@ -337,21 +384,34 @@ impl Workspace {
         if let Some(desktop) = &mut self.desktop {
             desktop.set_language(language);
         }
-        if ui.button("Back to viewer").clicked() {
+        if ui
+            .button(pensieve_ui::i18n::text("editor.back_viewer", language).unwrap())
+            .clicked()
+        {
             return false;
         }
         if let Some(desktop) = &mut self.desktop {
             desktop.show_nonblocking(ui);
+            if desktop.failed()
+                && ui
+                    .button(pensieve_ui::i18n::text("editor.reopen", language).unwrap())
+                    .clicked()
+            {
+                self.desktop = None;
+            }
         } else {
-            ui.heading("Edit a saved training checkpoint");
-            ui.label("Project training directory");
+            ui.heading(pensieve_ui::i18n::text("editor.title", language).unwrap());
+            ui.label(pensieve_ui::i18n::text("editor.project_dir", language).unwrap());
             ui.text_edit_singleline(&mut self.root);
-            ui.label("Optional JSON script with Run, step, instance and camera");
+            ui.label(pensieve_ui::i18n::text("editor.script_hint", language).unwrap());
             ui.text_edit_singleline(&mut self.script);
             if self.script.is_empty() {
                 self.form.show(ui);
             }
-            if ui.button("Open checkpoint").clicked() {
+            if ui
+                .button(pensieve_ui::i18n::text("editor.open_checkpoint", language).unwrap())
+                .clicked()
+            {
                 let open = || {
                     Desktop::start(
                         gpu,

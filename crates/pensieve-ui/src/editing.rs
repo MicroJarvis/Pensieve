@@ -600,6 +600,13 @@ impl Panel {
         }
     }
     pub fn show(&mut self, ui: &mut Ui, state: &Value, centers: &[Center]) -> Option<Action> {
+        if state.get("nodes").and_then(Value::as_array).is_none()
+            || state.get("selected").and_then(Value::as_array).is_none()
+            || state.get("epoch").and_then(Value::as_u64).is_none()
+        {
+            ui.label(i18n::text("editor.not_ready", self.language).unwrap());
+            return None;
+        }
         let mut action = None;
         let locked = state["phase"] == "Locked";
         let paused = state["phase"] == "Paused";

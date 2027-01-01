@@ -112,6 +112,7 @@ fn backdrops(d: &mut Desktop, root: &Path) {
             axes: true,
             grid: true,
             centers: false,
+            centers_alpha: 100,
             backdrop: Backdrop::Checker,
         };
         d.native.app.load_preferences(path, &d.ctx);
@@ -393,6 +394,7 @@ fn overlays_backdrop_native_metal() {
                         grid: true,
                         axes: true,
                         centers: false,
+                        centers_alpha: 100,
                         backdrop: b
                     }
                 );
@@ -532,6 +534,7 @@ fn overlays_backdrop_native_metal() {
                     grid: true,
                     axes: true,
                     centers: false,
+                    centers_alpha: 100,
                     backdrop: b,
                 };
                 assert_eq!(state(d), expected);
