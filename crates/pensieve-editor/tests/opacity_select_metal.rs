@@ -15,7 +15,8 @@ use pensieve_engine::{
     editing::{TrainingRow, TrainingRows},
 };
 use pensieve_gpu::{
-    Gpu, OpacitySelectError, OpacitySelectQuery as Query, Source, opacity_select::select_cpu,
+    Budget, Gpu, OpacitySelectError, OpacitySelectQuery as Query, Source,
+    opacity_select::select_cpu,
 };
 use pensieve_scene::{AssetId, AssetPoints, EditMasks, EvaluatedScene, Mask, SceneNodeId};
 use std::sync::Arc;
@@ -482,7 +483,7 @@ fn opacity_select_editor_metal_operations_visibility_and_rejection() {
     let source = pollster::block_on(Source::request(wgpu::Backends::METAL)).unwrap();
     let handles = pollster::block_on(source.open()).unwrap();
     assert_eq!(handles.adapter().get_info().backend, wgpu::Backend::Metal);
-    let gpu = Gpu::register(handles).unwrap();
+    let gpu = Gpu::register_with_budget(handles, Budget::Custom(256 << 20)).unwrap();
     operations(&gpu);
     visibility(&gpu);
     rejection_matrix(&gpu);

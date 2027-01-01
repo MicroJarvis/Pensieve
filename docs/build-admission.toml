@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
 lock_sha256 = "76341c2c294f2ef83cf969f651ddc9b17b12424e40cc6a66db63eaa936377e1c"
-inputs_sha256 = "763d9c22ea96004a86c136a8c85d1f7d22d9db1464f684f9f0df83a5206e4ad4"
+inputs_sha256 = "75379b14a0c983c683b677830e799a0978d7976f391acfb6e8587355caa2a423"
 
 # UI-P1 Pack A, item 623. C7, C5 and B3 integrated inputs and regressions.
 [ui_p1_pack_a]
