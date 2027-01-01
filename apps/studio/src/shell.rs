@@ -1769,6 +1769,7 @@ impl Studio {
         let screen = ui.available_rect_before_wrap();
         let width = screen.width();
         let narrow = width < 960.;
+        self.retain_live_selections();
         self.job_frame(ui);
         if self.preferences.language != initial.language {
             self.set_language(ui.ctx(), self.preferences.language);

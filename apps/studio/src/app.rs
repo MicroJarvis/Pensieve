@@ -2741,6 +2741,15 @@ impl eframe::App for Studio {
 }
 
 impl Studio {
+    fn retain_live_selections(&mut self) {
+        self.selections.retain(|id, _| {
+            self.viewer
+                .gpu()
+                .asset_status(*id)
+                .is_ok_and(|status| status.references > 0)
+        });
+    }
+
     // The original inspector remains accessible via Developer. Embedders
     // without a scoped dispatcher also use its native camera bindings.
     fn diagnostics(&mut self, ui: &mut egui::Ui, current: &egui_wgpu::RenderState) {
@@ -2767,12 +2776,7 @@ impl Studio {
                     }
                 });
         }
-        self.selections.retain(|id, _| {
-            self.viewer
-                .gpu()
-                .asset_status(*id)
-                .is_ok_and(|status| status.references > 0)
-        });
+        self.retain_live_selections();
         self.draw_view(ui, current, true);
     }
 
