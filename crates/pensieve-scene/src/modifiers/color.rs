@@ -90,6 +90,49 @@ impl ColorCorrection {
         }
     }
 
+    /// A UI-facing exposure proxy derived from the stored per-channel gain.
+    /// The serialized representation remains the legacy `gain` plus `bias`
+    /// fields so old projects continue to deserialize unchanged.
+    pub fn ev_proxy(&self) -> f32 {
+        let mean =
+            (f64::from(self.gain[0]) + f64::from(self.gain[1]) + f64::from(self.gain[2])) / 3.;
+        mean.max(f64::MIN_POSITIVE).log2() as f32
+    }
+
+    pub fn ev(&self) -> f32 {
+        self.ev_proxy()
+    }
+
+    /// A temperature proxy in the symmetric red/blue gain domain.
+    pub fn temperature_proxy(&self) -> f32 {
+        let red = f64::from(self.gain[0]);
+        let blue = f64::from(self.gain[2]);
+        let denominator = (red + blue).max(f64::MIN_POSITIVE);
+        ((red - blue) / denominator) as f32
+    }
+
+    pub fn temperature(&self) -> f32 {
+        self.temperature_proxy()
+    }
+
+    /// Update the UI proxies while retaining the legacy bias field and the
+    /// existing saturation and contrast values.
+    pub fn with_ev_temperature(mut self, ev: f32, temperature: f32) -> Result<Self, ModifierError> {
+        if !ev.is_finite() || !temperature.is_finite() {
+            return Err(ModifierError::InvalidColorCorrection);
+        }
+        let base = 2_f32.powf(ev);
+        let temperature = temperature.clamp(-0.999, 0.999);
+        self.gain = [base * (1. + temperature), base, base * (1. - temperature)];
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn set_ev_temperature(&mut self, ev: f32, temperature: f32) -> Result<(), ModifierError> {
+        *self = self.with_ev_temperature(ev, temperature)?;
+        Ok(())
+    }
+
     /// Bypass exact identities, including reciprocal gain and contrast
     /// with a compensating bias. No epsilon or rounding of f32 products.
     pub fn is_identity(&self) -> bool {

@@ -1,0 +1,297 @@
+#![cfg(target_os = "macos")]
+
+//! Release Metal coverage for the Phase 2 K4/K5/K6 pack. The contract cases
+//! exercise the production scene evaluator, document history and delivery
+//! publisher. The shell case boots the default darkroom through Native<Studio>
+//! and checks the inspector and export entry points on the real Metal path.
+
+#[path = "../src/app.rs"]
+#[allow(dead_code)]
+mod app;
+
+use eframe::egui::{Event, Key};
+use pensieve_editor::document::{Document, Instance, Kind, Node, Scene};
+use pensieve_editor::{ModifierAdjustment, ModifierNode, ModifierScope};
+use pensieve_engine::PackedGaussians;
+use pensieve_gpu::Gpu;
+use pensieve_scene::modifiers::{
+    ColorCorrection, Modifier, ModifierEvaluator, ModifierId, OpacityAdjustment, OutlierQuery,
+};
+use pensieve_scene::{AssetId, AssetPoints};
+use std::path::{Path, PathBuf};
+
+fn model() -> PackedGaussians {
+    PackedGaussians::from_parts(
+        4,
+        4,
+        vec![
+            -0.75, -0.25, 2., 1., 0., 0., 0., -4., -4., -4., -0.25, 0.25, 2., 1., 0., 0., 0., -4.,
+            -4., -4., 0.25, -0.25, 2., 1., 0., 0., 0., -4., -4., -4., 0.75, 0.25, 2., 1., 0., 0.,
+            0., -4., -4., -4.,
+        ],
+        vec![0.25; 4 * 4 * 3],
+        vec![0.; 4],
+    )
+    .unwrap()
+}
+
+fn write_model(root: &Path) -> PathBuf {
+    let path = root.join("phase2-k4-k5-k6.ply");
+    let mut bytes = format!(
+        "ply\nformat binary_little_endian 1.0\nelement vertex 4\n{}end_header\n",
+        [
+            "x", "y", "z", "rot_0", "rot_1", "rot_2", "rot_3", "scale_0", "scale_1", "scale_2",
+            "opacity", "f_dc_0", "f_dc_1", "f_dc_2",
+        ]
+        .into_iter()
+        .map(|field| format!("property float {field}\n"))
+        .collect::<String>()
+    )
+    .into_bytes();
+    for x in [-0.75_f32, -0.25, 0.25, 0.75] {
+        let values = [x, 0., 2., 1., 0., 0., 0., -4., -4., -4., 0., 1., 0., 0.];
+        for value in values {
+            bytes.extend(value.to_le_bytes());
+        }
+    }
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
+    let points = std::sync::Arc::new(AssetPoints::fresh(AssetId(253), model()).unwrap());
+    let ids = points.snapshot_at(points.version()).unwrap().ids;
+    let mut stack = ModifierEvaluator::new(&points);
+
+    let color_id = ModifierId(4);
+    let opacity_id = ModifierId(5);
+    let noise_id = ModifierId(6);
+    let hide_id = ModifierId(7);
+    let delete_id = ModifierId(8);
+    stack
+        .add(ModifierNode::new(
+            color_id,
+            Modifier::ColorCorrection(
+                ColorCorrection::default()
+                    .with_ev_temperature(1., 0.2)
+                    .unwrap(),
+            ),
+        ))
+        .unwrap();
+    stack
+        .add(ModifierNode::new(
+            opacity_id,
+            Modifier::OpacityAdjustment(OpacityAdjustment::new(0.5, 0.1).unwrap()),
+        ))
+        .unwrap();
+    let mut noise = ModifierNode::new(noise_id, Modifier::NoiseRemoval(OutlierQuery::new(1., 1.)));
+    noise.scope = ModifierScope::ids([ids[0], ids[1]]);
+    stack.add(noise).unwrap();
+    let mut hide = ModifierNode::new(hide_id, Modifier::Hide);
+    hide.scope = ModifierScope::ids([ids[1]]);
+    stack.add(hide).unwrap();
+    let mut delete = ModifierNode::new(delete_id, Modifier::LogicalDelete);
+    delete.scope = ModifierScope::ids([ids[2]]);
+    stack.add(delete).unwrap();
+
+    let evaluated = stack.evaluate(&points).unwrap();
+    assert!(!evaluated.visibility().unwrap()[2]);
+    assert!(evaluated.logical_deleted().unwrap()[2]);
+    assert!(evaluated.visibility().unwrap()[3]);
+    assert_eq!(evaluated.parameters().len(), points.parameters().len());
+
+    let outside_before = points.parameters().sh()[3 * 4..6 * 4].to_vec();
+    assert_ne!(evaluated.parameters().sh()[3 * 4..6 * 4], outside_before);
+    stack.set_enabled(color_id, false).unwrap();
+    let disabled = stack.evaluate(&points).unwrap();
+    assert_eq!(
+        disabled.parameters().sh()[3 * 4..6 * 4],
+        points.parameters().sh()[3 * 4..6 * 4]
+    );
+    stack.set_enabled(color_id, true).unwrap();
+    stack.reorder(delete_id, 0).unwrap();
+    let reordered = stack.evaluate(&points).unwrap();
+
+    let wire = serde_json::to_vec(stack.nodes()).unwrap();
+    let mut replay = ModifierEvaluator::new(&points);
+    for node in serde_json::from_slice::<Vec<ModifierNode>>(&wire).unwrap() {
+        replay.add(node).unwrap();
+    }
+    let replayed = replay.evaluate(&points).unwrap();
+    assert_eq!(replayed.parameter_bytes(), reordered.parameter_bytes());
+    assert_eq!(replayed.visibility(), reordered.visibility());
+    assert_eq!(replayed.logical_deleted(), reordered.logical_deleted());
+
+    let scene = Scene {
+        id: 253,
+        nodes: vec![Node::new(
+            1,
+            None,
+            "Model",
+            Kind::Instance(Instance::new(points.version())),
+        )],
+        selected: Some(1),
+        preview: Some(1),
+        ..Default::default()
+    };
+    let mut document = Document::new(scene, [points.clone()]).unwrap();
+    let target = document.target(1).unwrap();
+    document
+        .modify(ModifierAdjustment::Add {
+            target,
+            node: ModifierNode::new(
+                color_id,
+                Modifier::ColorCorrection(ColorCorrection::default()),
+            ),
+            merge_key: None,
+        })
+        .unwrap();
+    let cursor = document.history().cursor;
+    document.checkout(0, 0).unwrap();
+    let history = document.history().clone();
+    let restored = Document::restore_checked(
+        document.root().clone(),
+        history,
+        [points.clone()],
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(restored.history().cursor, 0);
+    assert_eq!(cursor, 1);
+
+    let output = tempfile::tempdir().unwrap();
+    let destination = output.path().join("bake");
+    let meta = pensieve_application::delivery::deliver(
+        &replay_source(),
+        &replay,
+        &replayed,
+        pensieve_application::delivery::Format::Bake { asset: 999 },
+        &destination,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(meta.source_stable_ids.len(), 2);
+}
+
+fn replay_source() -> AssetPoints {
+    AssetPoints::fresh(AssetId(253), model()).unwrap()
+}
+
+#[test]
+fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
+    if std::env::var_os("PENSIEVE_PHASE2_STUDIO_METAL_CHILD").is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PENSIEVE_PHASE2_STUDIO_METAL_CHILD", "1")
+            .output()
+            .unwrap();
+        println!("{}", String::from_utf8_lossy(&result.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&result.stderr));
+        assert!(result.status.success());
+        return;
+    }
+    app::top_metal_frames(|desktop, root| {
+        desktop.drop_model(write_model(root));
+        for _ in 0..8 {
+            desktop.draw(vec![]);
+            assert!(!desktop.has("Task failed"));
+            assert!(desktop.native.app.phase2_error().is_none());
+        }
+        desktop.click(desktop.label("Edit"));
+        for _ in 0..5 {
+            desktop.draw(vec![]);
+            assert!(!desktop.has("Task failed"));
+            assert!(desktop.native.app.phase2_error().is_none());
+        }
+        desktop.draw(vec![Event::PointerMoved(eframe::egui::pos2(1250., 800.))]);
+        for _ in 0..4 {
+            desktop.draw(vec![Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0., -640.),
+                phase: eframe::egui::TouchPhase::Move,
+                modifiers: eframe::egui::Modifiers::NONE,
+            }]);
+        }
+        desktop.draw(vec![]);
+        let color_add = desktop
+            .labels
+            .iter()
+            .rev()
+            .find(|(label, _)| label == "Color correction")
+            .map(|(_, position)| *position)
+            .unwrap();
+        desktop.click(color_add);
+        for _ in 0..3 {
+            desktop.draw(vec![]);
+        }
+        desktop.draw(vec![Event::PointerMoved(eframe::egui::pos2(1250., 800.))]);
+        for _ in 0..4 {
+            desktop.draw(vec![Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0., -640.),
+                phase: eframe::egui::TouchPhase::Move,
+                modifiers: eframe::egui::Modifiers::NONE,
+            }]);
+        }
+        desktop.draw(vec![]);
+        let opacity_add = desktop
+            .labels
+            .iter()
+            .rev()
+            .find(|(label, _)| label == "Opacity adjustment")
+            .map(|(_, position)| *position)
+            .unwrap();
+        desktop.click(opacity_add);
+        for _ in 0..3 {
+            desktop.draw(vec![]);
+        }
+        use pensieve_ui::i18n::{self, Language};
+        for key in [
+            "edit.modifier_ev",
+            "edit.modifier_temperature",
+            "edit.modifier_contrast",
+            "edit.modifier_saturation",
+            "edit.modifier_opacity_scale",
+        ] {
+            assert!(
+                i18n::text(key, Language::En).is_some(),
+                "missing i18n key {key}"
+            );
+        }
+        desktop.click(desktop.label("Scene"));
+        for _ in 0..2 {
+            desktop.draw(vec![]);
+        }
+        desktop.click(desktop.label("Export"));
+        for _ in 0..2 {
+            desktop.draw(vec![]);
+        }
+        desktop.label("Preserve mask");
+        desktop.label("Compact export and strip logically deleted points");
+        desktop.press(Key::Escape, false);
+        desktop.draw(vec![Event::PointerMoved(eframe::egui::pos2(1250., 500.))]);
+        assert!(!desktop.has("Task failed"));
+        assert!(desktop.native.app.phase2_error().is_none());
+        desktop
+            .native
+            .app
+            .viewer
+            .gpu()
+            .handles()
+            .wait(None)
+            .unwrap();
+    });
+    let host = Gpu::global_cpu_ledger().unwrap().snapshot();
+    let gpu = Gpu::global_ledger().unwrap().snapshot();
+    assert_eq!(
+        (host.active, host.reserved, gpu.active, gpu.reserved),
+        (0, 0, 0, 0),
+        "Host/GPU four-ledger did not drain"
+    );
+}

@@ -307,13 +307,15 @@ impl std::error::Error for ModifierError {}
 struct Prefix {
     parameters: Option<Arc<PackedGaussians>>,
     visibility: Option<Arc<[bool]>>,
+    logical_deleted: Option<Arc<[bool]>>,
 }
 
 impl Prefix {
     fn apply(&mut self, node: &ModifierNode, source: &PointSnapshot) -> Result<(), ModifierError> {
         node.validate(source)?;
         let input = self.parameters.as_deref().unwrap_or(&source.parameters);
-        let mask = self.visibility.as_deref();
+        let visibility_snapshot = self.visibility.clone();
+        let mask = visibility_snapshot.as_deref();
         if let Modifier::ColorCorrection(color) = node.modifier {
             if color.is_identity() {
                 return Ok(());
@@ -393,6 +395,18 @@ impl Prefix {
                 output.push(visible && !node.scope.includes(source, row, mask)?);
             }
             self.visibility = Some(output.into());
+            if matches!(node.modifier, Modifier::LogicalDelete) {
+                let mut deleted = self
+                    .logical_deleted
+                    .as_deref()
+                    .map_or_else(|| vec![false; input.len()], ToOwned::to_owned);
+                for (row, value) in deleted.iter_mut().enumerate() {
+                    if node.scope.includes(source, row, mask)? {
+                        *value = true;
+                    }
+                }
+                self.logical_deleted = Some(deleted.into());
+            }
         } else {
             let mut output = input.clone();
             for row in 0..input.len() {
@@ -663,6 +677,7 @@ impl ModifierEvaluator {
         result.revision = Some(self.revision.clone());
         if let Some(output) = output {
             result.visibility = output.visibility.clone();
+            result.logical_deleted = output.logical_deleted.clone();
             result.crops = self
                 .nodes
                 .iter()

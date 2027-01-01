@@ -465,6 +465,10 @@ impl Studio {
         self.apply_point_modifier_in_edit(Modifier::Hide);
     }
 
+    fn logical_delete_selected_points_in_edit(&mut self) {
+        self.apply_point_modifier_in_edit(Modifier::LogicalDelete);
+    }
+
     pub(super) fn commit_modifier_adjustment(
         &mut self,
         node: pensieve_application::viewer::SceneNodeId,
@@ -603,6 +607,7 @@ impl Studio {
         };
         let language = self.preferences.language;
         let mut pending = None;
+        let mut bake_requested = false;
         ui.horizontal_wrapped(|ui| {
             ui.heading(i18n::text("edit.modifiers", language).unwrap());
             let read_only = self.scene_read_only();
@@ -1024,26 +1029,35 @@ impl Studio {
                         }
                     }
                     Modifier::ColorCorrection(color) => {
-                        for (key, values, range) in
-                            [("edit.modifier_gain", &mut color.gain[..], 0.0..=8.0)]
+                        let mut ev = color.ev_proxy();
+                        let ev_response = modifier_number(
+                            ui,
+                            i18n::text("edit.modifier_ev", language).unwrap(),
+                            &mut ev,
+                            -8.0..=3.0,
+                            disabled,
+                            self.tr("scene.edit_read_only"),
+                        );
+                        let mut temperature = color.temperature_proxy();
+                        let temperature_response = modifier_number(
+                            ui,
+                            i18n::text("edit.modifier_temperature", language).unwrap(),
+                            &mut temperature,
+                            -0.999..=0.999,
+                            disabled,
+                            self.tr("scene.edit_read_only"),
+                        );
+                        if (ev_response.changed() || temperature_response.changed())
+                            && !disabled
+                            && let Ok(updated) = (*color).with_ev_temperature(ev, temperature)
                         {
-                            ui.label(i18n::text(key, language).unwrap());
-                            for component in values {
-                                let response = ui.add_enabled(
-                                    !disabled,
-                                    egui::DragValue::new(component)
-                                        .speed(0.01)
-                                        .range(range.clone()),
-                                );
-                                changed |= response.changed();
-                                release |= response.drag_stopped() || response.lost_focus();
-                                if !response.enabled() {
-                                    response
-                                        .clone()
-                                        .on_disabled_hover_text(self.tr("scene.edit_read_only"));
-                                }
-                            }
+                            *color = updated;
                         }
+                        changed |= ev_response.changed() || temperature_response.changed();
+                        release |= ev_response.drag_stopped()
+                            || ev_response.lost_focus()
+                            || temperature_response.drag_stopped()
+                            || temperature_response.lost_focus();
                         for (key, component, range) in [
                             ("edit.modifier_bias", &mut color.bias, -1.0..=1.0),
                             ("edit.modifier_saturation", &mut color.saturation, 0.0..=8.0),
@@ -1068,7 +1082,7 @@ impl Studio {
                     }
                     Modifier::OpacityAdjustment(opacity) => {
                         for (key, component, range) in [
-                            ("edit.modifier_scale", &mut opacity.scale, 0.0..=8.0),
+                            ("edit.modifier_opacity_scale", &mut opacity.scale, 0.0..=8.0),
                             ("edit.modifier_offset", &mut opacity.offset, -1.0..=1.0),
                         ] {
                             let response = modifier_number(
@@ -1137,6 +1151,17 @@ impl Studio {
             ui.label(i18n::text("edit.modifier_limit", language).unwrap());
         }
         ui.horizontal_wrapped(|ui| {
+            let bake = ui.add_enabled(
+                !self.scene_read_only(),
+                egui::Button::new(i18n::text("edit.modifier_bake", language).unwrap()),
+            );
+            if !bake.enabled() {
+                bake.clone()
+                    .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+            }
+            if bake.clicked() {
+                bake_requested = true;
+            }
             for (key, modifier) in [
                 (
                     "edit.modifier_transform",
@@ -1212,6 +1237,12 @@ impl Studio {
         });
         if let Some(adjustment) = pending {
             self.commit_modifier_adjustment(node, adjustment);
+            ui.ctx().request_repaint();
+        }
+        if bake_requested {
+            if let Err(error) = self.bake_active_modifier_stack() {
+                self.error = Some(error);
+            }
             ui.ctx().request_repaint();
         }
     }
@@ -2993,17 +3024,37 @@ impl Studio {
                             })
                             .unwrap_or_default();
                         let hide_enabled = selected_count > 0 && !self.scene_read_only();
-                        if ui
-                            .add_enabled(
+                        ui.horizontal(|ui| {
+                            let hide = ui.add_enabled(
                                 hide_enabled,
                                 egui::Button::new(self.tr("scene.hide_selected_points")),
-                            )
-                            .on_disabled_hover_text(self.tr("scene.edit_read_only"))
-                            .clicked()
-                        {
-                            self.hide_selected_points_in_edit();
-                            ui.ctx().request_repaint();
-                        }
+                            );
+                            let hide_reason = if self.scene_read_only() {
+                                self.tr("scene.edit_read_only")
+                            } else if selected_count == 0 {
+                                self.tr("scene.select_points_before_hide")
+                            } else {
+                                ""
+                            };
+                            if !hide.enabled() && !hide_reason.is_empty() {
+                                hide.clone().on_disabled_hover_text(hide_reason);
+                            }
+                            if hide.clicked() {
+                                self.hide_selected_points_in_edit();
+                                ui.ctx().request_repaint();
+                            }
+                            let delete = ui.add_enabled(
+                                hide_enabled,
+                                egui::Button::new(self.tr("edit.modifier_delete")),
+                            );
+                            if !delete.enabled() && !hide_reason.is_empty() {
+                                delete.clone().on_disabled_hover_text(hide_reason);
+                            }
+                            if delete.clicked() {
+                                self.logical_delete_selected_points_in_edit();
+                                ui.ctx().request_repaint();
+                            }
+                        });
                         self.modifier_stack_inspector(ui);
                         ui.separator();
                         if ui
@@ -3531,7 +3582,7 @@ impl Studio {
             let draft = self.export.take().unwrap().draft;
             self.close_dialog();
             if response.inner == Some(wizard::Action::Confirm) {
-                match self.capture_export(&scope, draft.scope) {
+                match self.capture_export(&scope, &draft) {
                     Ok((version, source)) => {
                         match DestinationIdentity::capture(std::path::Path::new(&draft.path)) {
                             Ok(DestinationIdentity::Missing) => {

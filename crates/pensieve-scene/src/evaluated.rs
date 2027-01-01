@@ -43,6 +43,7 @@ pub struct EvaluatedScene {
     pub(crate) revision: Option<Arc<()>>,
     evaluated: Option<Arc<PackedGaussians>>,
     pub(crate) visibility: Option<Arc<[bool]>>,
+    pub(crate) logical_deleted: Option<Arc<[bool]>>,
     pub(crate) crops: Vec<crate::modifiers::CropVolume>,
 }
 
@@ -65,6 +66,7 @@ impl EvaluatedScene {
             revision: None,
             evaluated,
             visibility: None,
+            logical_deleted: None,
             crops: Vec::new(),
         })
     }
@@ -138,6 +140,20 @@ impl EvaluatedScene {
     }
     pub fn visibility(&self) -> Option<&[bool]> {
         self.visibility.as_deref()
+    }
+
+    /// Rows hidden by a LogicalDelete node remain present in the immutable
+    /// source and can be retained by an export that preserves the edit mask.
+    pub fn logical_deleted(&self) -> Option<&[bool]> {
+        self.logical_deleted.as_deref()
+    }
+
+    pub fn is_logically_deleted(&self, row: usize) -> bool {
+        self.logical_deleted
+            .as_ref()
+            .and_then(|mask| mask.get(row))
+            .copied()
+            .unwrap_or(false)
     }
     pub fn matches_source(&self, points: &AssetPoints) -> bool {
         self.source.matches(points)

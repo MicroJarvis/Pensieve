@@ -1306,6 +1306,73 @@ impl Studio {
         Ok(())
     }
 
+    pub(crate) fn bake_active_modifier_stack(&mut self) -> Result<(), String> {
+        if self.scene_read_only() {
+            return Err(self.tr("scene.edit_read_only").to_owned());
+        }
+        let node = self
+            .targets
+            .active()
+            .or(self.viewer.preview())
+            .ok_or_else(|| self.tr("scene.select_instance_before_edit").to_owned())?;
+        if self.editor_document.is_none() {
+            self.editor_document = Some(StudioDocument::from_viewer(self)?);
+        }
+        let target = self
+            .viewer
+            .target(node)
+            .map_err(|error| error.to_string())?;
+        let stack = self
+            .editor_document
+            .as_ref()
+            .ok_or_else(|| self.tr("scene.selected_instance_unavailable").to_owned())?
+            .document
+            .live()
+            .editor(node.0)
+            .map_err(|error| error.to_string())?
+            .modifiers
+            .clone();
+        let mut asset = AssetId(self.next);
+        while self.viewer.versions().contains_key(&asset) {
+            self.next = self
+                .next
+                .checked_add(1)
+                .ok_or_else(|| self.tr("scene.modifier_id_exhausted").to_owned())?;
+            asset = AssetId(self.next);
+        }
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| self.tr("scene.modifier_id_exhausted").to_owned())?;
+        if let Err(error) = self.viewer.bake(&self.brush, target, asset, stack) {
+            if let Some(detail) =
+                error
+                    .downcast_ref::<pensieve_gpu::AssetError>()
+                    .and_then(|error| match error {
+                        pensieve_gpu::AssetError::HostBudget(detail) => Some(("CPU", *detail)),
+                        pensieve_gpu::AssetError::Allocation(
+                            pensieve_gpu::AllocationError::Budget(detail),
+                        ) => Some(("GPU", *detail)),
+                        _ => None,
+                    })
+            {
+                self.budget_recovery_failure(
+                    detail.1,
+                    detail.0,
+                    pensieve_application::loading::Stage::Uploading,
+                    Some(target),
+                );
+                return Ok(());
+            }
+            return Err(error.to_string());
+        }
+        self.evaluated_instances.clear();
+        self.refresh_evaluated_instances([node])?;
+        self.targets.adopt_viewer_selection(&self.viewer);
+        self.restore_document_selections();
+        Ok(())
+    }
+
     fn apply_active_preview_instances(&mut self) {
         let active = self
             .viewport_drag

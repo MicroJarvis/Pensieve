@@ -7,7 +7,7 @@ use pensieve_io::{
     ply_export::{self, PlyExportOptions},
     sog::{self, SogVersion, SogWriteOptions},
 };
-use pensieve_scene::{AssetPoints, InstanceState, Mat4, PointVersion, modifiers};
+use pensieve_scene::{AssetPoints, EvaluatedScene, InstanceState, Mat4, PointVersion, modifiers};
 use std::{
     fs,
     io::{self, Write},
@@ -47,6 +47,42 @@ impl Source {
         source
             .pins
             .push(host.pin(Holder::Snapshot).map_err(|_| Failure::Source)?);
+        Ok(source)
+    }
+
+    /// Freeze the current evaluated modifier result for export. The source
+    /// asset remains pinned and immutable while the visible evaluated rows
+    /// become the payload consumed by the codec worker.
+    pub fn evaluated(
+        host: &HostPoints,
+        version: PointVersion,
+        scene: &EvaluatedScene,
+    ) -> Result<Self, Failure> {
+        Self::evaluated_with_options(host, version, scene, false, true)
+    }
+
+    pub fn evaluated_with_options(
+        host: &HostPoints,
+        version: PointVersion,
+        scene: &EvaluatedScene,
+        preserve_mask: bool,
+        strip_logically_deleted: bool,
+    ) -> Result<Self, Failure> {
+        if scene.source_version() != version || !scene.matches_source(host.points()) {
+            return Err(Failure::Source);
+        }
+        let rows = (0..scene.ids().len())
+            .filter(|&row| preserve_mask || scene.is_visible(row))
+            .filter(|&row| !strip_logically_deleted || !scene.is_logically_deleted(row))
+            .collect::<Vec<_>>();
+        if rows.is_empty() {
+            return Err(Failure::Empty);
+        }
+        let mut source = Self::published(host, version)?;
+        source.model = scene
+            .parameters()
+            .gather(&rows)
+            .map_err(|_| Failure::Source)?;
         Ok(source)
     }
 

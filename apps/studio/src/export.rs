@@ -68,10 +68,19 @@ impl Studio {
                 continue;
             };
             let params = host.points().parameters();
+            let points = self
+                .evaluated_instances
+                .get(&row.id)
+                .filter(|scene| scene.source_version() == record.version)
+                .map_or(params.len(), |scene| {
+                    (0..scene.ids().len())
+                        .filter(|&index| scene.is_visible(index))
+                        .count()
+                });
             let instance = InstanceRef {
                 node: row.id,
                 version: record.version,
-                points: params.len(),
+                points,
                 sh_count: params.sh_count(),
             };
             let include = |stats: &mut Stats| {
@@ -152,9 +161,9 @@ impl Studio {
     pub(super) fn capture_export(
         &self,
         scope: &ScopeInfo,
-        selected: Scope,
+        draft: &Draft,
     ) -> Result<(PointVersion, Source), Failure> {
-        let instances = scope.instances(selected);
+        let instances = scope.instances(draft.scope);
         let first = instances.first().ok_or(Failure::Empty)?;
         let mut frozen = Vec::with_capacity(instances.len());
         for instance in instances {
@@ -172,11 +181,19 @@ impl Studio {
                 .viewer
                 .world_matrix(instance.node)
                 .ok_or(Failure::Source)?;
-            frozen.push(Source::published(&host, instance.version)?.instance(
-                world,
-                state.tint,
-                state.opacity,
-            ));
+            let source = self.evaluated_instances.get(&instance.node).map_or_else(
+                || Source::published(&host, instance.version),
+                |scene| {
+                    Source::evaluated_with_options(
+                        &host,
+                        instance.version,
+                        scene,
+                        draft.preserve_mask,
+                        draft.compact_logically_deleted,
+                    )
+                },
+            )?;
+            frozen.push(source.instance(world, state.tint, state.opacity));
         }
         Ok((first.version, Source::compose(frozen)?))
     }

@@ -1006,10 +1006,17 @@ entries![
     ("edit.modifier_inside", "内部", "Inside"),
     ("edit.modifier_outside", "外部", "Outside"),
     ("edit.modifier_gain", "增益", "Gain"),
+    ("edit.modifier_ev", "曝光 EV", "Exposure EV"),
+    ("edit.modifier_temperature", "色温代理", "Temperature proxy"),
     ("edit.modifier_bias", "偏置", "Bias"),
     ("edit.modifier_saturation", "饱和度", "Saturation"),
     ("edit.modifier_contrast", "对比度", "Contrast"),
     ("edit.modifier_offset", "偏移", "Offset"),
+    (
+        "edit.modifier_opacity_scale",
+        "不透明度比例",
+        "Opacity scale"
+    ),
     ("edit.modifier_k", "K", "K"),
     ("edit.crop_wireframe", "裁剪线框", "Crop wireframe"),
     ("edit.modifier_new_asset", "新资产", "New asset"),
@@ -1378,6 +1385,12 @@ entries![
     ("export.units", "单位比例（每米）", "Units per meter"),
     ("export.axis", "世界竖直轴", "World up axis"),
     ("export.scope", "导出范围", "Export scope"),
+    ("export.preserve_mask", "保留可见性掩码", "Preserve mask"),
+    (
+        "export.compact_deleted",
+        "紧凑导出并剥离逻辑删除点",
+        "Compact export and strip logically deleted points"
+    ),
     ("export.scene", "合并完整场景", "Entire scene"),
     ("export.current", "当前资产实例", "Current asset instance"),
     (

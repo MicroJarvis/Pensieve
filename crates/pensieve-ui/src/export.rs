@@ -52,6 +52,8 @@ pub struct Draft {
     pub units: String,
     pub axis: String,
     pub path: String,
+    pub preserve_mask: bool,
+    pub compact_logically_deleted: bool,
 }
 impl Default for Draft {
     fn default() -> Self {
@@ -61,6 +63,8 @@ impl Default for Draft {
             units: "1".into(),
             axis: "+Y".into(),
             path: String::new(),
+            preserve_mask: false,
+            compact_logically_deleted: true,
         }
     }
 }
@@ -257,6 +261,11 @@ pub fn wizard(
                     right.weak(tr("export.no_selection"));
                 }
                 right.separator();
+                right.checkbox(&mut draft.preserve_mask, tr("export.preserve_mask"));
+                right.checkbox(
+                    &mut draft.compact_logically_deleted,
+                    tr("export.compact_deleted"),
+                );
                 right.label(tr("export.path"));
                 right.add(
                     TextEdit::singleline(&mut draft.path)
