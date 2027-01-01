@@ -1422,16 +1422,33 @@ impl Studio {
                             .saturating_add(host_before.reserved)
                             .saturating_sub(host_after.active.saturating_add(host_after.reserved)),
                     );
-                let available = self
-                    .viewer
-                    .gpu()
-                    .ledger()
-                    .budget()
-                    .bytes()
-                    .saturating_sub(gpu_after.active.saturating_add(gpu_after.reserved));
+                let (available, limit) = if self
+                    .budget_recovery
+                    .as_ref()
+                    .is_some_and(|recovery| recovery.resource == "CPU")
+                {
+                    let limit = self
+                        .viewer
+                        .gpu()
+                        .asset_store()
+                        .cpu_ledger()
+                        .budget()
+                        .bytes();
+                    (
+                        limit.saturating_sub(host_after.active.saturating_add(host_after.reserved)),
+                        limit,
+                    )
+                } else {
+                    let limit = self.viewer.gpu().ledger().budget().bytes();
+                    (
+                        limit.saturating_sub(gpu_after.active.saturating_add(gpu_after.reserved)),
+                        limit,
+                    )
+                };
                 self.telemetry.invalidate();
                 if let Some(recovery) = &mut self.budget_recovery {
                     recovery.available = available;
+                    recovery.limit = limit;
                     recovery.released_bytes = Some(released);
                     recovery.status = Some(
                         pensieve_ui::i18n::format(
@@ -1469,6 +1486,9 @@ impl Studio {
                 }
                 recovery.retry_locked = true;
                 recovery.status = Some(retrying.into());
+                // DLG-07 owns budget failures. Dismiss any stale DLG-08
+                // diagnostic before re-queueing the import.
+                self.shell.dismiss_jobs_diagnostic();
                 let source = recovery.source.clone();
                 let target = recovery.target;
                 self.load.take();
@@ -2179,14 +2199,9 @@ impl Studio {
                 self.preferences.budget = effective;
                 self.shell.vram.restore_budget_input(effective);
                 if let Some(recovery) = &mut self.budget_recovery {
-                    recovery.available = effective.bytes().saturating_sub(
-                        self.viewer
-                            .gpu()
-                            .ledger()
-                            .snapshot()
-                            .active
-                            .saturating_add(self.viewer.gpu().ledger().snapshot().reserved),
-                    );
+                    let snapshot = self.viewer.gpu().ledger().snapshot();
+                    let available = snapshot.active.saturating_add(snapshot.reserved);
+                    recovery.available = effective.bytes().saturating_sub(available);
                     recovery.limit = effective.bytes();
                     recovery.status = Some(budget_started.into());
                 }
@@ -2702,22 +2717,7 @@ impl Studio {
                     }
                 });
         }
-        self.collect_scene();
         self.draw_view(ui, current, true);
-    }
-
-    fn collect_scene(&mut self) {
-        self.selections.retain(|id, _| {
-            self.viewer
-                .gpu()
-                .asset_status(*id)
-                .is_ok_and(|s| s.references > 0)
-        });
-        if !self.viewer.training_unlocked()
-            && let Err(e) = self.viewer.collect()
-        {
-            self.error = Some(e.to_string());
-        }
     }
 
     fn focus_bounds(

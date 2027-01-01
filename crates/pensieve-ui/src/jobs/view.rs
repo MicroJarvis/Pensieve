@@ -30,6 +30,10 @@ impl Panel {
         self.diagnostic.is_some()
     }
 
+    pub fn dismiss_diagnostic(&mut self) {
+        self.diagnostic = None;
+    }
+
     /// The caller owns the actual shell drawer, including focus restoration.
     pub fn badge(&mut self, ui: &mut Ui, jobs: &Jobs) -> bool {
         let (active, failed) = jobs.counts();

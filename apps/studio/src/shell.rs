@@ -109,6 +109,10 @@ impl Shell {
             .filter(|(id, _)| egui::Popup::is_id_open(ctx, *id))
             .map(|(_, r)| r)
     }
+
+    pub(super) fn dismiss_jobs_diagnostic(&mut self) {
+        self.jobs.dismiss_diagnostic();
+    }
 }
 
 const MODES: [(Mode, Icon, &str, &str); 5] = [
@@ -1769,7 +1773,6 @@ impl Studio {
         if self.preferences.language != initial.language {
             self.set_language(ui.ctx(), self.preferences.language);
         }
-        self.collect_scene();
         let loaded = self.populated();
         let docked = self.has_document() || !self.viewer.versions().is_empty();
         if !docked {

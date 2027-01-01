@@ -60,7 +60,7 @@ pub struct LedgerReading {
     pub rendering_bytes: u64,
     pub other_bytes: u64,
     /// Signed adapter/Metal currentAllocatedSize minus logical GPU bytes.
-    pub platform_delta_bytes: i128,
+    pub platform_delta_bytes: Option<i128>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,7 +162,7 @@ pub fn reading_from_ledger(ledger: &AllocationLedger) -> ChannelReading {
         editing_bytes: buckets[2],
         rendering_bytes: buckets[3],
         other_bytes: buckets[4],
-        platform_delta_bytes: ledger.platform_delta_bytes().unwrap_or_default(),
+        platform_delta_bytes: ledger.platform_delta_bytes(),
     })
 }
 
@@ -711,6 +711,11 @@ fn show_breakdown(ui: &mut Ui, telemetry: TelemetryReadout, language: Language) 
         });
     }
     if let Some(reading) = reading {
+        let platform = match reading.platform_delta_bytes {
+            Some(delta) => format!("Platform delta {delta} B"),
+            None => "Platform delta unknown".to_owned(),
+        };
+        ui.monospace(platform);
         let buckets = reading
             .parameters_bytes
             .saturating_add(reading.training_bytes)
@@ -747,8 +752,26 @@ mod tests {
             editing_bytes: 0,
             rendering_bytes: 0,
             other_bytes: active.saturating_add(reserved),
-            platform_delta_bytes: 0,
+            platform_delta_bytes: Some(0),
         })
+    }
+
+    #[test]
+    fn unknown_platform_remains_unknown() {
+        let reading = LedgerReading {
+            active_bytes: 7,
+            reserved_bytes: 0,
+            budget_bytes: 1024,
+            peak_bytes: 7,
+            parameters_bytes: 0,
+            training_bytes: 0,
+            editing_bytes: 0,
+            rendering_bytes: 0,
+            other_bytes: 7,
+            platform_delta_bytes: None,
+        };
+        assert_eq!(reading.platform_delta_bytes, None);
+        assert_eq!(reading.other_bytes, reading.active_bytes);
     }
 
     #[test]

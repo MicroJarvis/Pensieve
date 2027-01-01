@@ -500,11 +500,7 @@ entries![
     ("top.vram_training", "训练", "Training"),
     ("top.vram_editing", "编辑", "Editing"),
     ("top.vram_rendering", "呈递", "Rendering"),
-    ("top.vram_gpu_active", "GPU 活跃", "GPU active"),
-    ("top.vram_gpu_reserved", "GPU 预留", "GPU reserved"),
-    ("top.vram_host_active", "主机活跃", "Host active"),
-    ("top.vram_host_reserved", "主机预留", "Host reserved"),
-    ("top.vram_other", "其他 / 总计", "Other / total"),
+    ("top.vram_other", "其他", "Other"),
     (
         "top.vram_reclaim",
         "释放可回收显存与缓存",
@@ -670,11 +666,6 @@ entries![
     ("loading.cancelling", "正在安全取消…", "Cancelling safely…"),
     ("loading.cancel", "取消", "Cancel"),
     ("loading.completed", "加载完成", "Import complete"),
-    (
-        "loading.budget_recovery",
-        "预算不足：先释放可回收显存或升档，再点击重新打开重试。CPU 阶段拒绝不会增加显存占用。",
-        "Budget is insufficient. Release reclaimable memory or raise the tier, then use Reopen to retry. A CPU-stage rejection does not increase VRAM usage."
-    ),
     (
         "loading.budget_recovery_title",
         "导入预算恢复",

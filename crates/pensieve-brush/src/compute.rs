@@ -83,7 +83,7 @@ pub(crate) fn with_scalar<T>(
     // outlive the slice and are reported separately by the pool.
     let allocation;
     let pending = gpu.ledger().reserve_kind(
-        pensieve_gpu::AllocationKind::Adam,
+        pensieve_gpu::AllocationKind::Unknown,
         size_of_val(&values) as u64,
     )?;
     let tensor = create_tensor_from_slice(&values, &device, dtype);

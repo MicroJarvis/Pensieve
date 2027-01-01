@@ -21,7 +21,7 @@ fn available(active_bytes: u64, reserved_bytes: u64, budget_bytes: u64) -> Chann
         editing_bytes: 0,
         rendering_bytes: 0,
         other_bytes: active_bytes.saturating_add(reserved_bytes),
-        platform_delta_bytes: 0,
+        platform_delta_bytes: Some(0),
     })
 }
 
