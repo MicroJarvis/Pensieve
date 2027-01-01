@@ -170,6 +170,7 @@ pub fn reading_from_ledger(ledger: &AllocationLedger) -> ChannelReading {
 /// source below directly invokes AllocationLedger::snapshot for both ledgers.
 pub type SampleSource = Arc<dyn Fn() -> Option<TelemetryReadout> + Send + Sync>;
 pub type ClockSource = Arc<dyn Fn() -> Duration + Send + Sync>;
+pub type PlatformSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
 #[derive(Clone)]
 struct CachedReadout {
@@ -186,10 +187,23 @@ pub struct TelemetrySampler {
 
 impl TelemetrySampler {
     pub fn from_ledgers(host: AllocationLedger, gpu: AllocationLedger) -> Self {
+        Self::from_ledgers_with_platform(host, gpu, Arc::new(|| None))
+    }
+
+    /// Build a sampler whose source records a backend-owned allocation report
+    /// before each logical read. Backends without a safe report stay unknown.
+    pub fn from_ledgers_with_platform(
+        host: AllocationLedger,
+        gpu: AllocationLedger,
+        platform: PlatformSource,
+    ) -> Self {
         let start = Instant::now();
         Self::with_sources(
             Arc::new(move || start.elapsed()),
             Arc::new(move || {
+                if let Some(observed) = platform() {
+                    gpu.record_platform_bytes(observed);
+                }
                 Some(TelemetryReadout {
                     host: reading_from_ledger(&host),
                     gpu: reading_from_ledger(&gpu),

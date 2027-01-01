@@ -153,6 +153,24 @@ impl Handles {
         &self.0.queue
     }
 
+    /// Read the platform allocator's current Metal byte count when the
+    /// process is running on macOS. The Objective-C binding is safe at this
+    /// call site and reports the same system device used by the Metal adapter.
+    #[cfg(target_os = "macos")]
+    pub fn current_allocated_size(&self) -> Option<u64> {
+        use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
+        MTLCreateSystemDefaultDevice().map(|device| device.currentAllocatedSize() as u64)
+    }
+
+    /// Use wgpu's backend allocator report on non-Metal platforms when one is
+    /// available. An absent report remains unknown instead of becoming zero.
+    #[cfg(not(target_os = "macos"))]
+    pub fn current_allocated_size(&self) -> Option<u64> {
+        self.device()
+            .generate_allocator_report()
+            .map(|report| report.total_reserved_bytes)
+    }
+
     pub fn record(&self, event: &str) {
         eprintln!(
             "{event} binding={:p} instance={:x} adapter={:x} device={:x} queue={:x}",

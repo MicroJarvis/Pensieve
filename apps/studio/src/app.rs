@@ -7,7 +7,7 @@ use pensieve_application::{
 };
 use pensieve_brush::{BrushPly, BrushViewer, Preview};
 use pensieve_core::AssetId;
-use pensieve_gpu::{Gpu, Handles};
+use pensieve_gpu::{Budget, Gpu, Handles};
 use pensieve_ui::exit::{ExitAction, ExitIntent, GuardDecision, SaveAvailability};
 use pensieve_viewport::{DoubleBuffer, ModelRequest, Navigation, ReadFrame};
 use std::collections::VecDeque;
@@ -103,6 +103,31 @@ fn take_floating_events(
 
 fn restore_floating_events(input: &mut egui::RawInput, floating: Vec<egui::Event>) {
     input.events.extend(floating);
+}
+
+#[derive(Clone, Debug)]
+struct BudgetRecoveryState {
+    requested: u64,
+    available: u64,
+    limit: u64,
+    resource: &'static str,
+    stage: pensieve_application::loading::Stage,
+    source: PathBuf,
+    target: Option<Target>,
+    visible: bool,
+    retry_locked: bool,
+    custom_budget: String,
+    released_bytes: Option<u64>,
+    status: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BudgetRecoveryAction {
+    None,
+    Close,
+    Reclaim,
+    Raise(Budget),
+    Retry,
 }
 
 fn take_hud_events(input: &mut egui::RawInput, hud: &pensieve_ui::hud::Hud) -> Vec<egui::Event> {
@@ -721,6 +746,8 @@ pub(crate) struct Studio {
     pending: VecDeque<PathBuf>,
     viewport: Viewport,
     pub(crate) loading_card: Option<egui::Rect>,
+    budget_recovery_rect: Option<egui::Rect>,
+    budget_recovery: Option<BudgetRecoveryState>,
     selecting: bool,
     selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
     shell: shell::Shell,
@@ -814,6 +841,8 @@ impl Studio {
             pending: Default::default(),
             viewport: Default::default(),
             loading_card: None,
+            budget_recovery_rect: None,
+            budget_recovery: None,
             selecting: false,
             selections: Default::default(),
             shell: Default::default(),
@@ -1061,6 +1090,35 @@ impl Studio {
         ctx.request_repaint();
     }
 
+    fn budget_recovery_failure(
+        &mut self,
+        detail: pensieve_gpu::OverBudget,
+        resource: &'static str,
+        stage: pensieve_application::loading::Stage,
+        target: Option<Target>,
+    ) {
+        let source = self.path.clone().unwrap_or_default();
+        if self.shell.budget_recovery_seen {
+            return;
+        }
+        self.shell.budget_recovery_seen = true;
+        self.shell.warning = None;
+        self.budget_recovery = Some(BudgetRecoveryState {
+            requested: detail.requested,
+            available: detail.available,
+            limit: detail.limit,
+            resource,
+            stage,
+            source,
+            target,
+            visible: true,
+            retry_locked: false,
+            custom_budget: self.viewer.gpu().ledger().budget().bytes().to_string(),
+            released_bytes: None,
+            status: None,
+        });
+    }
+
     fn imports(&mut self, ui: &mut egui::Ui) -> (bool, Option<(String, egui::RichText)>) {
         let language = self.preferences.language;
         self.scene_bridge.set_read_only(self.scene_read_only());
@@ -1143,7 +1201,8 @@ impl Studio {
                 .as_deref()
                 .and_then(|path| path.file_name())
                 .unwrap_or_default()
-                .to_string_lossy();
+                .to_string_lossy()
+                .into_owned();
             let status = match &p.result {
                 None => Ok(if p.cancelling {
                     pensieve_ui::i18n::text("loading.cancelling", language)
@@ -1188,6 +1247,7 @@ impl Studio {
                     };
                     result
                         .map(|()| {
+                            self.budget_recovery = None;
                             self.targets.adopt_viewer_selection(&self.viewer);
                             if self.document.source.is_none() && !self.document.untitled {
                                 self.document.source = self
@@ -1222,12 +1282,20 @@ impl Studio {
                         })
                 }
                 Some(Err(e)) => {
-                    self.loading_reimport = None;
-                    if matches!(e, pensieve_application::loading::LoadError::Budget { .. })
-                        && !self.shell.budget_recovery_seen
+                    let target = self.loading_reimport.take().map(|(_, target)| target);
+                    if let pensieve_application::loading::LoadError::Budget { resource, detail } =
+                        &e
                     {
-                        self.shell.warning = Some("loading.budget_recovery");
-                        self.shell.budget_recovery_seen = true;
+                        self.budget_recovery_failure(
+                            *detail,
+                            resource,
+                            progress
+                                .as_ref()
+                                .map_or(pensieve_application::loading::Stage::Finished, |p| {
+                                    p.stage
+                                }),
+                            target,
+                        );
                     }
                     Err(e.to_string())
                 }
@@ -1282,6 +1350,299 @@ impl Studio {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         (busy, report)
+    }
+
+    fn budget_recovery_action(&mut self, action: BudgetRecoveryAction, ctx: &egui::Context) {
+        match action {
+            BudgetRecoveryAction::None => {}
+            BudgetRecoveryAction::Close => {
+                if let Some(recovery) = &mut self.budget_recovery {
+                    recovery.visible = false;
+                }
+            }
+            BudgetRecoveryAction::Reclaim => {
+                let gpu_before = self.viewer.gpu().ledger().snapshot();
+                let host_before = self.viewer.gpu().asset_store().cpu_ledger().snapshot();
+                let _ = self.viewer.gpu().collect_reclaimable();
+                let gpu_after = self.viewer.gpu().ledger().snapshot();
+                let host_after = self.viewer.gpu().asset_store().cpu_ledger().snapshot();
+                let released = gpu_before
+                    .active
+                    .saturating_add(gpu_before.reserved)
+                    .saturating_sub(gpu_after.active.saturating_add(gpu_after.reserved))
+                    .saturating_add(
+                        host_before
+                            .active
+                            .saturating_add(host_before.reserved)
+                            .saturating_sub(host_after.active.saturating_add(host_after.reserved)),
+                    );
+                let available = self
+                    .viewer
+                    .gpu()
+                    .ledger()
+                    .budget()
+                    .bytes()
+                    .saturating_sub(gpu_after.active.saturating_add(gpu_after.reserved));
+                self.telemetry.invalidate();
+                if let Some(recovery) = &mut self.budget_recovery {
+                    recovery.available = available;
+                    recovery.released_bytes = Some(released);
+                    recovery.status = Some(
+                        pensieve_ui::i18n::format(
+                            "loading.budget_released",
+                            self.preferences.language,
+                            &[
+                                ("bytes", &released.to_string()),
+                                ("available", &available.to_string()),
+                            ],
+                        )
+                        .unwrap_or_else(|| {
+                            format!("Released {released} B, available {available} B")
+                        }),
+                    );
+                }
+                ctx.request_repaint();
+            }
+            BudgetRecoveryAction::Raise(budget) => {
+                self.shell.budget_request = Some(budget);
+                let applying = self.tr("loading.budget_applying");
+                if let Some(recovery) = &mut self.budget_recovery {
+                    recovery.status = Some(applying.into());
+                }
+                ctx.request_repaint();
+            }
+            BudgetRecoveryAction::Retry => {
+                let retrying =
+                    pensieve_ui::i18n::text("loading.budget_retrying", self.preferences.language)
+                        .unwrap_or("Retrying with the original replacement target…");
+                let Some(recovery) = &mut self.budget_recovery else {
+                    return;
+                };
+                if recovery.retry_locked {
+                    return;
+                }
+                recovery.retry_locked = true;
+                recovery.status = Some(retrying.into());
+                let source = recovery.source.clone();
+                let target = recovery.target;
+                self.load.take();
+                self.rejected_import = None;
+                if let Some(target) = target {
+                    self.queued_reimport = Some((source.clone(), target));
+                }
+                if !self.pending.iter().any(|path| path == &source) {
+                    self.pending.push_front(source);
+                }
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn budget_recovery_card(&mut self, ui: &mut egui::Ui) {
+        self.budget_recovery_rect = None;
+        let Some(recovery) = &mut self.budget_recovery else {
+            return;
+        };
+        if !recovery.visible {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let content = ctx.content_rect();
+        let width = (content.width() - 32.).clamp(320., 560.);
+        let pos = egui::pos2(
+            content.center().x - width / 2.,
+            (content.center().y - 210.).max(16.),
+        );
+        let language = self.preferences.language;
+        let reclaimable = self.viewer.gpu().reclaimable_bytes();
+        let mut action = BudgetRecoveryAction::None;
+        let area = egui::Area::new(egui::Id::new("studio.budget-recovery-dlg07"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(&ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_min_width(width - 32.);
+                        ui.heading(
+                            pensieve_ui::i18n::text("loading.budget_recovery_title", language)
+                                .unwrap_or("Budget recovery"),
+                        );
+                        ui.label(
+                            pensieve_ui::i18n::text("loading.budget_recovery_body", language)
+                                .unwrap_or(
+                                    "The import needs more memory than is currently available.",
+                                ),
+                        );
+                        ui.separator();
+                        for (label, value) in [
+                            ("loading.budget_requested", recovery.requested),
+                            ("loading.budget_available", recovery.available),
+                            ("loading.budget_limit", recovery.limit),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(pensieve_ui::i18n::text(label, language).unwrap_or(label));
+                                ui.monospace(format!("{value} B"));
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                pensieve_ui::i18n::text("loading.budget_resource", language)
+                                    .unwrap_or("Resource"),
+                            );
+                            ui.monospace(recovery.resource);
+                            ui.label(
+                                pensieve_ui::i18n::text("loading.budget_stage", language)
+                                    .unwrap_or("Stage"),
+                            );
+                            ui.monospace(format!("{:?}", recovery.stage));
+                        });
+                        if let Some(status) = &recovery.status {
+                            ui.colored_label(pensieve_ui::theme::WARNING, status);
+                        }
+                        if let Some(bytes) = recovery.released_bytes {
+                            ui.monospace(format!(
+                                "{} {bytes} B",
+                                pensieve_ui::i18n::text("loading.budget_released_bytes", language)
+                                    .unwrap_or("Released")
+                            ));
+                        }
+                        ui.separator();
+                        let release = ui
+                            .add_enabled(
+                                reclaimable > 0,
+                                egui::Button::new(
+                                    pensieve_ui::i18n::text("loading.budget_release", language)
+                                        .unwrap_or("Release reclaimable memory"),
+                                ),
+                            )
+                            .on_disabled_hover_text(
+                                pensieve_ui::i18n::text(
+                                    "loading.budget_release_disabled",
+                                    language,
+                                )
+                                .unwrap_or("No reclaimable memory"),
+                            );
+                        if release.clicked() {
+                            action = BudgetRecoveryAction::Reclaim;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                pensieve_ui::i18n::text("loading.budget_raise", language)
+                                    .unwrap_or("Raise budget"),
+                            );
+                            for (budget, key) in [
+                                (Budget::Lite, "vram.lite"),
+                                (Budget::Standard, "vram.std"),
+                                (Budget::Pro, "vram.pro"),
+                            ] {
+                                let current = self.viewer.gpu().ledger().budget() == budget;
+                                let button = ui
+                                    .add_enabled(
+                                        !current,
+                                        egui::Button::new(
+                                            pensieve_ui::i18n::text(key, language)
+                                                .unwrap_or("Budget"),
+                                        ),
+                                    )
+                                    .on_disabled_hover_text(
+                                        pensieve_ui::i18n::text(
+                                            "top.vram_budget_current",
+                                            language,
+                                        )
+                                        .unwrap_or("Current budget"),
+                                    );
+                                if button.clicked() {
+                                    action = BudgetRecoveryAction::Raise(budget);
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                pensieve_ui::i18n::text("top.vram_custom_bytes", language)
+                                    .unwrap_or("Custom (bytes)"),
+                            );
+                            ui.text_edit_singleline(&mut recovery.custom_budget);
+                            if ui
+                                .button(
+                                    pensieve_ui::i18n::text("vram.custom", language)
+                                        .unwrap_or("Custom"),
+                                )
+                                .clicked()
+                            {
+                                if let Ok(bytes) = recovery.custom_budget.trim().parse::<u64>() {
+                                    if bytes == 0 {
+                                        recovery.custom_budget =
+                                            self.viewer.gpu().ledger().budget().bytes().to_string();
+                                        recovery.status = Some(
+                                            pensieve_ui::i18n::text(
+                                                "top.vram_budget_invalid",
+                                                language,
+                                            )
+                                            .unwrap_or("Budget must be a positive integer in bytes")
+                                            .into(),
+                                        );
+                                    } else if let Ok(budget) = Budget::Custom(bytes).validate() {
+                                        action = BudgetRecoveryAction::Raise(budget);
+                                    } else {
+                                        recovery.custom_budget =
+                                            self.viewer.gpu().ledger().budget().bytes().to_string();
+                                        recovery.status = Some(
+                                            pensieve_ui::i18n::text(
+                                                "top.vram_budget_startup",
+                                                language,
+                                            )
+                                            .unwrap_or("Budget is below fixed startup overhead")
+                                            .into(),
+                                        );
+                                    }
+                                } else {
+                                    recovery.custom_budget =
+                                        self.viewer.gpu().ledger().budget().bytes().to_string();
+                                    recovery.status = Some(
+                                        pensieve_ui::i18n::text(
+                                            "top.vram_budget_invalid",
+                                            language,
+                                        )
+                                        .unwrap_or("Budget must be a positive integer in bytes")
+                                        .into(),
+                                    );
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let retry = ui
+                                .add_enabled(
+                                    !recovery.retry_locked,
+                                    egui::Button::new(
+                                        pensieve_ui::i18n::text("loading.budget_retry", language)
+                                            .unwrap_or("Retry import"),
+                                    ),
+                                )
+                                .on_disabled_hover_text(
+                                    pensieve_ui::i18n::text(
+                                        "loading.budget_retry_disabled",
+                                        language,
+                                    )
+                                    .unwrap_or("Retry is already in progress"),
+                                );
+                            if retry.clicked() {
+                                action = BudgetRecoveryAction::Retry;
+                            }
+                            if ui
+                                .button(
+                                    pensieve_ui::i18n::text("action.close", language)
+                                        .unwrap_or("Close"),
+                                )
+                                .clicked()
+                            {
+                                action = BudgetRecoveryAction::Close;
+                            }
+                        });
+                    });
+            });
+        self.budget_recovery_rect = Some(area.response.rect);
+        self.budget_recovery_action(action, &ctx);
     }
 
     fn import_ui(&mut self, ui: &mut egui::Ui) {
@@ -1422,6 +1783,16 @@ impl Studio {
                     Load::start_sog(self.assets.clone(), AssetId(self.next), path, self.interval);
                 match load {
                     Ok(load) => {
+                        let retrying = self.tr("loading.budget_retrying");
+                        if self
+                            .budget_recovery
+                            .as_ref()
+                            .is_none_or(|recovery| !recovery.retry_locked)
+                        {
+                            self.budget_recovery = None;
+                        } else if let Some(recovery) = &mut self.budget_recovery {
+                            recovery.status = Some(retrying.into());
+                        }
                         self.shell.budget_recovery_seen = false;
                         self.loading_reimport =
                             reimport.map(|(_, target)| (AssetId(self.next), target));
@@ -1447,6 +1818,16 @@ impl Studio {
                 );
                 match load {
                     Ok(load) => {
+                        let retrying = self.tr("loading.budget_retrying");
+                        if self
+                            .budget_recovery
+                            .as_ref()
+                            .is_none_or(|recovery| !recovery.retry_locked)
+                        {
+                            self.budget_recovery = None;
+                        } else if let Some(recovery) = &mut self.budget_recovery {
+                            recovery.status = Some(retrying.into());
+                        }
                         self.shell.budget_recovery_seen = false;
                         self.loading_reimport =
                             reimport.map(|(_, target)| (AssetId(self.next), target));
@@ -1742,12 +2123,27 @@ impl Studio {
         let Some(budget) = self.shell.budget_request.take() else {
             return;
         };
+        let budget_started = self.tr("top.vram_budget_started");
+        let budget_in_use = self.tr("top.vram_budget_in_use");
+        let budget_failed = self.tr("top.vram_budget_failed");
         match self.viewer.gpu().change_budget(budget) {
             Ok(()) => {
                 self.telemetry.invalidate();
                 let effective = self.viewer.gpu().ledger().budget();
                 self.preferences.budget = effective;
                 self.shell.vram.restore_budget_input(effective);
+                if let Some(recovery) = &mut self.budget_recovery {
+                    recovery.available = effective.bytes().saturating_sub(
+                        self.viewer
+                            .gpu()
+                            .ledger()
+                            .snapshot()
+                            .active
+                            .saturating_add(self.viewer.gpu().ledger().snapshot().reserved),
+                    );
+                    recovery.limit = effective.bytes();
+                    recovery.status = Some(budget_started.into());
+                }
                 self.shell.warning = Some("top.vram_budget_started");
                 if let Some(path) = &self.preference_file
                     && self.preferences.save(path).is_err()
@@ -1761,6 +2157,9 @@ impl Studio {
                     .vram
                     .restore_budget_input(self.viewer.gpu().ledger().budget());
                 self.shell.warning = Some("top.vram_budget_in_use");
+                if let Some(recovery) = &mut self.budget_recovery {
+                    recovery.status = Some(budget_in_use.into());
+                }
                 ctx.request_repaint();
             }
             Err(_) => {
@@ -1768,6 +2167,9 @@ impl Studio {
                     .vram
                     .restore_budget_input(self.viewer.gpu().ledger().budget());
                 self.shell.warning = Some("top.vram_budget_failed");
+                if let Some(recovery) = &mut self.budget_recovery {
+                    recovery.status = Some(budget_failed.into());
+                }
                 ctx.request_repaint();
             }
         }
@@ -1824,6 +2226,7 @@ impl eframe::App for Studio {
         }
         let floating_events = take_floating_events(input, self.loading_card);
         let scene_events = take_floating_events(input, self.shell.scene_rect);
+        let recovery_events = take_floating_events(input, self.budget_recovery_rect);
         self.guard_docks(ctx, input);
         let vram_events = take_floating_events(input, self.shell.vram.popup_rect);
         let hud_events = if allow_hud {
@@ -1913,6 +2316,11 @@ impl eframe::App for Studio {
                 || self.inspection.is_some()
                 || self.photos.is_some()
                 || self.training.is_some();
+            let covered = covered
+                || self
+                    .budget_recovery
+                    .as_ref()
+                    .is_some_and(|recovery| recovery.visible);
             if covered {
                 dispatch.suspend();
             } else {
@@ -1993,6 +2401,7 @@ impl eframe::App for Studio {
                     self.dispatch_shell();
                 }
                 restore_floating_events(input, vram_events);
+                restore_floating_events(input, recovery_events);
                 restore_floating_events(input, scene_events);
                 restore_floating_events(input, popup_events);
                 restore_floating_events(input, floating_events);
@@ -2003,12 +2412,19 @@ impl eframe::App for Studio {
             photos.controls.capture(input)
         } else if let Some(training) = &mut self.training {
             training.capture(input);
+        } else if self
+            .budget_recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.visible)
+        {
+            // DLG-07 owns keyboard and pointer events until the card closes.
         } else {
             self.controls.capture(input);
         }
         // Restore after the dispatcher even when no input dispatcher exists,
         // so egui retains ownership of every event inside the VRAM card.
         restore_floating_events(input, vram_events);
+        restore_floating_events(input, recovery_events);
         restore_floating_events(input, scene_events);
         restore_floating_events(input, popup_events);
         restore_floating_events(input, floating_events);
@@ -2199,6 +2615,7 @@ impl eframe::App for Studio {
                 self.export_modal(ui.ctx());
             }
         }
+        self.budget_recovery_card(ui);
         if let Some(session) = &mut self.export
             && session.browse
         {
@@ -3347,6 +3764,34 @@ mod tests {
     fn drag_leave_has_no_preview_or_route() {
         use super::preview_hover;
         assert_eq!(preview_hover(Vec::new()), None);
+    }
+
+    #[test]
+    fn budget_recovery_pointer_events_are_reserved_for_the_card() {
+        use super::take_floating_events;
+        let rect = eframe::egui::Rect::from_min_size(
+            eframe::egui::pos2(100., 100.),
+            eframe::egui::vec2(320., 240.),
+        );
+        let inside = eframe::egui::Event::PointerButton {
+            pos: eframe::egui::pos2(160., 160.),
+            button: eframe::egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: eframe::egui::Modifiers::NONE,
+        };
+        let outside = eframe::egui::Event::PointerButton {
+            pos: eframe::egui::pos2(8., 8.),
+            button: eframe::egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: eframe::egui::Modifiers::NONE,
+        };
+        let mut input = eframe::egui::RawInput {
+            events: vec![inside.clone(), outside.clone()],
+            ..Default::default()
+        };
+        let card_events = take_floating_events(&mut input, Some(rect));
+        assert_eq!(card_events, vec![inside]);
+        assert_eq!(input.events, vec![outside]);
     }
 
     #[test]

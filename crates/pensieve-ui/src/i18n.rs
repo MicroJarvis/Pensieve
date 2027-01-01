@@ -675,6 +675,58 @@ entries![
         "预算不足：先释放可回收显存或升档，再点击重新打开重试。CPU 阶段拒绝不会增加显存占用。",
         "Budget is insufficient. Release reclaimable memory or raise the tier, then use Reopen to retry. A CPU-stage rejection does not increase VRAM usage."
     ),
+    (
+        "loading.budget_recovery_title",
+        "导入预算恢复",
+        "Import budget recovery"
+    ),
+    (
+        "loading.budget_recovery_body",
+        "当前预算不足。可以释放安全可回收显存、升档，或重试导入。",
+        "The current budget is insufficient. Release safely reclaimable memory, raise the tier, or retry the import."
+    ),
+    ("loading.budget_requested", "请求", "Requested"),
+    ("loading.budget_available", "可用", "Available"),
+    ("loading.budget_limit", "上限", "Limit"),
+    ("loading.budget_resource", "资源", "Resource"),
+    ("loading.budget_stage", "阶段", "Stage"),
+    (
+        "loading.budget_release",
+        "释放可回收显存",
+        "Release reclaimable memory"
+    ),
+    (
+        "loading.budget_release_disabled",
+        "当前没有可安全回收的显存",
+        "No memory can be safely reclaimed"
+    ),
+    ("loading.budget_raise", "升档预算", "Raise budget"),
+    ("loading.budget_retry", "重试导入", "Retry import"),
+    (
+        "loading.budget_retry_disabled",
+        "重试已在进行中",
+        "Retry is already in progress"
+    ),
+    (
+        "loading.budget_retrying",
+        "正在按原替换目标重试…",
+        "Retrying with the original replacement target…"
+    ),
+    (
+        "loading.budget_applying",
+        "正在应用预算…",
+        "Applying budget…"
+    ),
+    (
+        "loading.budget_released",
+        "已释放 {bytes} B，可用额度 {available} B",
+        "Released {bytes} B, available {available} B"
+    ),
+    (
+        "loading.budget_released_bytes",
+        "实际释放",
+        "Actually released"
+    ),
     ("state.no_project", "尚未打开工程", "No project open"),
     ("state.empty_scene", "场景为空", "Scene is empty"),
     (

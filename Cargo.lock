@@ -5877,6 +5877,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "naga",
+ "objc2-metal 0.3.2",
  "pensieve-engine",
  "pensieve-scene",
  "pollster 1.0.1",
