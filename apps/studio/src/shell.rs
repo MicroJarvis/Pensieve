@@ -3,7 +3,9 @@
 use super::{Studio, egui, egui_wgpu, photos};
 use super::{export, telemetry::TelemetryReadout};
 use egui::{Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui, vec2};
+use pensieve_editor::{ModifierAdjustment, ModifierNode};
 use pensieve_gpu::Budget;
+use pensieve_scene::modifiers::{Modifier, ModifierId, ModifierScope};
 use pensieve_studio::input::Action;
 use pensieve_ui::export::{self as wizard, Scope};
 use pensieve_ui::{
@@ -276,6 +278,77 @@ impl Shell {
 }
 
 impl Studio {
+    fn hide_selected_points_in_edit(&mut self) {
+        let Some(node) = self.targets.active().or(self.viewer.preview()) else {
+            self.notice = Some("Select an instance before editing".into());
+            return;
+        };
+        if self.viewer.target(node).is_err() {
+            self.notice = Some("Select an instance before editing".into());
+            return;
+        }
+        if self.editor_document.is_none() {
+            match super::StudioDocument::from_viewer(self) {
+                Ok(document) => self.editor_document = Some(document),
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
+        }
+        let selected = self
+            .selections
+            .get(&node)
+            .map(|selection| selection.selected_ids(node))
+            .or_else(|| {
+                self.editor_document
+                    .as_ref()?
+                    .document
+                    .live()
+                    .editor(node.0)
+                    .ok()
+                    .map(|state| state.selected.clone())
+            })
+            .unwrap_or_default();
+        if selected.is_empty() {
+            self.notice = Some("Select points before hiding them".into());
+            return;
+        }
+        let result = {
+            let Some(document) = self.editor_document.as_mut() else {
+                return;
+            };
+            let Ok(target) = document.document.target(node.0) else {
+                self.notice = Some("Selected instance is unavailable".into());
+                return;
+            };
+            let max_id = document
+                .document
+                .live()
+                .editor(node.0)
+                .ok()
+                .and_then(|state| state.modifiers.nodes().iter().map(|node| node.id.0).max());
+            let Some(next_id) = max_id.map_or(Some(1), |id| id.checked_add(1)) else {
+                self.error = Some("modifier id exhausted".into());
+                return;
+            };
+            let mut node = ModifierNode::new(ModifierId(next_id), Modifier::Hide);
+            node.scope = ModifierScope::ids(selected);
+            document.document.modify(ModifierAdjustment::Add {
+                target,
+                node,
+                merge_key: None,
+            })
+        };
+        if let Err(error) = result {
+            self.error = Some(error.to_string());
+            return;
+        }
+        if let Err(error) = self.refresh_evaluated_instances([node]) {
+            self.error = Some(error);
+        }
+    }
+
     pub(super) fn open_export(&mut self, scope: Scope) {
         if self.export_active()
             || self.export_sources().scene.points == 0
@@ -1433,6 +1506,38 @@ impl Studio {
                         }
                     }
                     Mode::Edit => {
+                        let selected_count = self
+                            .targets
+                            .active()
+                            .or(self.viewer.preview())
+                            .and_then(|node| {
+                                self.selections
+                                    .get(&node)
+                                    .map(|selection| selection.selected_ids(node).len())
+                                    .or_else(|| {
+                                        self.editor_document
+                                            .as_ref()?
+                                            .document
+                                            .live()
+                                            .editor(node.0)
+                                            .ok()
+                                            .map(|state| state.selected.len())
+                                    })
+                            })
+                            .unwrap_or_default();
+                        if ui
+                            .add_enabled(
+                                selected_count > 0 && !self.scene_read_only(),
+                                egui::Button::new("Hide selected points"),
+                            )
+                            .on_hover_text(
+                                "Add a reversible Hide modifier to the selected instance",
+                            )
+                            .clicked()
+                        {
+                            self.hide_selected_points_in_edit();
+                            ui.ctx().request_repaint();
+                        }
                         if ui.button(self.tr("dock.edit_run")).clicked() {
                             self.open_editor();
                         }
