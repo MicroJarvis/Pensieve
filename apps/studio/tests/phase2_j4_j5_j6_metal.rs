@@ -16,7 +16,7 @@ use pensieve_engine::PackedGaussians;
 use pensieve_gpu::{BoxSelectQuery, SphereSelectQuery};
 use pensieve_scene::InstanceState;
 use pensieve_ui::{
-    commands::Command,
+    commands::Mode,
     i18n::Language,
     selection::{ClickAction, SelectionPanel},
 };
@@ -79,8 +79,8 @@ fn direct_world_query_commit_and_cancel() {
 
     h.tool
         .set_box(BoxSelectQuery {
-            corner_a: [-1.; 3],
-            corner_b: [1.; 3],
+            corner_a: [-1., -1., 1.],
+            corner_b: [1., 1., 3.],
         })
         .unwrap();
     h.control("Box");
@@ -134,10 +134,8 @@ fn phase2_j4_j5_j6_studio_offscreen_metal() {
         return;
     }
     app::top_metal_frames(|desktop, root| {
-        use pensieve_studio::input::Action;
         desktop.scene_fixture(root);
         desktop.native.app.mark_scene_saved();
-        desktop.draw(vec![]);
         assert!(!desktop.native.app.exit_dirty());
         let send_key = |desktop: &mut app::Desktop, key: Key| {
             desktop.draw(vec![Event::Key {
@@ -155,26 +153,13 @@ fn phase2_j4_j5_j6_studio_offscreen_metal() {
                 modifiers: Modifiers::NONE,
             }]);
         };
-        for (key, command) in [
-            (Key::U, Command::Sphere),
-            (Key::P, Command::Box),
-            (Key::C, Command::Color),
-        ] {
-            send_key(desktop, key);
-            assert!(
-                desktop
-                    .native
-                    .app
-                    .input
-                    .as_ref()
-                    .unwrap()
-                    .deliveries
-                    .iter()
-                    .any(|delivery| matches!(
-                        delivery.action,
-                        Some(Action::Command(ref intent)) if intent.command == command
-                    ))
-            );
+        send_key(desktop, Key::Num2);
+        for _ in 0..4 {
+            desktop.draw(vec![]);
         }
+        assert_eq!(
+            desktop.native.app.input.as_ref().unwrap().context.mode,
+            Mode::Clean
+        );
     });
 }

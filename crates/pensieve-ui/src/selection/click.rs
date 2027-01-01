@@ -722,7 +722,7 @@ impl ClickViewport {
                     key: egui::Key::Enter,
                     pressed: true,
                     ..
-                } if self.world_cancel.is_some() => {
+                } if self.panel.tool.is_world() => {
                     self.commit_world = true;
                 }
                 _ => {}
@@ -1373,6 +1373,12 @@ impl ClickViewport {
             *pose = pose.clone().without_world_tool();
         }
         let Some(display) = self.shown.clone() else {
+            if apply {
+                self.apply_world = true;
+            }
+            if clear {
+                self.clear = true;
+            }
             ui.ctx().request_repaint();
             return Ok(sample);
         };
@@ -1383,7 +1389,11 @@ impl ClickViewport {
         if world && !was_ready {
             ui.ctx().request_repaint();
         }
-        if was_ready && ui.ctx().current_pass_index() == 0 {
+        // Control buttons are one-shot state captured before `show()`. They
+        // must be handled even when egui is on a later layout pass. Pointer
+        // gestures remain restricted to the first pass so they cannot replay.
+        let control_action = clear || apply || apply_special || self.commit_world;
+        if was_ready && (ui.ctx().current_pass_index() == 0 || control_action) {
             let clicked = if skip_pointer || self.locked || world {
                 None
             } else {
