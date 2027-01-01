@@ -17,7 +17,7 @@ use pensieve_io::sog::{self, SogWriteOptions};
 use pensieve_scene::{AssetId, PointVersion};
 use pensieve_viewport::{Navigation, live::Telemetry};
 use serde::Serialize;
-pub use solver::{LocalSolver, MAX_PHOTOS, MIN_PHOTOS, Solver, stage_photos};
+pub use solver::{LocalSolver, MAX_PHOTOS, MIN_PHOTOS, Solver, loopmap_preflight, stage_photos};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -142,6 +142,13 @@ pub trait Observer {
     }
 }
 impl Observer for () {}
+
+struct QueueObserver;
+impl Observer for QueueObserver {
+    fn confirm_inspection(&mut self, _: &InspectionSummary) -> bool {
+        true
+    }
+}
 
 pub struct Pipeline<'a> {
     pub gpu: &'a Gpu,
@@ -707,11 +714,12 @@ pub fn run_queue_with_budget(
                 brush,
                 solver: &LocalSolver,
             };
+            let mut observer = QueueObserver;
             let report = pipeline.run(
                 &config,
                 AssetId(index as u64 + 1),
                 &Cancellation::default(),
-                &mut (),
+                &mut observer,
             );
             if let Some(version) = report.version {
                 gpu.release_asset(version.asset)?

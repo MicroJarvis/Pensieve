@@ -198,7 +198,8 @@ pub fn run() -> eframe::Result {
     let mut ui = setup_replay();
     let initial = ui.studio.viewer.gpu().ledger().snapshot().active;
     ui.draw(vec![]);
-    ui.studio.test_open_training_panel();
+    ui.click("Train");
+    ui.click("Training");
     ui.click("Start");
     if pensieve_brush::capabilities().training.is_err() {
         assert!(ui.draw(vec![]).is_none());
@@ -209,11 +210,11 @@ pub fn run() -> eframe::Result {
     let first = ui.wait(|_| true);
     let initial_patch = ui.patch();
     let first_step = first.sample().step;
-    ui.studio.test_return_to_browse();
-    assert!(!ui.studio.test_work_panel_open());
+    ui.click("Back to browse / Minimize");
     ui.draw(vec![]);
     thread::sleep(Duration::from_millis(680));
-    ui.studio.test_open_training_panel();
+    ui.click("Train");
+    ui.click("Training");
     let resumed = ui.wait(|request| request.sample().step > first_step);
     assert!(resumed.sample().step > first_step);
     eprintln!(
@@ -447,6 +448,8 @@ pub fn pipeline() -> eframe::Result {
     assert!(ui.labels.contains_key(&config.photos.display().to_string()));
     ui.drop_path(root.join("studio.json"));
     ui.click("Solve and train");
+    ui.until(|u| u.labels.contains_key("Confirm reconstruction and train"));
+    ui.click("Confirm reconstruction and train");
     ui.until(|u| u.studio.result.is_some() && u.studio.sampled_request.is_some());
     let result = ui.studio.result.as_ref().unwrap();
     assert_eq!(result.status, Status::Succeeded);

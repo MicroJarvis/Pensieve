@@ -1584,7 +1584,7 @@ impl Studio {
                         }
                     }
                     Mode::Train => {
-                        ui.add_enabled_ui(!self.shell.busy, |ui| {
+                        let response = ui.add_enabled_ui(!self.shell.busy, |ui| {
                             if ui.button(self.tr("menu.photos")).clicked() {
                                 self.open_work_panel(super::WorkPanel::Photos);
                             }
@@ -1592,6 +1592,11 @@ impl Studio {
                                 self.open_work_panel(super::WorkPanel::Training);
                             }
                         });
+                        if self.shell.busy {
+                            response
+                                .response
+                                .on_disabled_hover_text(self.tr("menu.busy"));
+                        }
                     }
                     Mode::Animate => {
                         if ui.button(self.tr("drawer.timeline")).clicked() {
@@ -2287,12 +2292,15 @@ impl Studio {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::CANVAS))
             .show(ui, |ui| {
-                if !loaded {
-                    self.welcome_jobs(ui);
+                if self.active_work_panel() {
+                    self.show_work_panel(ui, current);
+                } else {
+                    if !loaded {
+                        self.welcome_jobs(ui);
+                    }
+                    self.draw_view(ui, current, false);
                 }
-                self.draw_view(ui, current, false);
             });
-        self.show_work_panel(ui, current);
         self.shell.overlay = self
             .shell
             .chrome

@@ -40,6 +40,12 @@ pub enum Action {
     Stop,
     Cancel,
     Close,
+    BackToBrowse,
+    StopAndClose,
+}
+
+fn label(key: &str, language: crate::i18n::Language) -> String {
+    crate::i18n::text(key, language).unwrap_or(key).to_owned()
 }
 
 pub fn panel(
@@ -48,44 +54,56 @@ pub fn panel(
     pending: bool,
     sample: Option<Telemetry>,
     error: Option<&str>,
+    language: crate::i18n::Language,
 ) -> Option<Action> {
     ui.painter()
         .rect_filled(ui.max_rect(), 0., ui.visuals().panel_fill);
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
-        ui.heading("Training");
+        ui.heading(label("training.title", language));
         ui.label(format!("{state:?}"));
         let controls: &[(&str, Action)] = match state {
             RunState::Running => &[
-                ("Pause", Action::Pause),
-                ("Stop", Action::Stop),
-                ("Cancel", Action::Cancel),
+                ("training.pause", Action::Pause),
+                ("training.stop", Action::Stop),
+                ("training.cancel", Action::Cancel),
             ],
             RunState::Paused => &[
-                ("Resume", Action::Resume),
-                ("Stop", Action::Stop),
-                ("Cancel", Action::Cancel),
+                ("training.resume", Action::Resume),
+                ("training.stop", Action::Stop),
+                ("training.cancel", Action::Cancel),
             ],
-            _ => &[("Start", Action::Start)],
+            _ => &[("training.start", Action::Start)],
         };
-        for &(label, command) in controls {
-            let response = ui.add_enabled(!pending, egui::Button::new(label));
-            let response = if pending {
-                response.on_disabled_hover_text(error.unwrap_or_else(|| {
-                    crate::i18n::text("training.pending", crate::i18n::Language::En).unwrap()
-                }))
-            } else {
-                response
-            };
+        for &(key, command) in controls {
+            let response = ui.add_enabled(!pending, egui::Button::new(label(key, language)));
+            let response =
+                if pending {
+                    response.on_disabled_hover_text(error.unwrap_or_else(|| {
+                        crate::i18n::text("training.pending", language).unwrap()
+                    }))
+                } else {
+                    response
+                };
             if response.clicked() {
                 action = Some(command);
             }
         }
-        if ui.button("Close").clicked() {
+        if ui.button(label("training.browse", language)).clicked() {
+            action = Some(Action::BackToBrowse);
+        }
+        if matches!(state, RunState::Running | RunState::Paused)
+            && ui.button(label("training.stop_close", language)).clicked()
+        {
+            action = Some(Action::StopAndClose);
+        }
+        if !matches!(state, RunState::Running | RunState::Paused)
+            && ui.button(label("training.close", language)).clicked()
+        {
             action = Some(Action::Close);
         }
     });
-    ui.label("Local synthetic-97 · drag to orbit · scroll to zoom");
+    ui.label(label("training.preview_hint", language));
     ui.horizontal_wrapped(|ui| {
         let step = sample
             .map(|v| v.step.to_string())
@@ -98,9 +116,9 @@ pub fn panel(
         let time = sample
             .map(|v| format!("{:.2} s", v.elapsed.as_secs_f64()))
             .unwrap_or_else(|| "—".into());
-        ui.monospace(format!("Step {step}"));
-        ui.monospace(format!("Loss {loss}"));
-        ui.monospace(format!("Elapsed {time}"));
+        ui.monospace(format!("{} {step}", label("training.step", language)));
+        ui.monospace(format!("{} {loss}", label("training.loss", language)));
+        ui.monospace(format!("{} {time}", label("training.elapsed", language)));
     });
     if let Some(message) = error {
         ui.colored_label(ui.visuals().error_fg_color, message);
@@ -131,7 +149,7 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        clicked = panel(ui, state, pending, None, None);
+                        clicked = panel(ui, state, pending, None, None, crate::i18n::Language::En);
                     },
                 );
                 output.textures_delta.clear();

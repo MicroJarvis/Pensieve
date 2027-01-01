@@ -50,7 +50,7 @@ pub struct JobConfig {
     #[serde(default)]
     pub cancel_file: Option<PathBuf>,
     /// Maximum number of uniformly sampled frames when `photos` points to a
-    /// video file. Defaults to 32 and must be in 2..=64.
+    /// video file. Defaults to 32 and must be in 3..=64.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_frames: Option<u32>,
 }

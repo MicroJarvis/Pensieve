@@ -9,7 +9,7 @@ use std::{
 };
 
 pub const DEFAULT_MAX_FRAMES: u32 = 32;
-pub const MIN_VIDEO_FRAMES: u32 = 2;
+pub const MIN_VIDEO_FRAMES: u32 = 3;
 pub const MAX_VIDEO_FRAMES: u32 = 64;
 pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "mkv", "webm", "avi"];
 
@@ -438,9 +438,9 @@ pub fn extract_video_frames_with_tools(
     run_ffmpeg_extract(&canonical_video, dir.path(), &tools.ffmpeg, plan, cancel)?;
     let mut frames = collect_extracted_frames(dir.path())?;
 
-    // If a duration-based fps filter produced fewer than 2 frames (e.g. due to
+    // If a duration-based fps filter produced fewer than 3 frames (e.g. due to
     // inaccurate container duration metadata), retry once with passthrough so
-    // short valid clips still succeed before failing on < 2 frames.
+    // short valid clips still succeed before failing on < 3 frames.
     if frames.len() < MIN_VIDEO_FRAMES as usize && matches!(plan, SamplingPlan::UniformFps { .. }) {
         clear_dir_files(dir.path())?;
         let fallback_plan = SamplingPlan::Passthrough {
@@ -741,9 +741,10 @@ mod tests {
     #[test]
     fn frame_limit_rejects_out_of_range_values_with_bilingual_reason() {
         let error = validate_max_frames(65).unwrap_err().to_string();
-        assert!(error.contains("max_frames must be between 2 and 64"));
-        assert!(error.contains("视频帧上限必须在 2 到 64 之间"));
-        assert_eq!(validate_max_frames(2).unwrap(), 2);
+        assert!(error.contains("max_frames must be between 3 and 64"));
+        assert!(error.contains("视频帧上限必须在 3 到 64 之间"));
+        assert!(validate_max_frames(2).is_err());
+        assert_eq!(validate_max_frames(3).unwrap(), 3);
         assert_eq!(validate_max_frames(64).unwrap(), 64);
     }
 

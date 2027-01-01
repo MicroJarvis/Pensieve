@@ -46,6 +46,68 @@ pub trait Solver {
 }
 
 pub struct LocalSolver;
+
+/// Read-only admission and readiness check for the sole supported solver.
+/// This function deliberately does not execute a solver and never selects a
+/// fallback implementation.
+pub fn loopmap_preflight() -> Result<(), String> {
+    if let Some(path) = std::env::var_os("PENSIEVE_LOOPMAP_SOLVER") {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            return Err(
+                "PENSIEVE_LOOPMAP_SOLVER 必须是绝对路径 / PENSIEVE_LOOPMAP_SOLVER must be an absolute path".into(),
+            );
+        }
+        if !path.is_file() {
+            return Err(format!(
+                "LoopMap 求姿可执行文件不存在：{} / LoopMap solver executable is missing: {}",
+                path.display(),
+                path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if path
+                .metadata()
+                .map_or(true, |m| m.permissions().mode() & 0o111 == 0)
+            {
+                return Err(format!(
+                    "LoopMap 求姿文件不可执行：{} / LoopMap solver is not executable: {}",
+                    path.display(),
+                    path.display()
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    let base = match std::env::var_os("PENSIEVE_LOOPMAP_HOME") {
+        Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
+        Some(_) => {
+            return Err(
+                "PENSIEVE_LOOPMAP_HOME 必须是绝对路径 / PENSIEVE_LOOPMAP_HOME must be an absolute path".into(),
+            )
+        }
+        None => std::env::home_dir()
+            .filter(|home| home.is_absolute())
+            .map(|home| home.join("Projects/loopmap-local"))
+            .filter(|path| path.is_dir())
+            .ok_or_else(|| "未找到 LoopMap 本地安装，请配置已准入路径 / No admitted LoopMap installation was found".to_owned())?,
+    };
+    let python = base.join(".venv/bin/python");
+    let repo = base.join("repo/loopmap");
+    let model = base.join("model.safetensors");
+    if !python.is_file() || !repo.is_dir() || !model.is_file() {
+        return Err(format!(
+            "LoopMap 安装不完整：{} / LoopMap installation is incomplete: {}",
+            base.display(),
+            base.display()
+        ));
+    }
+    Ok(())
+}
+
 impl Solver for LocalSolver {
     fn name(&self) -> &'static str {
         if std::env::var_os("PENSIEVE_LOOPMAP_SOLVER").is_some() {

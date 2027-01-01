@@ -256,14 +256,14 @@ fn short_clip_avoids_duplication_and_single_frame_or_corrupt_video_cleans_up_tem
     drop(extracted);
     assert_eq!(fs::read_dir(&temp_parent).unwrap().count(), 0);
 
-    // Single-frame clip (< 2 frames) must fail cleanly and leave zero temp files.
+    // Single-frame clip (< 3 frames) must fail cleanly and leave zero temp files.
     let one_frame = root.path().join("single_frame.mp4");
     generate_short_mp4(&ffmpeg, &one_frame, 1, 10);
     let err = extract_video_frames_in(&one_frame, 32, &temp_parent, &Cancellation::default())
         .err()
         .expect("single-frame video should fail");
     assert!(
-        err.to_string().contains("fewer than 2 frames"),
+        err.to_string().contains("fewer than 3 frames"),
         "unexpected error: {err}"
     );
     assert_eq!(
@@ -390,7 +390,7 @@ fn job_config_max_frames_validation_and_backward_compatibility() {
     let serialized = serde_json::to_value(&job).unwrap();
     assert!(serialized.get("max_frames").is_none());
 
-    // Valid bounds 2..=64 pass validation and round-trip.
+    // Valid bounds 3..=64 pass validation and round-trip.
     for valid in [MIN_VIDEO_FRAMES, 16, DEFAULT_MAX_FRAMES, MAX_VIDEO_FRAMES] {
         let mut cfg = job.clone();
         cfg.max_frames = Some(valid);
@@ -401,7 +401,7 @@ fn job_config_max_frames_validation_and_backward_compatibility() {
         assert_eq!(roundtrip, cfg);
     }
 
-    // Out-of-range values (< 2 or > 64) fail validation before starting any GPU/solver.
+    // Out-of-range values (< 3 or > 64) fail validation before starting any GPU/solver.
     let root = tempfile::tempdir().unwrap();
     for invalid in [0, 1, 65, 1000] {
         let mut cfg = job.clone();

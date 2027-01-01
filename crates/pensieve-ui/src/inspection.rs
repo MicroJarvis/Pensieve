@@ -12,6 +12,20 @@ fn bilingual(key: &str) -> String {
     )
 }
 
+fn text(key: &str) -> String {
+    crate::i18n::text(key, crate::i18n::Language::En)
+        .unwrap_or(key)
+        .to_owned()
+}
+
+fn formatted(key: &str, values: &[(&str, String)]) -> String {
+    let values = values
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect::<Vec<_>>();
+    crate::i18n::format(key, crate::i18n::Language::En, &values).unwrap_or_else(|| key.into())
+}
+
 pub struct ReconstructionPanel {
     wizard: Wizard,
     source: Source,
@@ -49,57 +63,52 @@ impl ReconstructionPanel {
             .rect_filled(ui.max_rect(), 0., ui.visuals().panel_fill);
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.heading("Reconstruction");
-            close = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            ui.heading(text("inspection.title"));
+            close = ui.button(text("inspection.cancel")).clicked()
+                || ui.input(|i| i.key_pressed(egui::Key::Escape));
         });
         if close {
             self.reset();
             return false;
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label("Project fixtures only · local receiver · training disabled");
+            ui.label(text("inspection.fixtures"));
             ui.horizontal_wrapped(|ui| {
                 let previous = self.source;
                 ui.selectable_value(
                     &mut self.source,
                     Source::ReviewedFrontend,
-                    "Frontend · reviewed v1",
+                    text("inspection.source_reviewed"),
                 );
                 ui.selectable_value(
                     &mut self.source,
                     Source::LoopMapFixture,
-                    "LoopMap · synthetic",
+                    text("inspection.source_loopmap_fixture"),
                 );
                 ui.selectable_value(
                     &mut self.source,
                     Source::Existing,
-                    "Existing · three tables",
+                    text("inspection.source_existing"),
                 );
                 ui.selectable_value(
                     &mut self.source,
                     Source::Tool(Frontend::Glomap),
-                    "GLOMAP · blocked",
+                    text("inspection.source_glomap"),
                 );
                 ui.selectable_value(
                     &mut self.source,
                     Source::Tool(Frontend::LoopMap),
-                    "LoopMap run · blocked",
+                    text("inspection.source_loopmap_blocked"),
                 );
                 if previous != self.source {
                     self.reset();
                 }
             });
             ui.label(match self.source {
-                Source::PhotoJob | Source::Tool(_) => {
-                    "No execution grant. Choose the reviewed fixture or existing tables."
-                }
-                Source::ReviewedFrontend => "Folder containing fixture.json and original PNGs",
-                Source::LoopMapFixture => {
-                    "Synthetic samples.json and images · unknown scale allowed"
-                }
-                Source::Existing => {
-                    "Folder containing sparse/0, images and masks · unknown scale allowed"
-                }
+                Source::PhotoJob | Source::Tool(_) => text("inspection.no_execution"),
+                Source::ReviewedFrontend => text("inspection.reviewed_path"),
+                Source::LoopMapFixture => text("inspection.loopmap_path"),
+                Source::Existing => text("inspection.existing_path"),
             });
             if ui.text_edit_singleline(&mut self.path).changed() {
                 self.reset();
@@ -116,38 +125,43 @@ impl ReconstructionPanel {
                 let inspect = ui
                     .add_enabled(
                         !source_blocked && !self.path.trim().is_empty(),
-                        egui::Button::new("Inspect"),
+                        egui::Button::new(text("inspection.inspect")),
                     )
                     .on_disabled_hover_text(reason);
                 if inspect.clicked() {
                     self.reset();
                     if let Err(e) = self.wizard.inspect(self.source, self.path.as_ref()) {
-                        self.message = format!("Inspection blocked · {e:?}");
+                        self.message =
+                            formatted("inspection.blocked", &[("error", format!("{e:?}"))]);
                     }
                 }
-            } else if ui.button("Back to source").clicked() {
+            } else if ui.button(text("inspection.back_source")).clicked() {
                 self.reset();
             }
             if let Some(data) = self.wizard.current() {
                 let revision = data.revision().clone();
                 let m = data.model().manifest();
                 ui.separator();
-                ui.label(format!(
-                    "{:?} {} · v{} · review {} · {:?} · {} sparse points",
-                    m.source,
-                    m.source_version,
-                    m.version,
-                    revision.generation(),
-                    m.scale,
-                    m.points.len()
+                ui.label(formatted(
+                    "inspection.summary",
+                    &[
+                        ("source", format!("{:?}", m.source)),
+                        ("version", m.source_version.to_string()),
+                        ("model", m.version.to_string()),
+                        ("review", revision.generation().to_string()),
+                        ("scale", format!("{:?}", m.scale)),
+                        ("points", m.points.len().to_string()),
+                    ],
                 ));
                 ui.monospace(revision.digest());
                 ui.horizontal_wrapped(|ui| {
                     for (index, view) in data.views().iter().enumerate() {
-                        let label = format!(
-                            "{}Image {}",
-                            if view.warning() { "! " } else { "" },
-                            view.image
+                        let label = formatted(
+                            "inspection.image",
+                            &[
+                                ("warning", if view.warning() { "! " } else { "" }.to_owned()),
+                                ("id", view.image.to_string()),
+                            ],
                         );
                         if ui
                             .selectable_value(&mut self.selected, index, label)
@@ -159,28 +173,33 @@ impl ReconstructionPanel {
                 });
                 draw(ui, data, self.selected, &mut self.photo);
                 if data.confirmed() {
-                    if ui.button("Send to local receiver").clicked() {
+                    if ui.button(text("inspection.send_receiver")).clicked() {
                         let message = &mut self.message;
                         if let Err(e) = self.wizard.deliver(
                             &revision,
                             Some(Purpose::LocalFixture),
                             |id, model| {
-                                *message = format!(
-                                    "Received review {} · {} · {} images · no training",
-                                    id.generation(),
-                                    model.manifest().source_version,
-                                    model.manifest().images.len()
+                                *message = formatted(
+                                    "inspection.received",
+                                    &[
+                                        ("id", id.generation().to_string()),
+                                        ("source", model.manifest().source_version.to_string()),
+                                        ("images", model.manifest().images.len().to_string()),
+                                    ],
                                 );
                             },
                         ) {
-                            *message = format!("Handoff blocked · {e:?}");
+                            *message = formatted(
+                                "inspection.handoff_blocked",
+                                &[("error", format!("{e:?}"))],
+                            );
                         }
                         self.photo = None;
                     }
-                } else if ui.button("Confirm this review").clicked()
+                } else if ui.button(text("inspection.confirm_review")).clicked()
                     && let Err(e) = self.wizard.confirm(&revision)
                 {
-                    self.message = format!("Review expired or changed · {e:?}");
+                    self.message = formatted("inspection.expired", &[("error", format!("{e:?}"))]);
                     self.photo = None;
                 }
             }
@@ -207,17 +226,36 @@ fn draw(ui: &mut Ui, data: &Inspection, index: usize, texture: &mut Option<Textu
         .find(|c| c.id.0 == view.camera)
         .unwrap()
         .calibration;
-    ui.label(format!(
-        "{} · {} × {} · camera {} · {} {:?}",
-        original.path, c.width, c.height, view.camera, c.model, c.parameters
+    ui.label(formatted(
+        "inspection.camera_info",
+        &[
+            ("path", original.path.to_string()),
+            ("width", c.width.to_string()),
+            ("height", c.height.to_string()),
+            ("camera", view.camera.to_string()),
+            ("model", format!("{:?}", c.model)),
+            ("parameters", format!("{:?}", c.parameters)),
+        ],
     ));
-    ui.label(format!(
-        "World to camera · WXYZ {:?} · t {:?}",
-        frame.world_to_camera.rotation_wxyz, frame.world_to_camera.translation
+    ui.label(formatted(
+        "inspection.world_camera",
+        &[
+            (
+                "rotation",
+                format!("{:?}", frame.world_to_camera.rotation_wxyz),
+            ),
+            (
+                "translation",
+                format!("{:?}", frame.world_to_camera.translation),
+            ),
+        ],
     ));
-    ui.label(format!(
-        "Center {:.3?} · forward {:.3?}",
-        view.center, view.axes[2]
+    ui.label(formatted(
+        "inspection.center",
+        &[
+            ("center", format!("{:.3?}", view.center)),
+            ("forward", format!("{:.3?}", view.axes[2])),
+        ],
     ));
     let texture = texture.get_or_insert_with(|| {
         let rgb =
@@ -245,8 +283,9 @@ fn draw(ui: &mut Ui, data: &Inspection, index: usize, texture: &mut Option<Textu
         }
         painter.circle_stroke(a, 5., (1.5, Color32::WHITE));
     }
-    ui.label(format!(
-        "Ring = measured · dot = projected · ! = no tracks, failed projection or > {WARNING_PX} px"
+    ui.label(formatted(
+        "inspection.legend",
+        &[("pixels", WARNING_PX.to_string())],
     ));
     let warning = if ui.visuals().dark_mode {
         Color32::LIGHT_RED
@@ -254,16 +293,20 @@ fn draw(ui: &mut Ui, data: &Inspection, index: usize, texture: &mut Option<Textu
         Color32::from_rgb(155, 32, 32)
     };
     if view.tracks.is_empty() {
-        ui.colored_label(warning, "No tracked points");
+        ui.colored_label(warning, text("inspection.no_tracks"));
     }
     for track in &view.tracks {
         let error = match track.projected {
             Ok(_) => format!("{:.4} px", track.residual().unwrap()),
             Err(e) => e.to_string(),
         };
-        let label = format!(
-            "Point {} · keypoint {} · {error}",
-            track.point, track.keypoint
+        let label = formatted(
+            "inspection.point",
+            &[
+                ("point", track.point.to_string()),
+                ("keypoint", track.keypoint.to_string()),
+                ("error", error),
+            ],
         );
         if track.warning() {
             ui.colored_label(warning, label);
@@ -271,7 +314,7 @@ fn draw(ui: &mut Ui, data: &Inspection, index: usize, texture: &mut Option<Textu
             ui.label(label);
         }
     }
-    ui.label("World X / Z · cameras and forward axes · sparse points");
+    ui.label(text("inspection.axes"));
     egui::ScrollArea::horizontal().show(ui, |ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(width.max(160.), 130.), egui::Sense::hover());
         overview(ui, rect, data, index);

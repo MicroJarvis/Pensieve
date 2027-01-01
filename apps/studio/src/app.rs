@@ -541,8 +541,14 @@ impl Studio {
             || self.shell.has_active_task()
             || self.export_active()
             || self.overwrite.is_some()
-            || self.training.is_some()
-            || self.photos.is_some()
+            || self
+                .training
+                .as_ref()
+                .is_some_and(training::Workspace::is_active)
+            || self
+                .photos
+                .as_ref()
+                .is_some_and(photos::Workspace::is_active)
     }
 
     fn exit_save_availability(&self) -> SaveAvailability {
@@ -1047,24 +1053,6 @@ impl Studio {
     #[allow(dead_code)]
     pub(crate) fn editor_open(&self) -> bool {
         self.editor.is_some()
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn test_return_to_browse(&mut self) {
-        self.execute_shell(pensieve_ui::commands::Command::Inspect);
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn test_open_training_panel(&mut self) {
-        self.open_work_panel(WorkPanel::Training);
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn test_work_panel_open(&self) -> bool {
-        self.active_work_panel()
     }
 
     #[cfg(test)]
@@ -2462,6 +2450,7 @@ impl Studio {
                         } else {
                             &path
                         };
+                        self.open_work_panel(WorkPanel::Photos);
                         self.photos.get_or_insert_default().drop_path(input);
                         ctx.request_repaint();
                         return;
@@ -3104,23 +3093,17 @@ impl Studio {
         let Some(panel) = self.work_panel else {
             return;
         };
-        let Some(center) = self.shell.center else {
-            return;
-        };
-        let mut child = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("studio.work-panel")
-                .max_rect(center),
-        );
-        child.set_clip_rect(center);
         egui::Frame::NONE
             .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 30, 248))
-            .show(&mut child, |area| match panel {
+            .show(ui, |area| match panel {
                 WorkPanel::Photos => {
                     self.controls.cancel();
                     self.viewport.suspend();
                     if let Some(mut workspace) = self.photos.take() {
                         if workspace.show(area, current, self) {
+                            if workspace.take_hide_requested() {
+                                self.work_panel = None;
+                            }
                             self.photos = Some(workspace);
                         } else {
                             self.work_panel = None;
@@ -3142,8 +3125,15 @@ impl Studio {
                                 self.training = None;
                                 self.work_panel = None;
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                if workspace.take_hide_requested() {
+                                    self.work_panel = None;
+                                }
+                            }
                             Ok(Some((rect, image, lease))) => {
+                                if workspace.take_hide_requested() {
+                                    self.work_panel = None;
+                                }
                                 #[cfg(test)]
                                 {
                                     self.sampled_training = workspace.shown_request().cloned();
@@ -3219,7 +3209,11 @@ impl Studio {
                 });
         }
         self.retain_live_selections();
-        self.draw_view(ui, current, true);
+        if self.active_work_panel() {
+            self.show_work_panel(ui, current);
+        } else {
+            self.draw_view(ui, current, true);
+        }
     }
 
     fn focus_bounds(
