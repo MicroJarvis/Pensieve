@@ -87,6 +87,19 @@ fn phase2_k1_k2_k3_modifier_gizmo_crop_contract() {
 
     let crop = CropVolume::boxed(Transform::default(), [1., 2., 3.], CropKeep::KeepInside).unwrap();
     assert_eq!(CropKeep::KeepInside.complement(), CropKeep::KeepOutside);
+    let inside =
+        CropVolume::boxed(Transform::default(), [1., 1., 1.], CropKeep::KeepInside).unwrap();
+    let outside = CropVolume {
+        keep: CropKeep::KeepOutside,
+        ..inside
+    };
+    for point in [
+        DVec3::new(0., 0., 0.),
+        DVec3::new(1., 0., 0.),
+        DVec3::new(1.0001, 0., 0.),
+    ] {
+        assert_ne!(inside.keeps(point), outside.keeps(point));
+    }
     assert_eq!(CropGeometry::handles(crop).unwrap().len(), 14);
     let resized = CropGeometry::resize_box(
         crop,
@@ -328,6 +341,7 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
             .phase2_pointer_handles(node)
             .expect("default Studio gizmo and crop handles");
         let history = desktop.native.app.phase2_editor_history_cursor().unwrap();
+        let navigation_before = desktop.native.app.phase2_navigation().unwrap();
         desktop.native.app.mark_scene_saved();
         assert!(!desktop.native.app.exit_dirty());
         let transform_before = desktop
@@ -352,6 +366,9 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
             Some(history)
         );
         desktop.draw(vec![Event::PointerMoved(gizmo_end)]);
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
         assert_eq!(
             desktop.native.app.phase2_editor_history_cursor(),
             Some(history)
@@ -362,6 +379,15 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
                 .app
                 .phase2_preview_modifier_value(node, ModifierId(1)),
             Some(transform_before.clone())
+        );
+        assert!(
+            desktop.native.app.phase2_sampled_has_evaluated(),
+            "sampled evaluation counts {:?}",
+            desktop.native.app.phase2_sampled_evaluation_counts()
+        );
+        assert_eq!(
+            desktop.native.app.phase2_navigation(),
+            Some(navigation_before)
         );
         assert!(!desktop.native.app.exit_dirty());
         desktop.draw(vec![Event::PointerButton {
@@ -452,17 +478,28 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
             },
         ]);
         desktop.draw(vec![Event::PointerMoved(crop_end)]);
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
         let crop_preview_once = desktop
             .native
             .app
             .phase2_preview_modifier_value(node, ModifierId(2));
         desktop.draw(vec![Event::PointerMoved(crop_end)]);
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
         assert_eq!(
             desktop
                 .native
                 .app
                 .phase2_preview_modifier_value(node, ModifierId(2)),
             crop_preview_once
+        );
+        assert!(desktop.native.app.phase2_sampled_has_evaluated());
+        assert_eq!(
+            desktop.native.app.phase2_navigation(),
+            Some(navigation_before)
         );
         assert_eq!(
             desktop.native.app.phase2_editor_history_cursor(),
@@ -494,6 +531,27 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
             .app
             .phase2_modifier_value(node, ModifierId(2))
             .unwrap();
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
+        let crop_request_before_wireframe = desktop.native.app.sampled_request.clone().unwrap();
+        let crop_history_before_wireframe =
+            desktop.native.app.phase2_editor_history_cursor().unwrap();
+        desktop.native.app.mark_scene_saved();
+        desktop.native.app.phase2_set_crop_wireframe(false);
+        desktop.draw(vec![]);
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+        }
+        let crop_request_after_wireframe = desktop.native.app.sampled_request.clone().unwrap();
+        assert_ne!(crop_request_before_wireframe, crop_request_after_wireframe);
+        assert!(crop_request_after_wireframe.evaluated().is_some());
+        assert_eq!(
+            desktop.native.app.phase2_editor_history_cursor(),
+            Some(crop_history_before_wireframe)
+        );
+        assert!(!desktop.native.app.exit_dirty());
+        desktop.native.app.phase2_set_crop_wireframe(true);
         let (_, crop_point) = desktop
             .native
             .app

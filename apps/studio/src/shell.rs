@@ -603,16 +603,47 @@ impl Studio {
         };
         let language = self.preferences.language;
         let mut pending = None;
-        ui.heading(i18n::text("edit.modifiers", language).unwrap());
-        if nodes
-            .iter()
-            .any(|node| matches!(node.modifier, Modifier::Crop(_)))
-        {
-            ui.checkbox(
-                &mut self.crop_wireframe,
-                i18n::text("edit.crop_wireframe", language).unwrap(),
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(i18n::text("edit.modifiers", language).unwrap());
+            let read_only = self.scene_read_only();
+            let local = ui.add_enabled(
+                !read_only,
+                Button::selectable(
+                    self.gizmo_space == pensieve_viewport::gizmo::GizmoSpace::Local,
+                    i18n::text("scene.local_space", language).unwrap(),
+                ),
             );
-        }
+            let world = ui.add_enabled(
+                !read_only,
+                Button::selectable(
+                    self.gizmo_space == pensieve_viewport::gizmo::GizmoSpace::World,
+                    i18n::text("scene.world_space", language).unwrap(),
+                ),
+            );
+            if !local.enabled() {
+                local
+                    .clone()
+                    .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+                world
+                    .clone()
+                    .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+            }
+            if local.clicked() {
+                self.gizmo_space = pensieve_viewport::gizmo::GizmoSpace::Local;
+            }
+            if world.clicked() {
+                self.gizmo_space = pensieve_viewport::gizmo::GizmoSpace::World;
+            }
+            if nodes
+                .iter()
+                .any(|node| matches!(node.modifier, Modifier::Crop(_)))
+            {
+                ui.checkbox(
+                    &mut self.crop_wireframe,
+                    i18n::text("edit.crop_wireframe", language).unwrap(),
+                );
+            }
+        });
         let mut stack_enabled = enabled;
         let response = ui.add_enabled(
             !self.scene_read_only(),
@@ -900,6 +931,11 @@ impl Studio {
                                     );
                                     changed |= response.changed();
                                     release |= response.drag_stopped() || response.lost_focus();
+                                    if !response.enabled() {
+                                        response.clone().on_disabled_hover_text(
+                                            self.tr("scene.edit_read_only"),
+                                        );
+                                    }
                                 }
                             }
                             CropShape::Sphere { radius } => {
@@ -911,6 +947,11 @@ impl Studio {
                                 );
                                 changed |= response.changed();
                                 release |= response.drag_stopped() || response.lost_focus();
+                                if !response.enabled() {
+                                    response
+                                        .clone()
+                                        .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+                                }
                             }
                         }
                         ui.horizontal_wrapped(|ui| {
@@ -996,6 +1037,11 @@ impl Studio {
                                 );
                                 changed |= response.changed();
                                 release |= response.drag_stopped() || response.lost_focus();
+                                if !response.enabled() {
+                                    response
+                                        .clone()
+                                        .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+                                }
                             }
                         }
                         for (key, component, range) in [
@@ -2736,8 +2782,6 @@ impl Studio {
                         }
                     }
                     Mode::Edit => {
-                        self.modifier_stack_inspector(ui);
-                        ui.separator();
                         let selected_count = self
                             .targets
                             .active()
@@ -2769,6 +2813,8 @@ impl Studio {
                             self.hide_selected_points_in_edit();
                             ui.ctx().request_repaint();
                         }
+                        self.modifier_stack_inspector(ui);
+                        ui.separator();
                         if ui
                             .add_enabled(
                                 !self.scene_read_only(),

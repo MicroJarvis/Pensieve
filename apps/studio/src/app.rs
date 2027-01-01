@@ -1245,11 +1245,19 @@ impl Studio {
             .document
             .evaluate_instances(nodes.iter().map(|node| node.0))
             .map_err(|error| error.to_string())?;
+        let active_preview_node = self
+            .viewport_drag
+            .as_ref()
+            .map(|drag| match drag {
+                ViewportDrag::Gizmo { node, .. } | ViewportDrag::Crop { node, .. } => *node,
+            })
+            .or_else(|| self.modifier_preview.as_ref().map(|preview| preview.node));
         for (node, scene) in evaluated {
-            let keep = self.evaluated_instances.get(&node).is_some_and(|old| {
-                old.source_version() == scene.source_version()
-                    && old.stack_version() == scene.stack_version()
-            });
+            let keep = active_preview_node == Some(node)
+                || self.evaluated_instances.get(&node).is_some_and(|old| {
+                    old.source_version() == scene.source_version()
+                        && old.stack_version() == scene.stack_version()
+                });
             if !keep {
                 self.evaluated_instances.insert(node, scene);
             }
@@ -1283,7 +1291,9 @@ impl Studio {
         let Some((node, modifier, value)) = active else {
             return;
         };
-        if let Some(scene) = self.preview_modifier_evaluation(node, modifier, &value) {
+        if !self.evaluated_instances.contains_key(&node)
+            && let Some(scene) = self.preview_modifier_evaluation(node, modifier, &value)
+        {
             self.evaluated_instances.insert(node, Arc::new(scene));
         }
     }
@@ -2816,18 +2826,34 @@ impl eframe::App for Studio {
             })
             .cloned()
             .collect();
-        if input.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::Key {
-                    key: egui::Key::L,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } if !modifiers.ctrl && !modifiers.command && !modifiers.alt
-            )
-        }) {
+        let key_l_allowed = self.shell.is_edit_mode()
+            && !ctx.text_edit_focused()
+            && self.shell.rename.is_none()
+            && self.export.is_none()
+            && self.overwrite.is_none()
+            && !self.shell.covered()
+            && self.shell.popup_rect(ctx).is_none()
+            && !egui::Popup::is_any_open(ctx)
+            && !ctx.memory(|memory| memory.top_modal_layer().is_some())
+            && self
+                .input
+                .as_ref()
+                .is_none_or(|dispatch| dispatch.layers.is_empty() && dispatch.capture.is_none())
+            && self.viewport_drag.is_none();
+        if key_l_allowed
+            && input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::L,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if !modifiers.ctrl && !modifiers.command && !modifiers.alt
+                )
+            })
+        {
             self.gizmo_space = match self.gizmo_space {
                 pensieve_viewport::gizmo::GizmoSpace::World => {
                     pensieve_viewport::gizmo::GizmoSpace::Local
@@ -3636,7 +3662,7 @@ impl Studio {
         displayed: &ModelRequest,
         bounds: Option<([f64; 3], [f64; 3])>,
     ) {
-        if !self.shell.is_edit_mode() || self.scene_read_only() {
+        if !self.shell.is_edit_mode() || self.scene_read_only() || !self.crop_wireframe {
             return;
         }
         let Some(node) = self.targets.active().or(self.viewer.preview()) else {
@@ -3840,9 +3866,30 @@ impl Studio {
             return;
         };
         for entry in state.modifiers.nodes() {
-            let pensieve_scene::modifiers::Modifier::Crop(volume) = entry.modifier else {
+            if !entry.enabled {
+                continue;
+            }
+            let pensieve_scene::modifiers::Modifier::Crop(mut volume) = entry.modifier else {
                 continue;
             };
+            if let Some(ViewportDrag::Crop {
+                node: drag_node,
+                modifier,
+                current: pensieve_scene::modifiers::Modifier::Crop(value),
+                ..
+            }) = &self.viewport_drag
+                && *drag_node == node
+                && *modifier == entry.id
+            {
+                volume = *value;
+            }
+            if let Some(preview) = &self.modifier_preview
+                && preview.node == node
+                && preview.modifier == entry.id
+                && let pensieve_scene::modifiers::Modifier::Crop(value) = preview.value
+            {
+                volume = value;
+            }
             let Ok(handles) = pensieve_viewport::crop::CropGeometry::handles(volume) else {
                 continue;
             };
@@ -4009,12 +4056,18 @@ impl Studio {
                                         )
                                     })
                                     .collect::<Vec<_>>();
-                                points
+                                let distance = points
                                     .windows(2)
                                     .map(|pair| {
                                         Self::point_segment_distance(position, pair[0], pair[1])
                                     })
-                                    .fold(f32::MAX, f32::min)
+                                    .fold(f32::MAX, f32::min);
+                                if let (Some(first), Some(last)) = (points.first(), points.last()) {
+                                    distance
+                                        .min(Self::point_segment_distance(position, *last, *first))
+                                } else {
+                                    distance
+                                }
                             }
                             pensieve_viewport::gizmo::Geometry::Plane { origin, u, v, .. } => {
                                 let (Some(center), Some(edge_u), Some(edge_v)) = (
@@ -4041,6 +4094,25 @@ impl Studio {
                     }
                 }
                 pensieve_scene::modifiers::Modifier::Crop(volume) => {
+                    let mut volume = volume;
+                    if let Some(ViewportDrag::Crop {
+                        node: drag_node,
+                        modifier,
+                        current: pensieve_scene::modifiers::Modifier::Crop(value),
+                        ..
+                    }) = &self.viewport_drag
+                        && *drag_node == node
+                        && *modifier == entry.id
+                    {
+                        volume = *value;
+                    }
+                    if let Some(preview) = &self.modifier_preview
+                        && preview.node == node
+                        && preview.modifier == entry.id
+                        && let pensieve_scene::modifiers::Modifier::Crop(value) = preview.value
+                    {
+                        volume = value;
+                    }
                     let Ok(handles) = pensieve_viewport::crop::CropGeometry::handles(volume) else {
                         continue;
                     };
@@ -4587,6 +4659,8 @@ impl Studio {
                         && self.input.as_ref().is_some_and(|dispatch| {
                             dispatch.projection() == pensieve_viewport::ProjectionMode::Orthographic
                         })))
+                    && self.viewport_drag.is_none()
+                    && self.modifier_preview.is_none()
             });
             let origin = egui::pos2(
                 (rect.left() * ppp).round() / ppp,
@@ -4785,7 +4859,12 @@ impl Studio {
             };
             #[cfg(test)]
             {
-                self.sampled_request = Some(displayed.clone());
+                self.sampled_request =
+                    if self.viewport_drag.is_some() || self.modifier_preview.is_some() {
+                        Some(request.clone())
+                    } else {
+                        Some(displayed.clone())
+                    };
                 self.sampled = Some((rect, frame.id(), frame.generation(), frame.slot()));
             }
             let mut points = 0_u64;
@@ -5284,6 +5363,57 @@ impl Studio {
             } if *current_node == node && *current_modifier == modifier => Some(current.clone()),
             _ => None,
         }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_sampled_has_evaluated(&self) -> bool {
+        self.sampled_request.as_ref().is_some_and(|request| {
+            request.evaluated().is_some()
+                || request.instances().is_some_and(|instances| {
+                    instances
+                        .iter()
+                        .any(|instance| instance.evaluated.is_some())
+                })
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_sampled_evaluation_counts(&self) -> (bool, usize, usize) {
+        self.sampled_request
+            .as_ref()
+            .map_or((false, 0, 0), |request| {
+                let instances = request.instances().unwrap_or_default();
+                (
+                    request.evaluated().is_some(),
+                    instances.len(),
+                    instances
+                        .iter()
+                        .filter(|instance| instance.evaluated.is_some())
+                        .count(),
+                )
+            })
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_navigation(&self) -> Option<pensieve_viewport::Navigation> {
+        self.input.as_ref().map(|dispatch| dispatch.camera())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_set_crop_wireframe(&mut self, enabled: bool) {
+        self.crop_wireframe = enabled;
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_ledgers(&self) -> (u64, u64, u64, u64) {
+        let host = self.assets.cpu_ledger().snapshot();
+        let gpu = self.viewer.gpu().ledger().snapshot();
+        (host.active, host.reserved, gpu.active, gpu.reserved)
     }
 
     fn has_transform_modifier(&self) -> bool {
