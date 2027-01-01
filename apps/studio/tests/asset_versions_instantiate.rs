@@ -318,7 +318,7 @@ mod metal {
             d.label(text);
         }
         assert!(!d.has("#1  shell.ply"));
-        assert!(d.native.app.viewer.versions().is_empty());
+        assert_eq!(d.native.app.viewer.versions().len(), 1);
         assert_eq!(d.native.app.scene_bridge.cursor(), 0);
         click(d, "#17  Cedar");
         assert_eq!(d.native.app.asset_panel.browsing(), Some(v1));
@@ -326,7 +326,7 @@ mod metal {
         d.dwell(card(d, "Reload to GPU", 1));
         d.label(i18n::text("asset.metadata_hint", Language::En).unwrap());
         d.snapshot("mounted-generations");
-        println!("C6 disk library #17 v0.0 and v1.1, no session leakage, verified metadata only");
+        println!("C6 disk library #17 v0.0 and v1.1, restored scene asset and verified lineage");
     }
 
     // Separate transaction-level invariants on the already registered GPU.

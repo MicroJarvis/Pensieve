@@ -1046,8 +1046,8 @@ impl Studio {
         }
     }
 
-    fn clear_document(&mut self) -> bool {
-        if self.viewer.close_scene().is_err() {
+    fn clear_document_state(&mut self, close_viewer: bool) -> bool {
+        if close_viewer && self.viewer.close_scene().is_err() {
             self.shell.warning = Some("error.generic");
             return false;
         }
@@ -1086,6 +1086,10 @@ impl Studio {
         true
     }
 
+    fn clear_document(&mut self) -> bool {
+        self.clear_document_state(true)
+    }
+
     pub(super) fn open_document(&mut self, path: PathBuf, ctx: &egui::Context) {
         self.shell.open_after_discard = Some(path);
         if self.request_exit(pensieve_ui::exit::ExitIntent::OpenProject, ctx)
@@ -1097,39 +1101,89 @@ impl Studio {
     }
 
     fn mount_document(&mut self, path: PathBuf) {
+        let requested_path = path.clone();
         let result = std::path::absolute(path)
             .map_err(pensieve_project::ProjectError::from)
             .and_then(super::Mounted::open);
         match result {
             Ok(mounted) => {
-                if self.clear_document() {
-                    let recent_path = mounted.path.clone();
-                    let relocation = self.recent_relocation.clone();
-                    self.document.mounted = Some(mounted);
-                    self.document.saved = Some(self.viewer_scene());
-                    let opened_at = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    if let Some(old) = relocation {
-                        self.preferences
-                            .relocate_recent(&old, &recent_path, opened_at);
-                        self.recent_relocation = None;
-                    } else {
-                        self.preferences.record_recent(&recent_path, opened_at);
-                    }
-                    if let Some(preferences) = &self.preference_file {
-                        let _ = self.preferences.save(preferences);
-                    }
+                let workspace = mounted.workspace.is_some();
+                let restored = if workspace {
+                    self.mount_workspace(&mounted)
                 } else {
-                    self.recent_relocation = None;
+                    Ok(None)
+                };
+                match restored {
+                    Ok(editor_document) => {
+                        let cleared = if workspace {
+                            self.clear_document_state(false)
+                        } else {
+                            self.clear_document()
+                        };
+                        if cleared {
+                            let recent_path = mounted.path.clone();
+                            let relocation = self.recent_relocation.clone();
+                            self.document.mounted = Some(mounted);
+                            self.document.saved = Some(self.viewer_scene());
+                            self.editor_document = editor_document;
+                            self.targets.adopt_viewer_selection(&self.viewer);
+                            let opened_at = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            if let Some(old) = relocation {
+                                self.preferences
+                                    .relocate_recent(&old, &recent_path, opened_at);
+                                self.recent_relocation = None;
+                            } else {
+                                self.preferences.record_recent(&recent_path, opened_at);
+                            }
+                            if let Some(preferences) = &self.preference_file {
+                                let _ = self.preferences.save(preferences);
+                            }
+                        } else {
+                            self.recent_relocation = None;
+                        }
+                    }
+                    Err(error) => {
+                        self.recent_relocation = None;
+                        self.notice = Some(error.to_string());
+                    }
                 }
+            }
+            Err(pensieve_project::ProjectError::UnsupportedVersion(1)) => {
+                self.recent_relocation = None;
+                self.migration_candidate = Some(requested_path);
+                self.notice = Some(self.tr("project.migration_required").into());
             }
             Err(_) => {
                 self.recent_relocation = None;
                 self.shell.warning = Some("project.open_failed");
             }
         }
+    }
+
+    fn migrate_legacy_copy(&mut self) {
+        let Some(source) = self.migration_candidate.take() else {
+            return;
+        };
+        let stem = source
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("project");
+        let destination = source.with_file_name(format!("{stem}-migrated.pensieve"));
+        if destination.exists() {
+            self.notice = Some(self.tr("project.migration_exists").into());
+            self.migration_candidate = Some(source);
+            return;
+        }
+        let migrated = pensieve_project::Project::restore(&source, &destination)
+            .and_then(|mut project| project.migrate().map(|_| ()));
+        if migrated.is_err() {
+            self.notice = Some(self.tr("project.open_failed").into());
+            return;
+        }
+        self.mount_document(destination);
     }
 
     pub(super) fn leave(&mut self, item: Item) {
@@ -1422,6 +1476,10 @@ impl Studio {
             }
             if let Some(reason) = self.document.failure {
                 ui.colored_label(ProjectStatus::Failed.color(), self.tr(reason));
+            }
+            if self.document.saving.is_some() && ui.button(self.tr("project.cancel_save")).clicked()
+            {
+                self.cancel_save();
             }
             if self.scene_read_only() {
                 ui.label(self.tr("project.readonly_hint"));
@@ -2514,6 +2572,59 @@ impl Studio {
     }
 
     fn dialogs(&mut self, ui: &Ui, frame: &eframe::Frame) {
+        if self.migration_candidate.is_some() {
+            let response =
+                egui::Modal::new(egui::Id::new("studio.project.migration")).show(ui.ctx(), |ui| {
+                    ui.set_max_width(460.);
+                    ui.heading(self.tr("project.migration_required"));
+                    ui.label(self.tr("project.migration_destination"));
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr("project.migration_copy")).clicked() {
+                            self.migrate_legacy_copy();
+                            ui.close();
+                        }
+                        if ui.button(self.tr("exit.cancel")).clicked() {
+                            self.migration_candidate = None;
+                            ui.close();
+                        }
+                    });
+                });
+            if response.should_close() {
+                self.migration_candidate = None;
+            }
+            return;
+        }
+        if let Some(destination) = self.save_as_confirmation.clone() {
+            let response =
+                egui::Modal::new(egui::Id::new("studio.project.overwrite")).show(ui.ctx(), |ui| {
+                    ui.set_max_width(460.);
+                    ui.heading(self.tr("project.overwrite_title"));
+                    ui.label(self.tr("project.overwrite_body"));
+                    ui.label(destination.to_string_lossy());
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr("project.overwrite_confirm")).clicked() {
+                            self.save_as_confirmation = None;
+                            let same = self
+                                .project_path()
+                                .is_some_and(|current| current == destination.as_path());
+                            if same {
+                                self.begin_save(None, false);
+                            } else {
+                                self.begin_save(Some(destination.clone()), false);
+                            }
+                            ui.close();
+                        }
+                        if ui.button(self.tr("exit.cancel")).clicked() {
+                            self.save_as_confirmation = None;
+                            ui.close();
+                        }
+                    });
+                });
+            if response.should_close() {
+                self.save_as_confirmation = None;
+            }
+            return;
+        }
         if self.overwrite.is_some() {
             self.overwrite_modal(ui.ctx());
             return;
@@ -2557,7 +2668,11 @@ impl Studio {
                         if open {
                             self.mount_document(path);
                         } else if let Ok(path) = std::path::absolute(path) {
-                            self.begin_save(Some(path), false);
+                            if path.exists() {
+                                self.save_as_confirmation = Some(path);
+                            } else {
+                                self.begin_save(Some(path), false);
+                            }
                         } else {
                             self.document.failure = Some("project.save_failed");
                         }

@@ -218,6 +218,140 @@ entries![
         "Could not save. Check permissions and disk space or save to a new directory."
     ),
     (
+        "project.save_busy",
+        "已有保存正在进行，请等待完成后再保存。",
+        "A save is already running. Wait for it to finish before saving again."
+    ),
+    (
+        "project.save_cancelled",
+        "保存已取消，当前文档仍保持未保存状态。",
+        "Save cancelled. The current document remains unsaved."
+    ),
+    ("project.cancel_save", "取消保存", "Cancel save"),
+    (
+        "project.durability_unknown",
+        "磁盘同步状态未知，工程仍保持打开。请重试、另存为或检查磁盘。",
+        "Disk durability is unknown. The project stays open. Retry, use Save As, or check the disk."
+    ),
+    (
+        "project.disk_full",
+        "磁盘空间不足，工程仍保持打开。请释放空间或另存为。",
+        "The disk is full. The project stays open. Free space or use Save As."
+    ),
+    (
+        "project.write_failed",
+        "写入失败，工程和当前场景保持不变。请重试或另存为。",
+        "The write failed. The project and current scene remain unchanged. Retry or use Save As."
+    ),
+    (
+        "project.migration_required",
+        "这是 v1 工程。请选择迁移到新目录，原目录不会被静默改写。",
+        "This is a v1 project. Choose a migration copy. The original directory will not be changed silently."
+    ),
+    (
+        "project.migration_copy",
+        "迁移副本",
+        "Create migration copy"
+    ),
+    (
+        "project.migration_destination",
+        "迁移副本将写入源目录旁的新 .pensieve 目录，原目录不会被修改。",
+        "A new .pensieve directory will be written beside the source. The original will not be changed."
+    ),
+    (
+        "project.migration_exists",
+        "迁移目标已存在，请选择其他目录后重试。",
+        "The migration destination already exists. Choose another directory and retry."
+    ),
+    ("project.overwrite_title", "确认覆盖", "Confirm overwrite"),
+    (
+        "project.overwrite_body",
+        "目标工程已存在。确认后仅在能够取得系统写锁时写入，无法取得锁时保留原工程。",
+        "The destination already exists. Writing proceeds only after acquiring its system write lock. The original is preserved when the lock cannot be acquired."
+    ),
+    ("project.overwrite_confirm", "确认覆盖", "Overwrite"),
+    ("project.recovery_title", "工程恢复", "Project recovery"),
+    (
+        "project.recovery_read_only",
+        "没有已验证的版本，只能只读查看。",
+        "No verified generation. Read only."
+    ),
+    (
+        "project.recovery_current_missing",
+        "当前版本不可用，恢复操作会替换工程指针。",
+        "Current version unavailable. Recovering replaces the project pointer."
+    ),
+    (
+        "project.recovery_autosave",
+        "发现自动保存版本，请选择要打开的版本。",
+        "An autosave is available. Choose which version to open."
+    ),
+    (
+        "project.recovery_previous_hint",
+        "恢复旧版本会使它成为当前版本，打开当前版本会保留两个版本。",
+        "Recovering a previous version makes it current. Opening current leaves both versions in place."
+    ),
+    ("project.recovery_autosave_label", "自动保存", "Autosave"),
+    (
+        "project.recovery_close_label",
+        "关闭时保存",
+        "Saved on close"
+    ),
+    (
+        "project.recovery_manual_label",
+        "手动 · 稳定",
+        "Manual · stable"
+    ),
+    ("project.recovery_legacy_label", "旧版本", "Legacy"),
+    ("project.recovery_time_unknown", "时间未知", "Time unknown"),
+    ("project.recovery_current_label", "当前", "Current"),
+    ("project.recovery_previous_label", "旧版本", "Previous"),
+    ("project.recovery_verified", "已验证", "Verified"),
+    (
+        "project.recovery_open_current",
+        "打开当前版本",
+        "Open current"
+    ),
+    (
+        "project.recovery_previous",
+        "恢复旧版本",
+        "Recover previous"
+    ),
+    ("project.recovery_damaged", "已损坏", "Damaged"),
+    ("project.recovery_inspect", "只读检查", "Inspect read-only"),
+    ("project.open_title", "打开工程", "Open project"),
+    (
+        "project.path_hint",
+        ".pensieve 工程目录路径",
+        "Path to .pensieve directory"
+    ),
+    ("project.check", "检查工程", "Check project"),
+    (
+        "project.read_only_diagnostics",
+        "只读诊断",
+        "Read-only diagnostics"
+    ),
+    ("project.back", "返回", "Back"),
+    ("project.editor_title", "工程", "Project"),
+    ("project.undo", "撤销", "Undo"),
+    ("project.redo", "重做", "Redo"),
+    ("project.close", "关闭工程", "Close project"),
+    (
+        "project.invalid_name",
+        "关闭前请输入有效的工程名称。",
+        "Enter a valid project name before closing."
+    ),
+    (
+        "project.saving_generation",
+        "正在保存 #{id}",
+        "Saving #{id}"
+    ),
+    (
+        "project.autosave_hint",
+        "每 30 秒自动保存。关闭时创建恢复点，保存会创建稳定版本。",
+        "Autosave every 30 seconds. Closing saves a recovery point. Save creates a stable version."
+    ),
+    (
         "project.unsupported",
         "此工程含本视图无法完整复制的数据，请使用工程工具。",
         "This view cannot copy all project data. Use the project tools."

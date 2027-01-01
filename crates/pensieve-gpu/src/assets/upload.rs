@@ -6,7 +6,7 @@ use super::{
 use super::{AssetPin, Holder};
 use crate::{Allocation, AllocationError, AllocationKind, Handles, Reservation};
 use pensieve_engine::PackedGaussians;
-use pensieve_scene::{AssetPoints, EditMasks, MergeMap, PointError};
+use pensieve_scene::{AssetPoints, EditMasks, MergeMap, PointError, PointSnapshot};
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicU64, Ordering},
@@ -295,6 +295,23 @@ impl PendingUpload {
     /// Preserve the training step in the published point version.
     pub fn finish_at(self, step: u32) -> Result<StagedAsset, AssetError> {
         self.finish_points(|id, model| AssetPoints::trained(id, model, step))
+    }
+
+    /// Restore a disk snapshot after the GPU upload has completed. This keeps
+    /// the persisted point version, stable IDs, masks and last-issued
+    /// watermark intact while still using the normal staged publication path.
+    pub fn finish_snapshot(self, snapshot: PointSnapshot) -> Result<StagedAsset, AssetError> {
+        if snapshot.version.asset != self.id
+            || snapshot.parameters.len() != self.count
+            || snapshot.parameters.sh_count() != self.k
+        {
+            return Err(AssetError::InvalidSize(self.count as u64));
+        }
+        self.finish_points(|_, model| {
+            let mut snapshot = snapshot;
+            snapshot.parameters = model;
+            AssetPoints::restore(snapshot)
+        })
     }
 
     /// Import original editing masks with a fresh asset. Validate the row

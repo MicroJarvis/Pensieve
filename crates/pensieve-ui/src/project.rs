@@ -5,32 +5,44 @@ use pensieve_application::save_generation::{
 };
 use std::{path::Path, time::Duration};
 
+fn text(key: &str, language: crate::i18n::Language) -> &'static str {
+    crate::i18n::text(key, language).expect("project UI i18n key")
+}
+
+fn formatted(key: &str, language: crate::i18n::Language, values: &[(&str, &str)]) -> String {
+    crate::i18n::format(key, language, values).expect("project UI i18n key")
+}
+
 enum Choice {
     Inspect,
     Cancel,
     Open(i64),
 }
 
-fn recovery_panel<B: RecoveryBackend>(ui: &mut Ui, inspection: &Recovery<B>) -> Option<Choice> {
+fn recovery_panel<B: RecoveryBackend>(
+    ui: &mut Ui,
+    inspection: &Recovery<B>,
+    language: crate::i18n::Language,
+) -> Option<Choice> {
     let report = inspection.report();
     let mut action = None;
-    ui.heading("Project recovery");
+    ui.heading(text("project.recovery_title", language));
     if report.read_only() {
         ui.colored_label(
             ui.visuals().error_fg_color,
-            "No verified generation. Read only.",
+            text("project.recovery_read_only", language),
         );
     } else if !report.current_healthy() {
-        ui.label("Current version unavailable. Recovering replaces the project pointer.");
+        ui.label(text("project.recovery_current_missing", language));
     } else if report
         .candidates
         .iter()
         .any(|c| c.current && c.source == Some(Source::Auto))
     {
-        ui.label("An autosave is available. Choose which version to open.");
+        ui.label(text("project.recovery_autosave", language));
     }
     if report.current_healthy() && report.candidates.iter().any(|c| !c.current && c.healthy) {
-        ui.label("Recover previous makes that version current. Open current leaves both versions in place.");
+        ui.label(text("project.recovery_previous_hint", language));
     }
     for message in &report.diagnostics {
         if !report
@@ -44,18 +56,19 @@ fn recovery_panel<B: RecoveryBackend>(ui: &mut Ui, inspection: &Recovery<B>) -> 
     for candidate in &report.candidates {
         ui.separator();
         let source = match candidate.source {
-            Some(Source::Auto) => "Autosave",
-            Some(Source::Close) => "Saved on close",
-            Some(Source::Manual) => "Manual · stable",
-            None => "Legacy",
+            Some(Source::Auto) => text("project.recovery_autosave_label", language),
+            Some(Source::Close) => text("project.recovery_close_label", language),
+            Some(Source::Manual) => text("project.recovery_manual_label", language),
+            None => text("project.recovery_legacy_label", language),
         };
-        let time = candidate
-            .unix_ms
-            .map_or_else(|| "Time unknown".into(), timestamp);
+        let time = candidate.unix_ms.map_or_else(
+            || text("project.recovery_time_unknown", language).into(),
+            timestamp,
+        );
         let position = if candidate.current {
-            "Current"
+            text("project.recovery_current_label", language)
         } else {
-            "Previous"
+            text("project.recovery_previous_label", language)
         };
         ui.strong(format!(
             "{position} #{} · {source} · {time}",
@@ -68,24 +81,30 @@ fn recovery_panel<B: RecoveryBackend>(ui: &mut Ui, inspection: &Recovery<B>) -> 
             ui.colored_label(ui.visuals().error_fg_color, message);
         }
         if candidate.healthy {
-            ui.label("Verified");
+            ui.label(text("project.recovery_verified", language));
             let label = if candidate.current {
-                "Open current"
+                text("project.recovery_open_current", language)
             } else {
-                "Recover previous"
+                text("project.recovery_previous", language)
             };
             if ui.button(label).clicked() {
                 action = Some(Choice::Open(candidate.generation));
             }
         } else {
-            ui.colored_label(ui.visuals().error_fg_color, "Damaged");
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                text("project.recovery_damaged", language),
+            );
         }
     }
     ui.horizontal(|ui| {
-        if ui.button("Inspect read-only").clicked() {
+        if ui
+            .button(text("project.recovery_inspect", language))
+            .clicked()
+        {
             action = Some(Choice::Inspect);
         }
-        if ui.button("Cancel").clicked() {
+        if ui.button(text("exit.cancel", language)).clicked() {
             action = Some(Choice::Cancel);
         }
     });
@@ -142,6 +161,7 @@ pub struct Desktop<B: RecoveryBackend> {
     name: String,
     next_save: f64,
     error: Option<String>,
+    language: crate::i18n::Language,
 }
 
 impl<B: RecoveryBackend> Default for Desktop<B> {
@@ -152,6 +172,7 @@ impl<B: RecoveryBackend> Default for Desktop<B> {
             name: String::new(),
             next_save: 0.,
             error: None,
+            language: Default::default(),
         }
     }
 }
@@ -189,22 +210,22 @@ impl<B: RecoveryBackend> Desktop<B> {
         let closing = ui.input(|i| i.viewport().close_requested());
         let action = match &mut self.state {
             State::Browse => {
-                ui.heading("Open project");
-                ui.label("Path to .pensieve directory");
+                ui.heading(text("project.open_title", self.language));
+                ui.label(text("project.path_hint", self.language));
                 ui.text_edit_singleline(&mut self.path);
-                if ui.button("Check project").clicked() {
+                if ui.button(text("project.check", self.language)).clicked() {
                     let path = self.path.clone();
                     self.check(Path::new(&path));
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(text("exit.cancel", self.language)).clicked() {
                     return false;
                 }
                 None
             }
-            State::Choose(view) => recovery_panel(ui, view),
+            State::Choose(view) => recovery_panel(ui, view, self.language),
             State::Inspect(view) => {
-                ui.heading("Read-only diagnostics");
-                if ui.button("Back").clicked() {
+                ui.heading(text("project.read_only_diagnostics", self.language));
+                if ui.button(text("project.back", self.language)).clicked() {
                     let State::Inspect(view) = std::mem::replace(&mut self.state, State::Browse)
                     else {
                         unreachable!()
@@ -218,7 +239,7 @@ impl<B: RecoveryBackend> Desktop<B> {
                 None
             }
             State::Edit(save) => {
-                ui.heading("Project");
+                ui.heading(text("project.editor_title", self.language));
                 ui.label(&self.path);
                 ui.label(save.session().scene_summary());
                 if ui.text_edit_singleline(&mut self.name).changed() {
@@ -230,18 +251,22 @@ impl<B: RecoveryBackend> Desktop<B> {
                 }
                 let invalid = self.name != save.session().name();
                 ui.horizontal(|ui| {
-                    for (label, redo) in [("Undo", false), ("Redo", true)] {
+                    for (key, redo) in [("project.undo", false), ("project.redo", true)] {
+                        let label = text(key, self.language);
                         if ui.button(label).clicked() {
                             self.error = save.session_mut().history_step(redo).err();
                         }
                     }
                 });
                 let manual = ui
-                    .add_enabled(!invalid, egui::Button::new("Save"))
+                    .add_enabled(
+                        !invalid,
+                        egui::Button::new(text("project.save", self.language)),
+                    )
                     .clicked()
                     || (!invalid
                         && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)));
-                let close = ui.button("Close project").clicked() || closing;
+                let close = ui.button(text("project.close", self.language)).clicked() || closing;
                 if manual || (!close && !invalid && now >= self.next_save) {
                     self.next_save = now + PERIOD;
                     let source = if manual { Source::Manual } else { Source::Auto };
@@ -249,7 +274,7 @@ impl<B: RecoveryBackend> Desktop<B> {
                 }
                 if close {
                     if invalid {
-                        self.error = Some("Enter a valid project name before closing.".into());
+                        self.error = Some(text("project.invalid_name", self.language).into());
                     } else if !manual || self.error.is_none() {
                         match save.close() {
                             Ok(()) => return false,
@@ -263,16 +288,23 @@ impl<B: RecoveryBackend> Desktop<B> {
                     self.error = Some(e.to_string());
                 }
                 if let Some(id) = save.generation_in_flight() {
-                    ui.label(format!("Saving #{id}"));
-                    if ui.button("Cancel save").clicked() {
+                    ui.label(formatted(
+                        "project.saving_generation",
+                        self.language,
+                        &[("id", &id.to_string())],
+                    ));
+                    if ui
+                        .button(text("project.cancel_save", self.language))
+                        .clicked()
+                    {
                         save.cancel();
                     }
                     ui.ctx().request_repaint_after(Duration::from_millis(16));
                 } else {
                     ui.label(if save.is_dirty() || invalid {
-                        "Unsaved changes"
+                        text("project.dirty", self.language)
                     } else {
-                        "Saved"
+                        text("project.saved", self.language)
                     });
                     if !invalid {
                         ui.ctx().request_repaint_after(Duration::from_secs_f64(
@@ -280,7 +312,7 @@ impl<B: RecoveryBackend> Desktop<B> {
                         ));
                     }
                 }
-                ui.weak("Autosave every 30 seconds. Closing saves a recovery point. Save creates a stable version.");
+                ui.weak(text("project.autosave_hint", self.language));
                 None
             }
         };
