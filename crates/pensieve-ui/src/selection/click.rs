@@ -1,20 +1,28 @@
 use super::{
     Failure, Operation, PickQuery, PickingMode, SelectionPanel, SelectionSet, SelectionTool,
 };
-use egui::{Event, PointerButton, Pos2, Rect, Ui};
+use crate::i18n;
+use egui::{Event, PointerButton, Pos2, Rect, Ui, vec2};
 use pensieve_application::{
     editing::{EditError, EditFrame, EditKind, EditLease, EditScheduler},
     picking::pick,
     scheduling::{ScheduledWork, Work},
 };
 use pensieve_brush::BrushViewer;
+use pensieve_editor::outlier::OutlierQuery;
 use pensieve_gpu::{BoxSelectQuery, Gpu, HostPoints, SphereSelectQuery};
+use pensieve_gpu::{color_select::ColorSelectQuery, opacity_select::OpacitySelectQuery};
+use pensieve_scene::Mask;
+use pensieve_scene::{DVec2, DVec3};
 use pensieve_scene::{InstanceState, SceneNodeId, camera::Camera};
 use pensieve_viewport::{
-    DoubleBuffer, ModelRequest, ProjectionMode, ReadFrame,
+    DoubleBuffer, Frustum, ModelRequest, ProjectionMode, ReadFrame,
     click::{PixelBrush, PixelPolygon, PixelRect, PixelViewport},
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClickAction {
@@ -66,6 +74,18 @@ pub enum ClickAction {
         state: InstanceState,
         operation: Operation,
     },
+    Color {
+        query: ColorSelectQuery,
+        operation: Operation,
+    },
+    Opacity {
+        query: OpacitySelectQuery,
+        operation: Operation,
+    },
+    Outlier {
+        query: OutlierQuery,
+        operation: Operation,
+    },
     Clear,
 }
 
@@ -89,6 +109,7 @@ struct Pending {
     camera: Camera,
 }
 
+#[derive(Clone)]
 struct Display {
     request: ModelRequest,
     camera: Camera,
@@ -96,6 +117,30 @@ struct Display {
     instance: SceneNodeId,
     frame: EditFrame,
     image: Arc<ReadFrame>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WorldDrag {
+    SphereCenter {
+        initial: SphereSelectQuery,
+        start: DVec3,
+        plane_point: DVec3,
+        plane_normal: DVec3,
+    },
+    SphereRadius {
+        initial: SphereSelectQuery,
+        axis: usize,
+        sign: f64,
+        start: DVec3,
+        plane_point: DVec3,
+    },
+    BoxFace {
+        initial: BoxSelectQuery,
+        axis: usize,
+        sign: f64,
+        start: DVec3,
+        plane_point: DVec3,
+    },
 }
 
 /// Single-instance Studio preview. A new instance of the same uploaded asset
@@ -117,6 +162,7 @@ pub struct ClickViewport {
     skip_pointer: bool,
     locked: bool,
     pressed: Option<Pos2>,
+    press_modifiers: Option<egui::Modifiers>,
     dragged: bool,
     clear: bool,
     path: Vec<Pos2>,
@@ -124,6 +170,17 @@ pub struct ClickViewport {
     last: Option<ClickRecord>,
     selection_history: Vec<BTreeSet<pensieve_scene::StablePointId>>,
     selection_cursor: usize,
+    world_drag: Option<WorldDrag>,
+    world_cancel: Option<(SelectionTool, SphereSelectQuery, BoxSelectQuery)>,
+    commit_world: bool,
+    world_error: Option<String>,
+    candidate_ids: BTreeSet<pensieve_scene::StablePointId>,
+    candidate_points: Vec<Pos2>,
+    candidate_cache: Option<CandidateCacheKey>,
+    color_preview: Option<ColorPreview>,
+    last_sample_pixel: Option<[u32; 2]>,
+    sample_pipeline: OnceLock<eframe::wgpu::ComputePipeline>,
+    last_camera: Option<Camera>,
 }
 
 // DragValue clamps parsed NaN and infinities to finite endpoints before
@@ -146,6 +203,278 @@ fn box_number(text: &str) -> Option<f64> {
         .ok()
         .filter(|value| value.is_finite())
         .map(f64::from)
+}
+
+const WORLD_HANDLE_RADIUS: f32 = 11.0;
+const MIN_WORLD_SIZE: f32 = 1.0e-4;
+
+fn camera_normal(camera: Camera) -> DVec3 {
+    camera.pose.orientation() * DVec3::Z
+}
+
+fn world_to_ui(camera: Camera, rect: Rect, pixels_per_point: f32, world: [f32; 3]) -> Option<Pos2> {
+    let projected = Frustum(camera)
+        .project(DVec3::from_array(world.map(f64::from)))
+        .ok()?
+        .pixel;
+    let scale = f64::from(pixels_per_point);
+    Some(rect.min + vec2((projected.x / scale) as f32, (projected.y / scale) as f32))
+}
+
+fn ui_ray(
+    camera: Camera,
+    rect: Rect,
+    pixels_per_point: f32,
+    point: Pos2,
+) -> Option<pensieve_viewport::Ray> {
+    let scale = f64::from(pixels_per_point);
+    Frustum(camera)
+        .ray(DVec2::new(
+            f64::from(point.x - rect.min.x) * scale,
+            f64::from(point.y - rect.min.y) * scale,
+        ))
+        .ok()
+}
+
+fn ray_plane(ray: pensieve_viewport::Ray, point: DVec3, normal: DVec3) -> Option<DVec3> {
+    let normal = normal.try_normalize()?;
+    let denominator = ray.direction.dot(normal);
+    if denominator.abs() < 1.0e-9 {
+        return None;
+    }
+    let distance = (point - ray.origin).dot(normal) / denominator;
+    (distance.is_finite() && distance >= 0.0).then_some(ray.origin + ray.direction * distance)
+}
+
+fn ray_axis_nearest(
+    ray: pensieve_viewport::Ray,
+    axis_point: DVec3,
+    axis: DVec3,
+    screen_normal: DVec3,
+) -> Option<DVec3> {
+    let direction = ray.direction.try_normalize()?;
+    let axis = axis.try_normalize()?;
+    let offset = ray.origin - axis_point;
+    let parallel = direction.dot(axis);
+    let denominator = 1. - parallel * parallel;
+    if denominator.abs() < 1.0e-9 {
+        // A view ray parallel to the handle axis has no unique common point.
+        // Intersect the ray with the screen plane through the handle, then
+        // project that stable point back onto the axis.
+        let on_screen = ray_plane(ray, axis_point, screen_normal)?;
+        let distance = axis.dot(on_screen - axis_point);
+        let point = axis_point + axis * distance;
+        return point.is_finite().then_some(point);
+    }
+    let ray_distance = (parallel * axis.dot(offset) - direction.dot(offset)) / denominator;
+    if !ray_distance.is_finite() || ray_distance < 0. {
+        return None;
+    }
+    let axis_distance = axis.dot(offset) + parallel * ray_distance;
+    let point = axis_point + axis * axis_distance;
+    point.is_finite().then_some(point)
+}
+
+fn sphere_handles(query: SphereSelectQuery) -> [[f32; 3]; 7] {
+    let axes = [
+        [1., 0., 0.],
+        [-1., 0., 0.],
+        [0., 1., 0.],
+        [0., -1., 0.],
+        [0., 0., 1.],
+        [0., 0., -1.],
+    ];
+    std::array::from_fn(|index| {
+        if index == 0 {
+            query.center
+        } else {
+            std::array::from_fn(|axis| query.center[axis] + axes[index - 1][axis] * query.radius)
+        }
+    })
+}
+
+fn box_face_handles(query: BoxSelectQuery) -> [[f32; 3]; 6] {
+    let center = std::array::from_fn(|axis| (query.corner_a[axis] + query.corner_b[axis]) * 0.5);
+    std::array::from_fn(|index| {
+        let axis = index / 2;
+        let sign = if index % 2 == 0 { 0. } else { 1. };
+        let mut point = center;
+        point[axis] = query.corner_a[axis] * (1. - sign) + query.corner_b[axis] * sign;
+        point
+    })
+}
+
+fn box_is_degenerate(query: BoxSelectQuery) -> bool {
+    (0..3).any(|axis| (query.corner_a[axis] - query.corner_b[axis]).abs() < MIN_WORLD_SIZE)
+}
+
+fn clamp_box_coordinate(query: BoxSelectQuery, axis: usize, sign: f64, value: f64) -> f32 {
+    let value = if sign < 0. {
+        value.min(f64::from(query.corner_b[axis] - MIN_WORLD_SIZE))
+    } else {
+        value.max(f64::from(query.corner_a[axis] + MIN_WORLD_SIZE))
+    };
+    value as f32
+}
+
+#[derive(Clone, Debug)]
+struct ColorPreview {
+    pointer: Pos2,
+    blocks: Vec<[u8; 4]>,
+    extent: usize,
+}
+
+#[derive(Clone, PartialEq)]
+struct CandidateCacheKey {
+    tool: SelectionTool,
+    camera: Camera,
+    viewport: PixelViewport,
+    frame: EditFrame,
+    state: InstanceState,
+    sphere: SphereSelectQuery,
+    box_corners: BoxSelectQuery,
+    color: Option<ColorSelectQuery>,
+}
+
+fn sample_rgba8(
+    gpu: &Gpu,
+    frame: &ReadFrame,
+    center: [u32; 2],
+    pipeline_cache: &OnceLock<eframe::wgpu::ComputePipeline>,
+) -> Result<Vec<[u8; 4]>, Failure> {
+    use eframe::wgpu;
+
+    const EXTENT: u32 = 5;
+    const COUNT: usize = (EXTENT * EXTENT) as usize;
+    let view = frame.sample_view(|image| image.view().clone());
+    let size = view.texture().size();
+    if size.width == 0 || size.height == 0 {
+        return Err("empty color sample frame".into());
+    }
+    let max_origin = [
+        size.width.saturating_sub(EXTENT),
+        size.height.saturating_sub(EXTENT),
+    ];
+    let origin: [u32; 2] = std::array::from_fn(|axis| {
+        let requested = i64::from(center[axis]) - i64::from(EXTENT / 2);
+        requested.clamp(0, i64::from(max_origin[axis])) as u32
+    });
+    let output = gpu.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("selection color sample output"),
+        size: (COUNT * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })?;
+    let staging = gpu.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("selection color sample readback"),
+        size: (COUNT * 4) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })?;
+    let params = gpu.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("selection color sample params"),
+        size: 16,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })?;
+    gpu.handles().queue().write_buffer(
+        params.resource(),
+        0,
+        &[
+            origin[0].to_ne_bytes(),
+            origin[1].to_ne_bytes(),
+            size.width.to_ne_bytes(),
+            size.height.to_ne_bytes(),
+        ]
+        .concat(),
+    );
+    let device = gpu.handles().device();
+    let pipeline = pipeline_cache.get_or_init(|| {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("selection color sample"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+                @group(0) @binding(0) var source: texture_2d<f32>;
+                @group(0) @binding(1) var<uniform> params: vec4u;
+                @group(0) @binding(2) var<storage, read_write> pixels: array<u32>;
+
+                @compute @workgroup_size(32)
+                fn sample(@builtin(global_invocation_id) id: vec3u) {
+                    if (id.x >= 25u) { return; }
+                    let dx = id.x % 5u;
+                    let dy = id.x / 5u;
+                    let x = min(params.x + dx, params.z - 1u);
+                    let y = min(params.y + dy, params.w - 1u);
+                    pixels[id.x] = pack4x8unorm(textureLoad(source, vec2u(x, y), 0));
+                }
+                "#
+                .into(),
+            ),
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("selection color sample"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("sample"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("selection color sample"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: params.resource().as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: output.resource().as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("selection color sample"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("selection color sample"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(
+        output.resource(),
+        0,
+        staging.resource(),
+        0,
+        (COUNT * 4) as u64,
+    );
+    let submission = gpu.handles().submit_tracked(vec![encoder.finish()], || {});
+    let raw = staging.resource();
+    let (tx, rx) = std::sync::mpsc::channel();
+    raw.map_async(wgpu::MapMode::Read, .., move |result| {
+        let _ = tx.send(result);
+    });
+    gpu.handles().wait(Some(submission))?;
+    rx.try_recv()??;
+    let bytes = raw.get_mapped_range(..)?;
+    let result = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
+        .collect();
+    drop(bytes);
+    raw.unmap();
+    Ok(result)
 }
 
 impl ClickViewport {
@@ -174,6 +503,7 @@ impl ClickViewport {
             skip_pointer: false,
             locked: false,
             pressed: None,
+            press_modifiers: None,
             dragged: false,
             clear: false,
             path: Vec::new(),
@@ -181,11 +511,23 @@ impl ClickViewport {
             last: None,
             selection_history: vec![BTreeSet::new()],
             selection_cursor: 0,
+            world_drag: None,
+            world_cancel: None,
+            commit_world: false,
+            world_error: None,
+            candidate_ids: BTreeSet::new(),
+            candidate_points: Vec::new(),
+            candidate_cache: None,
+            color_preview: None,
+            last_sample_pixel: None,
+            sample_pipeline: OnceLock::new(),
+            last_camera: None,
         })
     }
 
     fn cancel_gesture(&mut self) {
         self.pressed = None;
+        self.press_modifiers = None;
         self.dragged = false;
         self.hover = None;
         self.path.clear();
@@ -216,6 +558,64 @@ impl ClickViewport {
             self.panel.tool,
             SelectionTool::Rectangle | SelectionTool::Brush
         )
+    }
+
+    pub fn tool(&self) -> SelectionTool {
+        self.panel.tool()
+    }
+
+    pub fn set_tool(&mut self, tool: SelectionTool) {
+        self.cancel_gesture();
+        if tool != self.panel.tool {
+            self.world_drag = None;
+            self.world_error = None;
+            self.world_cancel = if tool.is_world() {
+                Some((tool, self.sphere, self.box_corners))
+            } else {
+                None
+            };
+        }
+        self.panel.set_tool(tool);
+        self.skip_pointer = true;
+    }
+
+    pub fn set_language(&mut self, language: crate::i18n::Language) {
+        self.panel.set_language(language);
+    }
+
+    pub fn sample_color_rgba(
+        &mut self,
+        rgba: [u8; 4],
+    ) -> Result<[f32; 3], super::ColorSampleError> {
+        self.panel.set_color_from_rgba(rgba)
+    }
+
+    pub fn preview_ids(&self) -> &BTreeSet<pensieve_scene::StablePointId> {
+        &self.candidate_ids
+    }
+
+    pub fn escapes_to_viewport(&self) -> bool {
+        self.panel.tool.is_world() || self.panel.eyedropper()
+    }
+
+    pub fn adjust_radius(&mut self, delta: f32) {
+        self.panel.adjust_radius(delta);
+    }
+
+    pub fn radius(&self) -> f32 {
+        self.panel.radius()
+    }
+
+    pub fn mode(&self) -> PickingMode {
+        self.panel.mode()
+    }
+
+    pub fn toggle_depth_mode(&mut self) {
+        self.panel.toggle_depth_mode();
+    }
+
+    pub fn set_depth_mode(&mut self, mode: PickingMode) {
+        self.panel.set_depth_mode(mode);
     }
 
     pub fn selection(&self) -> &SelectionSet {
@@ -328,12 +728,418 @@ impl ClickViewport {
         query: SphereSelectQuery,
     ) -> Result<(), pensieve_gpu::SphereSelectError> {
         self.sphere = query.normalized()?;
+        if self.panel.tool == SelectionTool::Sphere
+            && self.world_drag.is_none()
+            && let Some((tool, _, box_corners)) = self.world_cancel
+        {
+            self.world_cancel = Some((tool, self.sphere, box_corners));
+        }
         Ok(())
     }
 
     pub fn set_box(&mut self, query: BoxSelectQuery) -> Result<(), pensieve_gpu::BoxSelectError> {
         self.box_corners = query.normalized()?;
+        if self.panel.tool == SelectionTool::Box
+            && self.world_drag.is_none()
+            && let Some((tool, sphere, _)) = self.world_cancel
+        {
+            self.world_cancel = Some((tool, sphere, self.box_corners));
+        }
         Ok(())
+    }
+
+    fn begin_world_drag(
+        &mut self,
+        display: &Display,
+        rect: Rect,
+        pixels_per_point: f32,
+        point: Pos2,
+    ) {
+        self.world_cancel
+            .get_or_insert((self.panel.tool, self.sphere, self.box_corners));
+        let Some(ray) = ui_ray(display.camera, rect, pixels_per_point, point) else {
+            return;
+        };
+        let normal = camera_normal(display.camera);
+        let pick = |world: [f32; 3]| {
+            world_to_ui(display.camera, rect, pixels_per_point, world).map(|handle| {
+                (
+                    handle.distance(point),
+                    DVec3::from_array(world.map(f64::from)),
+                )
+            })
+        };
+        let threshold = WORLD_HANDLE_RADIUS;
+        match self.panel.tool {
+            SelectionTool::Sphere => {
+                let query = self.sphere;
+                let handles = sphere_handles(query);
+                let Some((index, (_, world))) = handles
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, world)| pick(world).map(|hit| (index, hit)))
+                    .filter(|(_, (distance, _))| *distance <= threshold)
+                    .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+                else {
+                    return;
+                };
+                let start = if index == 0 {
+                    ray_plane(ray, world, normal)
+                } else {
+                    let axis = (index - 1) / 2;
+                    ray_axis_nearest(
+                        ray,
+                        world,
+                        DVec3::from_array(std::array::from_fn(|i| f64::from(u8::from(i == axis)))),
+                        normal,
+                    )
+                };
+                let Some(start) = start else {
+                    return;
+                };
+                self.world_drag = Some(if index == 0 {
+                    WorldDrag::SphereCenter {
+                        initial: query,
+                        start,
+                        plane_point: world,
+                        plane_normal: normal,
+                    }
+                } else {
+                    let axis = (index - 1) / 2;
+                    let sign = if (index - 1) % 2 == 0 { 1. } else { -1. };
+                    WorldDrag::SphereRadius {
+                        initial: query,
+                        axis,
+                        sign,
+                        start,
+                        plane_point: world,
+                    }
+                });
+            }
+            SelectionTool::Box => {
+                let query = self.box_corners;
+                let handles = box_face_handles(query);
+                let Some((index, (_, world))) = handles
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, world)| pick(world).map(|hit| (index, hit)))
+                    .filter(|(_, (distance, _))| *distance <= threshold)
+                    .min_by(|a, b| a.1.0.total_cmp(&b.1.0))
+                else {
+                    return;
+                };
+                let Some(start) = ray_axis_nearest(
+                    ray,
+                    world,
+                    DVec3::from_array(std::array::from_fn(|i| f64::from(u8::from(i == index / 2)))),
+                    normal,
+                ) else {
+                    return;
+                };
+                self.world_drag = Some(WorldDrag::BoxFace {
+                    initial: query,
+                    axis: index / 2,
+                    sign: if index % 2 == 0 { -1. } else { 1. },
+                    start,
+                    plane_point: world,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn update_world_drag(
+        &mut self,
+        display: &Display,
+        rect: Rect,
+        pixels_per_point: f32,
+        point: Pos2,
+    ) {
+        let Some(drag) = self.world_drag else {
+            return;
+        };
+        let Some(ray) = ui_ray(display.camera, rect, pixels_per_point, point) else {
+            return;
+        };
+        let (current, delta) = match drag {
+            WorldDrag::SphereCenter {
+                start,
+                plane_point,
+                plane_normal,
+                ..
+            } => {
+                let Some(current) = ray_plane(ray, plane_point, plane_normal) else {
+                    return;
+                };
+                (current, current - start)
+            }
+            WorldDrag::SphereRadius {
+                start,
+                plane_point,
+                axis,
+                ..
+            }
+            | WorldDrag::BoxFace {
+                start,
+                plane_point,
+                axis,
+                ..
+            } => {
+                let direction = DVec3::from_array(std::array::from_fn(|index| {
+                    f64::from(u8::from(index == axis))
+                }));
+                let Some(current) =
+                    ray_axis_nearest(ray, plane_point, direction, camera_normal(display.camera))
+                else {
+                    return;
+                };
+                (current, current - start)
+            }
+        };
+        match drag {
+            WorldDrag::SphereCenter { initial, .. } => {
+                let center = (DVec3::from_array(initial.center.map(f64::from)) + delta)
+                    .as_vec3()
+                    .to_array();
+                self.sphere.center = center;
+            }
+            WorldDrag::SphereRadius {
+                initial,
+                axis,
+                sign,
+                ..
+            } => {
+                let radius = f64::from(initial.radius) + sign * delta[axis];
+                self.sphere = initial;
+                self.sphere.radius = (radius as f32).max(MIN_WORLD_SIZE);
+            }
+            WorldDrag::BoxFace {
+                initial,
+                axis,
+                sign,
+                ..
+            } => {
+                let mut query = initial;
+                let coordinate = f64::from(if sign < 0. {
+                    initial.corner_a[axis]
+                } else {
+                    initial.corner_b[axis]
+                }) + delta[axis];
+                if sign < 0. {
+                    query.corner_a[axis] = clamp_box_coordinate(query, axis, sign, coordinate);
+                } else {
+                    query.corner_b[axis] = clamp_box_coordinate(query, axis, sign, coordinate);
+                }
+                if let Ok(normalized) = query.normalized() {
+                    self.box_corners = normalized;
+                }
+            }
+        }
+        let _ = current;
+    }
+
+    fn cancel_world(&mut self) {
+        if let Some((_, sphere, box_corners)) = self.world_cancel.take() {
+            self.sphere = sphere;
+            self.box_corners = box_corners;
+        }
+        self.panel.tool = SelectionTool::Click;
+        self.world_drag = None;
+        self.commit_world = false;
+        self.apply_world = false;
+        self.wireframe = false;
+        self.world_error = None;
+        self.skip_pointer = true;
+    }
+
+    fn world_keyboard(&mut self, ui: &Ui) {
+        if self.locked {
+            return;
+        }
+        if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if self.panel.eyedropper() {
+                self.panel.eyedropper = false;
+                self.color_preview = None;
+                self.last_sample_pixel = None;
+                self.skip_pointer = true;
+            } else if self.panel.tool.is_world() {
+                self.cancel_world();
+            }
+            return;
+        }
+        if self.panel.tool.is_world()
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            self.commit_world = true;
+        }
+    }
+
+    fn world_pointer(&mut self, ui: &Ui, display: &Display, rect: Rect) {
+        if self.locked || !self.panel.tool.is_world() {
+            return;
+        }
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        for event in ui.input(|input| input.events.clone()) {
+            match event {
+                Event::PointerButton {
+                    pos,
+                    pressed: true,
+                    button: PointerButton::Primary,
+                    ..
+                } if rect.contains(pos) => {
+                    self.begin_world_drag(display, rect, pixels_per_point, pos);
+                }
+                Event::PointerMoved(pos) if self.world_drag.is_some() => {
+                    self.update_world_drag(display, rect, pixels_per_point, pos);
+                }
+                Event::PointerButton {
+                    pressed: false,
+                    button: PointerButton::Primary,
+                    ..
+                } => self.world_drag = None,
+                Event::PointerButton {
+                    pressed: true,
+                    button: PointerButton::Secondary,
+                    ..
+                } => self.cancel_world(),
+                _ => {}
+            }
+        }
+    }
+
+    fn color_pointer(
+        &mut self,
+        ui: &Ui,
+        gpu: &Gpu,
+        display: &Display,
+        viewport: PixelViewport,
+        rect: Rect,
+    ) -> Result<(), Failure> {
+        if !self.panel.eyedropper() {
+            return Ok(());
+        }
+        for event in ui.input(|input| input.events.clone()) {
+            match event {
+                Event::PointerMoved(pointer) if rect.contains(pointer) => {
+                    let Some(pixel) = viewport.pixel([pointer.x, pointer.y]) else {
+                        continue;
+                    };
+                    if self.last_sample_pixel == Some(pixel) {
+                        if let Some(preview) = &mut self.color_preview {
+                            preview.pointer = pointer;
+                        }
+                        continue;
+                    }
+                    let blocks = sample_rgba8(gpu, &display.image, pixel, &self.sample_pipeline)?;
+                    self.last_sample_pixel = Some(pixel);
+                    self.color_preview = Some(ColorPreview {
+                        pointer,
+                        blocks,
+                        extent: 5,
+                    });
+                }
+                Event::PointerButton {
+                    pos,
+                    pressed: false,
+                    button: PointerButton::Primary,
+                    ..
+                } if rect.contains(pos) => {
+                    let Some(pixel) = viewport.pixel([pos.x, pos.y]) else {
+                        continue;
+                    };
+                    if self.last_sample_pixel != Some(pixel) {
+                        let blocks =
+                            sample_rgba8(gpu, &display.image, pixel, &self.sample_pipeline)?;
+                        self.last_sample_pixel = Some(pixel);
+                        self.color_preview = Some(ColorPreview {
+                            pointer: pos,
+                            blocks,
+                            extent: 5,
+                        });
+                    }
+                    let Some(preview) = &self.color_preview else {
+                        continue;
+                    };
+                    let rgba = preview.blocks[preview.extent * preview.extent / 2];
+                    if self.panel.set_color_from_rgba(rgba).is_ok() {
+                        self.panel.eyedropper = false;
+                        self.color_preview = None;
+                        self.last_sample_pixel = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_world_handles(&self, ui: &Ui, camera: Camera, rect: Rect) {
+        if self.locked || !self.panel.tool.is_world() {
+            return;
+        }
+        let ppp = ui.ctx().pixels_per_point();
+        let painter = ui
+            .ctx()
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                ui.id().with("world handles"),
+            ))
+            .with_clip_rect(rect.intersect(ui.clip_rect()));
+        let color = egui::Color32::from_rgb(100, 190, 255);
+        let active = egui::Color32::from_rgb(255, 205, 80);
+        match self.panel.tool {
+            SelectionTool::Sphere => {
+                for (index, world) in sphere_handles(self.sphere).into_iter().enumerate() {
+                    let Some(point) = world_to_ui(camera, rect, ppp, world) else {
+                        continue;
+                    };
+                    if index == 0 {
+                        painter.circle_filled(point, 5., active);
+                        painter.line_segment(
+                            [point - vec2(10., 0.), point + vec2(10., 0.)],
+                            (1., color),
+                        );
+                        painter.line_segment(
+                            [point - vec2(0., 10.), point + vec2(0., 10.)],
+                            (1., color),
+                        );
+                    } else {
+                        painter.circle_filled(point, 4., color);
+                        painter.circle_stroke(point, 7., (1., color));
+                    }
+                }
+            }
+            SelectionTool::Box => {
+                for world in box_face_handles(self.box_corners) {
+                    if let Some(point) = world_to_ui(camera, rect, ppp, world) {
+                        painter.rect_filled(Rect::from_center_size(point, vec2(9., 9.)), 1., color);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_candidate_preview(&self, ui: &Ui, rect: Rect) {
+        if self.locked || self.candidate_points.is_empty() {
+            return;
+        }
+        let painter = ui
+            .ctx()
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                ui.id().with("selection candidates"),
+            ))
+            .with_clip_rect(rect.intersect(ui.clip_rect()));
+        let stroke = egui::Color32::from_rgb(255, 190, 70);
+        for point in &self.candidate_points {
+            painter.circle_filled(
+                *point,
+                3.5,
+                egui::Color32::from_rgba_unmultiplied(255, 180, 40, 150),
+            );
+            painter.circle_stroke(*point, 6.0, (1.0, stroke));
+        }
     }
 
     pub fn controls(&mut self, ui: &mut Ui, node: SceneNodeId) {
@@ -344,10 +1150,19 @@ impl ClickViewport {
         let before = self.panel;
         let controls = ui.scope(|ui| self.panel.toolbar(ui, count, true));
         self.apply_world = false;
+        if self.panel.tool != before.tool {
+            self.world_drag = None;
+            self.world_error = None;
+            if self.panel.tool.is_world() {
+                self.world_cancel = Some((self.panel.tool, self.sphere, self.box_corners));
+            } else {
+                self.world_cancel = None;
+            }
+        }
         if self.panel.tool == SelectionTool::Sphere {
             let mut draft = self.sphere;
             ui.horizontal_wrapped(|ui| {
-                ui.label("World center");
+                ui.label(i18n::text("selection.world_center", self.panel.language).unwrap());
                 for (axis, value) in ["X ", "Y ", "Z "].into_iter().zip(&mut draft.center) {
                     ui.add(
                         egui::DragValue::new(value)
@@ -357,13 +1172,16 @@ impl ClickViewport {
                             .custom_parser(sphere_number),
                     );
                 }
-                ui.label("Radius");
-                ui.add(
+                ui.label(i18n::text("selection.radius", self.panel.language).unwrap());
+                let radius = ui.add(
                     egui::DragValue::new(&mut draft.radius)
                         .speed(0.01)
-                        .range(0.0..=f32::MAX)
+                        .range(-f32::MAX..=f32::MAX)
                         .custom_parser(sphere_number),
                 );
+                if radius.changed() && draft.radius != self.sphere.radius {
+                    draft.radius = draft.radius.max(MIN_WORLD_SIZE);
+                }
             });
             if let Ok(valid) = draft.normalized() {
                 self.sphere = valid;
@@ -374,8 +1192,14 @@ impl ClickViewport {
             let mut draft = self.box_corners;
             ui.horizontal_wrapped(|ui| {
                 for (label, corner) in [
-                    ("World A", &mut draft.corner_a),
-                    ("World B", &mut draft.corner_b),
+                    (
+                        i18n::text("selection.world_a", self.panel.language).unwrap(),
+                        &mut draft.corner_a,
+                    ),
+                    (
+                        i18n::text("selection.world_b", self.panel.language).unwrap(),
+                        &mut draft.corner_b,
+                    ),
                 ] {
                     ui.label(label);
                     for (axis, value) in ["X ", "Y ", "Z "].into_iter().zip(corner) {
@@ -399,26 +1223,50 @@ impl ClickViewport {
                 self.wireframe = false;
             }
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.wireframe, "Wireframe");
-                self.apply_world = ui
+                ui.checkbox(
+                    &mut self.wireframe,
+                    i18n::text("selection.wireframe", self.panel.language).unwrap(),
+                );
+                let apply = ui
                     .add_enabled(
                         !self.locked && self.shown.is_some(),
                         egui::Button::new(if self.panel.tool == SelectionTool::Box {
-                            "Apply box"
+                            i18n::text("selection.apply_box", self.panel.language).unwrap()
                         } else {
-                            "Apply sphere"
+                            i18n::text("selection.apply_sphere", self.panel.language).unwrap()
                         }),
                     )
-                    .clicked();
-                if ui.button("Cancel").clicked()
+                    .on_disabled_hover_text(
+                        i18n::text("selection.apply_disabled", self.panel.language).unwrap(),
+                    );
+                self.apply_world = apply.clicked();
+                if ui
+                    .button(i18n::text("selection.cancel", self.panel.language).unwrap())
+                    .clicked()
                     || ui.input(|i| {
                         i.key_pressed(egui::Key::Escape) || i.pointer.secondary_pressed()
                     })
                 {
-                    self.panel.tool = SelectionTool::Click;
-                    self.apply_world = false;
+                    self.cancel_world();
                 }
             });
+        }
+        if let Some(error) = &self.world_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if let Some(error) = self.panel.sample_error {
+            let key = match error {
+                super::ColorSampleError::Transparent => "selection.transparent_sample",
+                super::ColorSampleError::NonFinite => "selection.transparent_sample",
+            };
+            let fallback = match error {
+                super::ColorSampleError::Transparent => "Transparent background cannot be sampled",
+                super::ColorSampleError::NonFinite => "Non-finite color sample",
+            };
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                i18n::text(key, self.panel.language).unwrap_or(fallback),
+            );
         }
         if !self.panel.tool.is_world() || self.locked {
             self.wireframe = false;
@@ -451,6 +1299,136 @@ impl ClickViewport {
         if !std::ptr::eq(host.points(), points) {
             return Err(EditError::SnapshotChanged.into());
         }
+        Ok(())
+    }
+
+    fn update_candidate_ids(
+        &mut self,
+        gpu: &Gpu,
+        display: &Display,
+        node: SceneNodeId,
+    ) -> Result<(), Failure> {
+        let mut candidate_ids = BTreeSet::new();
+        let active = self.run.pick_instance(
+            self.lease.ok_or(EditError::StaleLease)?,
+            &display.frame,
+            node,
+        )?;
+        let active = match display.request.evaluated() {
+            Some(scene) => active.with_evaluated(scene.clone())?,
+            None => active,
+        };
+        let input = active.input();
+        let parameters = active
+            .evaluated()
+            .map_or_else(|| input.points.parameters(), |scene| scene.parameters());
+        let visible: Vec<bool> = (0..parameters.len())
+            .map(|row| {
+                input.points.masks().get(Mask::Visibility, row) == Ok(true)
+                    && active.evaluated().is_none_or(|scene| scene.is_visible(row))
+            })
+            .collect();
+        let color_query = if self.panel.tool == SelectionTool::Color {
+            let sh = match parameters.sh_count() {
+                1 => pensieve_gpu::color_select::ShEvaluation::Degree0,
+                4 => pensieve_gpu::color_select::ShEvaluation::Degree1,
+                9 => pensieve_gpu::color_select::ShEvaluation::Degree2,
+                _ => pensieve_gpu::color_select::ShEvaluation::Degree3,
+            };
+            Some(
+                self.panel
+                    .color_query(display.camera.pose.center().as_vec3().to_array(), sh),
+            )
+        } else {
+            None
+        };
+        let key = CandidateCacheKey {
+            tool: self.panel.tool,
+            camera: display.camera,
+            viewport: display.viewport,
+            frame: display.frame.clone(),
+            state: display.request.instance().1,
+            sphere: self.sphere,
+            box_corners: self.box_corners,
+            color: color_query,
+        };
+        if self.candidate_cache.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        let words = match self.panel.tool {
+            SelectionTool::Sphere => pensieve_gpu::sphere_select::select_gpu(
+                gpu,
+                parameters,
+                &visible,
+                display.request.instance().1,
+                self.sphere,
+            )?
+            .words()
+            .to_vec(),
+            SelectionTool::Box if !box_is_degenerate(self.box_corners) => {
+                pensieve_gpu::box_select::select_gpu(
+                    gpu,
+                    parameters,
+                    &visible,
+                    display.request.instance().1,
+                    self.box_corners,
+                )?
+                .words()
+                .to_vec()
+            }
+            SelectionTool::Color => pensieve_gpu::color_select::select_gpu(
+                gpu,
+                parameters,
+                &visible,
+                color_query.expect("color candidate query"),
+            )?
+            .words()
+            .to_vec(),
+            _ => Vec::new(),
+        };
+        for row in 0..parameters.len() {
+            if words
+                .get(row / 32)
+                .is_some_and(|word| word & (1 << (row % 32)) != 0)
+            {
+                candidate_ids.insert(
+                    input
+                        .points
+                        .point_at(input.version, row)
+                        .map_err(EditError::Points)?
+                        .id,
+                );
+            }
+        }
+        let mut candidate_points = Vec::new();
+        let state = display.request.instance().1;
+        let transforms = parameters.transforms().as_chunks::<10>().0;
+        let ppp = f64::from(display.viewport.pixels_per_point);
+        for (row, transform) in transforms.iter().enumerate().take(parameters.len()) {
+            if !candidate_ids.contains(
+                &input
+                    .points
+                    .point_at(input.version, row)
+                    .map_err(EditError::Points)?
+                    .id,
+            ) {
+                continue;
+            }
+            let local = pensieve_scene::Vec3::new(transform[0], transform[1], transform[2]);
+            let world = state.local.matrix().transform_point3(local);
+            let Ok(projected) =
+                Frustum(display.camera).project(DVec3::from_array(world.to_array().map(f64::from)))
+            else {
+                continue;
+            };
+            candidate_points.push(Pos2::new(
+                display.viewport.min[0] + (projected.pixel.x / ppp) as f32,
+                display.viewport.min[1] + (projected.pixel.y / ppp) as f32,
+            ));
+        }
+        self.candidate_ids = candidate_ids;
+        self.candidate_points = candidate_points;
+        self.candidate_cache = Some(key);
         Ok(())
     }
 
@@ -549,6 +1527,18 @@ impl ClickViewport {
                     state,
                     operation,
                 };
+            }
+            ClickAction::Color { query, operation } => {
+                self.selection
+                    .apply_color_select(gpu, &active, query, operation)?;
+            }
+            ClickAction::Opacity { query, operation } => {
+                self.selection
+                    .apply_opacity_select(gpu, &active, query, operation)?;
+            }
+            ClickAction::Outlier { query, operation } => {
+                self.selection
+                    .apply_outlier_select(gpu, &active, query, operation)?;
             }
             ClickAction::Clear => self.selection.clear(gpu, &active)?,
             ClickAction::Pick {
@@ -722,13 +1712,17 @@ impl ClickViewport {
         self.sequence = self.sequence.checked_add(1).ok_or(EditError::Exhausted)?;
         self.run.request_camera(self.sequence, request.clone());
         let work = self.run.dispatch_boundary().ok_or(EditError::InFlight)?;
-        let render = if self.panel.tool.is_world() || request.evaluated().is_some() {
+        let render = if self.panel.tool.is_world()
+            || self.panel.tool.is_special()
+            || request.evaluated().is_some()
+        {
             BrushViewer::render_selection
         } else {
             BrushViewer::render_pickable
         };
         match render(brush, gpu, &mut self.frames, self.sequence, request) {
             Ok(camera) => {
+                self.last_camera = Some(camera);
                 self.pending = Some(Pending {
                     work,
                     camera,
@@ -757,6 +1751,10 @@ impl ClickViewport {
             && s.request == request
             && s.instance == node
             && s.viewport == viewport
+            && self
+                .selection
+                .published(node)
+                .is_none_or(|(frame, _)| *frame == s.frame)
         {
             return Ok(Some((s.image.clone(), request)));
         }
@@ -812,6 +1810,7 @@ impl ClickViewport {
                     })?;
                 }
                 let image = Arc::new(image);
+                self.last_camera = Some(camera);
                 self.shown = Some(Display {
                     request: request.clone(),
                     viewport,
@@ -863,6 +1862,7 @@ impl ClickViewport {
             _ => request.without_world_tool(),
         };
         let apply = std::mem::take(&mut self.apply_world) && world;
+        let apply_special = self.panel.take_special_apply() && !self.locked;
         let clear = std::mem::take(&mut self.clear) && !self.locked;
         let viewport = PixelViewport {
             min: rect.min.into(),
@@ -887,15 +1887,43 @@ impl ClickViewport {
         if let Some((_, pose)) = &mut sample {
             *pose = pose.clone().without_world_tool();
         }
-        let Some(display) = self.shown.as_ref() else {
+        self.world_keyboard(ui);
+        let Some(display) = self.shown.clone() else {
+            if world && let Some(camera) = self.last_camera {
+                self.draw_world_handles(ui, camera, rect);
+            }
+            if apply {
+                self.apply_world = true;
+            }
+            if clear {
+                self.clear = true;
+            }
             ui.ctx().request_repaint();
             return Ok(sample);
         };
+        if matches!(
+            self.panel.tool,
+            SelectionTool::Sphere | SelectionTool::Box | SelectionTool::Color
+        ) {
+            if let Err(error) = self.update_candidate_ids(gpu, &display, node) {
+                self.candidate_ids.clear();
+                self.world_error.get_or_insert_with(|| error.to_string());
+            }
+        } else {
+            self.candidate_ids.clear();
+            self.candidate_points.clear();
+            self.candidate_cache = None;
+        }
+        self.color_pointer(ui, gpu, &display, viewport, rect)?;
         if world && !was_ready {
             ui.ctx().request_repaint();
         }
-        if was_ready && ui.ctx().current_pass_index() == 0 {
-            let clicked = if skip_pointer || self.locked || world {
+        // Control buttons are one-shot state captured before `show()`. They
+        // must be handled even when egui is on a later layout pass. Pointer
+        // gestures remain restricted to the first pass so they cannot replay.
+        let control_action = clear || apply || apply_special || self.commit_world;
+        if was_ready && (ui.ctx().current_pass_index() == 0 || control_action) {
+            let clicked = if skip_pointer || self.locked || world || self.panel.eyedropper() {
                 None
             } else {
                 if self.panel.tool == SelectionTool::Brush {
@@ -921,33 +1949,97 @@ impl ClickViewport {
                     &mut self.pressed,
                     &mut self.dragged,
                     &mut self.path,
+                    &mut self.press_modifiers,
                     viewport,
                     self.panel.tool,
                 )
             };
+            let commit_world = std::mem::take(&mut self.commit_world);
+            let world_apply = apply || commit_world;
+            if world_apply && self.panel.tool == SelectionTool::Box {
+                if box_is_degenerate(self.box_corners) {
+                    self.world_error = Some(
+                        i18n::text("selection.invalid_box", self.panel.language)
+                            .unwrap_or("Box must have non-zero size")
+                            .to_owned(),
+                    );
+                } else {
+                    self.world_error = None;
+                }
+            }
             let action = if clear {
                 Some(ClickAction::Clear)
-            } else if apply && self.panel.tool == SelectionTool::Box {
+            } else if world_apply
+                && self.panel.tool == SelectionTool::Box
+                && !box_is_degenerate(self.box_corners)
+            {
                 Some(ClickAction::Box {
                     query: self.box_corners.normalized()?,
                     operation: self.panel.operation(),
                     state: display.request.instance().1,
                 })
-            } else if apply {
+            } else if world_apply && self.panel.tool == SelectionTool::Sphere {
                 Some(ClickAction::Sphere {
                     query: self.sphere.normalized()?,
                     operation: self.panel.operation(),
                     state: display.request.instance().1,
                 })
+            } else if apply_special {
+                let operation = self.panel.operation();
+                match self.panel.tool() {
+                    SelectionTool::Color => {
+                        let sh = match display
+                            .request
+                            .evaluated()
+                            .as_ref()
+                            .map(|scene| scene.parameters().sh_count())
+                            .or_else(|| {
+                                self.run
+                                    .points()
+                                    .ok()
+                                    .map(|points| points.parameters().sh_count())
+                            })
+                            .unwrap_or(1)
+                        {
+                            1 => pensieve_gpu::color_select::ShEvaluation::Degree0,
+                            4 => pensieve_gpu::color_select::ShEvaluation::Degree1,
+                            9 => pensieve_gpu::color_select::ShEvaluation::Degree2,
+                            _ => pensieve_gpu::color_select::ShEvaluation::Degree3,
+                        };
+                        Some(ClickAction::Color {
+                            query: self
+                                .panel
+                                .color_query(display.camera.pose.center().as_vec3().to_array(), sh),
+                            operation,
+                        })
+                    }
+                    SelectionTool::Opacity => Some(ClickAction::Opacity {
+                        query: self.panel.opacity_query(),
+                        operation,
+                    }),
+                    SelectionTool::Outlier => Some(ClickAction::Outlier {
+                        query: self.panel.outlier_query(),
+                        operation,
+                    }),
+                    _ => None,
+                }
             } else {
                 clicked.and_then(|gesture| match gesture {
-                    PointerGesture::Click { logical, pixel } => Some(ClickAction::Pick {
+                    PointerGesture::Click {
+                        logical,
+                        pixel,
+                        modifiers,
+                    } => Some(ClickAction::Pick {
                         logical,
                         pixel,
                         mode: self.panel.mode,
-                        operation: self.panel.operation(),
+                        operation: self.panel.operation_with_modifiers(modifiers),
                     }),
-                    PointerGesture::Rectangle { first, second } => {
+                    PointerGesture::Rectangle {
+                        first,
+                        second,
+                        modifiers,
+                    } => {
                         let rect = viewport
                             .rectangle(first, second)
                             .unwrap_or(PixelRect::EMPTY);
@@ -956,10 +2048,10 @@ impl ClickViewport {
                             second,
                             rect,
                             mode: self.panel.mode,
-                            operation: self.panel.operation(),
+                            operation: self.panel.operation_with_modifiers(modifiers),
                         })
                     }
-                    PointerGesture::Brush { path } => {
+                    PointerGesture::Brush { path, modifiers } => {
                         let radius = self.panel.radius;
                         let stroke = viewport.brush(&path, radius)?;
                         Some(ClickAction::Brush {
@@ -967,16 +2059,16 @@ impl ClickViewport {
                             radius,
                             stroke,
                             mode: self.panel.mode,
-                            operation: self.panel.operation(),
+                            operation: self.panel.operation_with_modifiers(modifiers),
                         })
                     }
-                    PointerGesture::Lasso { path } => {
+                    PointerGesture::Lasso { path, modifiers } => {
                         let polygon = viewport.polygon(&path)?;
                         Some(ClickAction::Lasso {
                             path,
                             polygon,
                             mode: self.panel.mode,
-                            operation: self.panel.operation(),
+                            operation: self.panel.operation_with_modifiers(modifiers),
                         })
                     }
                 })
@@ -990,8 +2082,75 @@ impl ClickViewport {
                     frame: display.frame.clone(),
                 };
                 self.replay(gpu, brush, &record)?;
+                if matches!(
+                    record.action,
+                    ClickAction::Sphere { .. } | ClickAction::Box { .. }
+                ) {
+                    self.world_cancel = None;
+                }
                 ui.ctx().request_repaint();
             }
+            if self.panel.eyedropper() {
+                let pointer = ui.input(|input| input.pointer.hover_pos());
+                if let Some(pointer) = pointer.filter(|point| rect.contains(*point)) {
+                    let painter = ui
+                        .ctx()
+                        .layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            response.id.with("color eyedropper"),
+                        ))
+                        .with_clip_rect(rect.intersect(ui.clip_rect()));
+                    painter.circle_stroke(pointer, 18., (2., egui::Color32::WHITE));
+                    painter.circle_stroke(pointer, 8., (1., egui::Color32::LIGHT_BLUE));
+                    if let Some(preview) = &self.color_preview {
+                        let cell = 8.0;
+                        let origin =
+                            preview.pointer + vec2(24., -cell * preview.extent as f32 - 24.);
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                origin - vec2(2., 2.),
+                                vec2(
+                                    cell * preview.extent as f32 + 4.,
+                                    cell * preview.extent as f32 + 4.,
+                                ),
+                            ),
+                            2.,
+                            egui::Color32::from_rgb(20, 24, 32),
+                        );
+                        for (index, rgba) in preview.blocks.iter().enumerate() {
+                            let x = index % preview.extent;
+                            let y = index / preview.extent;
+                            let top_left = origin + vec2(x as f32 * cell, y as f32 * cell);
+                            painter.rect_filled(
+                                Rect::from_min_size(top_left, vec2(cell, cell)),
+                                0.,
+                                egui::Color32::from_rgba_unmultiplied(
+                                    rgba[0], rgba[1], rgba[2], rgba[3],
+                                ),
+                            );
+                        }
+                        let center = origin
+                            + vec2(
+                                (preview.extent as f32 * 0.5 - 0.5) * cell,
+                                (preview.extent as f32 * 0.5 - 0.5) * cell,
+                            );
+                        painter.rect_stroke(
+                            Rect::from_center_size(center, vec2(cell + 2., cell + 2.)),
+                            0.,
+                            (1.5, egui::Color32::WHITE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
+        }
+        // World direct manipulation and its guides remain live while a new
+        // frame is being prepared. They use the newest completed camera and
+        // never depend on the pointer-action pass gate above.
+        self.world_pointer(ui, &display, rect);
+        self.draw_candidate_preview(ui, rect);
+        if world || self.world_drag.is_some() {
+            self.draw_world_handles(ui, display.camera, rect);
         }
         if self.panel.tool == SelectionTool::Brush {
             // Studio paints the native image after show(). Draw above it.
@@ -1011,20 +2170,36 @@ impl ClickViewport {
                 for &p in &self.path {
                     painter.circle_filled(p, r, tint);
                 }
+                // Keep the feather boundary visible while the hard hit test
+                // continues to use the deterministic PixelBrush geometry.
+                painter.circle_stroke(
+                    center,
+                    r * 0.72,
+                    (1., egui::Color32::from_rgba_unmultiplied(180, 220, 255, 70)),
+                );
+                painter.circle_stroke(
+                    center,
+                    r * 0.88,
+                    (1., egui::Color32::from_rgba_unmultiplied(180, 220, 255, 45)),
+                );
                 painter.circle_stroke(center, r, (1.5, egui::Color32::LIGHT_BLUE));
             }
         } else if self.path.len() >= 2 {
-            let points = self.path.to_vec();
-            let painter = ui.painter();
-            painter.line(
-                points.clone(),
-                egui::Stroke::new(1.5, egui::Color32::LIGHT_BLUE),
-            );
-            if let (Some(first), Some(last)) = (points.first(), points.last()) {
-                painter.line(
-                    vec![*last, *first],
-                    egui::Stroke::new(1.5, egui::Color32::LIGHT_BLUE),
-                );
+            let painter = ui
+                .ctx()
+                .layer_painter(egui::LayerId::new(egui::Order::Foreground, response.id))
+                .with_clip_rect(rect.intersect(ui.clip_rect()));
+            let stroke = egui::Stroke::new(1.5, egui::Color32::LIGHT_BLUE);
+            let fill = egui::Color32::from_rgba_unmultiplied(90, 180, 255, 35);
+            if self.panel.tool == SelectionTool::Rectangle {
+                if let (Some(first), Some(last)) = (self.path.first(), self.path.last()) {
+                    let preview = egui::Rect::from_two_pos(*first, *last);
+                    painter.rect_filled(preview, 0., fill);
+                    painter.rect_stroke(preview, 0., stroke, egui::StrokeKind::Inside);
+                }
+            } else {
+                let points = self.path.to_vec();
+                painter.add(egui::Shape::closed_line(points, stroke));
             }
         }
         Ok(sample)
@@ -1034,10 +2209,24 @@ impl ClickViewport {
 // Preserve both endpoints until release, including presses outside the
 // image. Only clicks require egui hit testing. Drags are clipped geometrically.
 enum PointerGesture {
-    Click { logical: [f32; 2], pixel: [u32; 2] },
-    Rectangle { first: [f32; 2], second: [f32; 2] },
-    Lasso { path: Vec<[f32; 2]> },
-    Brush { path: Vec<[f32; 2]> },
+    Click {
+        logical: [f32; 2],
+        pixel: [u32; 2],
+        modifiers: egui::Modifiers,
+    },
+    Rectangle {
+        first: [f32; 2],
+        second: [f32; 2],
+        modifiers: egui::Modifiers,
+    },
+    Lasso {
+        path: Vec<[f32; 2]>,
+        modifiers: egui::Modifiers,
+    },
+    Brush {
+        path: Vec<[f32; 2]>,
+        modifiers: egui::Modifiers,
+    },
 }
 
 fn cancels(event: &Event) -> bool {
@@ -1064,6 +2253,7 @@ fn pointer_click(
     pressed: &mut Option<Pos2>,
     dragged: &mut bool,
     path: &mut Vec<Pos2>,
+    press_modifiers: &mut Option<egui::Modifiers>,
     view: PixelViewport,
     tool: SelectionTool,
 ) -> Option<PointerGesture> {
@@ -1074,6 +2264,7 @@ fn pointer_click(
             *pressed = None;
             *dragged = false;
             path.clear();
+            *press_modifiers = None;
             return None;
         }
         for event in &input.events {
@@ -1082,12 +2273,14 @@ fn pointer_click(
                     button: PointerButton::Primary,
                     pos,
                     pressed: true,
+                    modifiers,
                     ..
                 } => {
                     *pressed = Some(pos);
                     *dragged = false;
                     path.clear();
                     path.push(pos);
+                    *press_modifiers = Some(modifiers);
                 }
                 Event::PointerMoved(pos) => {
                     if let Some(start) = *pressed {
@@ -1097,13 +2290,24 @@ fn pointer_click(
                         }
                     }
                 }
+                Event::ModifiersChanged(modifiers) => {
+                    if pressed.is_some() {
+                        *press_modifiers = Some(modifiers);
+                    }
+                }
                 Event::PointerButton {
                     button: PointerButton::Primary,
                     pos,
                     pressed: false,
+                    modifiers,
                     ..
                 } => {
                     if let Some(start) = pressed.take() {
+                        let modifiers = if modifiers == egui::Modifiers::default() {
+                            press_modifiers.take().unwrap_or_default()
+                        } else {
+                            modifiers
+                        };
                         if path.last().is_none_or(|last| *last != pos) {
                             path.push(pos);
                         }
@@ -1111,36 +2315,45 @@ fn pointer_click(
                             release = match tool {
                                 SelectionTool::Brush => Some(PointerGesture::Brush {
                                     path: path.iter().map(|p| (*p).into()).collect(),
+                                    modifiers,
                                 }),
                                 SelectionTool::Rectangle => Some(PointerGesture::Rectangle {
                                     first: start.into(),
                                     second: pos.into(),
+                                    modifiers,
                                 }),
                                 SelectionTool::Lasso if path.len() >= 3 => {
                                     Some(PointerGesture::Lasso {
                                         path: path.iter().map(|p| (*p).into()).collect(),
+                                        modifiers,
                                     })
                                 }
                                 SelectionTool::Click
                                 | SelectionTool::Lasso
                                 | SelectionTool::Sphere
-                                | SelectionTool::Box => None,
+                                | SelectionTool::Box
+                                | SelectionTool::Color
+                                | SelectionTool::Opacity
+                                | SelectionTool::Outlier => None,
                             };
                         } else if clicked && tool == SelectionTool::Click {
                             release = view.pixel(pos.into()).map(|pixel| PointerGesture::Click {
                                 logical: pos.into(),
                                 pixel,
+                                modifiers,
                             });
                         }
                     }
                     *dragged = false;
                     path.clear();
+                    *press_modifiers = None;
                 }
                 ref event if cancels(event) => {
                     release = None;
                     *pressed = None;
                     *dragged = false;
                     path.clear();
+                    *press_modifiers = None;
                 }
                 _ => (),
             }
@@ -1158,6 +2371,7 @@ mod tests {
         let ctx = Context::default();
         let mut path = Vec::new();
         let mut pressed = None;
+        let mut press_modifiers = None;
         let mut dragged = false;
         let mut output = ctx.run_ui(
             RawInput {
@@ -1184,6 +2398,7 @@ mod tests {
                     &mut pressed,
                     &mut dragged,
                     &mut path,
+                    &mut press_modifiers,
                     PixelViewport {
                         min: [0., 0.],
                         max: [100., 100.],
@@ -1240,6 +2455,7 @@ mod tests {
         let ctx = Context::default();
         let mut path = Vec::new();
         let mut pressed = None;
+        let mut press_modifiers = None;
         let mut dragged = false;
         let mut gesture = None;
         let mut output = ctx.run_ui(
@@ -1273,6 +2489,7 @@ mod tests {
                     &mut pressed,
                     &mut dragged,
                     &mut path,
+                    &mut press_modifiers,
                     PixelViewport {
                         min: [0., 0.],
                         max: [100., 100.],
@@ -1294,5 +2511,33 @@ mod tests {
             Some(PointerGesture::Rectangle { .. })
         ));
         assert!(dragged_gesture(SelectionTool::Lasso).is_none());
+    }
+
+    #[test]
+    fn world_handles_cover_sphere_center_radius_and_box_faces() {
+        let sphere = sphere_handles(SphereSelectQuery {
+            center: [1., 2., 3.],
+            radius: 4.,
+        });
+        assert_eq!(sphere.len(), 7);
+        assert_eq!(sphere[0], [1., 2., 3.]);
+        assert_eq!(sphere[1], [5., 2., 3.]);
+        assert_eq!(sphere[6], [1., 2., -1.]);
+
+        let box_handles = box_face_handles(BoxSelectQuery {
+            corner_a: [-2., -4., -6.],
+            corner_b: [2., 4., 6.],
+        });
+        assert_eq!(box_handles.len(), 6);
+        assert_eq!(box_handles[0], [-2., 0., 0.]);
+        assert_eq!(box_handles[1], [2., 0., 0.]);
+        assert!(!box_is_degenerate(BoxSelectQuery {
+            corner_a: [-1.; 3],
+            corner_b: [1.; 3],
+        }));
+        assert!(box_is_degenerate(BoxSelectQuery {
+            corner_a: [0., -1., -1.],
+            corner_b: [0., 1., 1.],
+        }));
     }
 }

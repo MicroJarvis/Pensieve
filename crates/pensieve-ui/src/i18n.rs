@@ -627,6 +627,69 @@ entries![
     ("mode.edit", "编辑", "Edit"),
     ("mode.train", "训练", "Train"),
     ("mode.animate", "运镜", "Animate"),
+    ("selection.tool.click", "点选", "Click"),
+    ("selection.tool.rectangle", "矩形", "Rectangle"),
+    ("selection.tool.lasso", "套索", "Lasso"),
+    ("selection.tool.brush", "笔刷", "Brush"),
+    ("selection.tool.sphere", "球体", "Sphere"),
+    ("selection.tool.box", "盒体", "Box"),
+    ("selection.tool.color", "颜色", "Color"),
+    ("selection.tool.opacity", "透明度", "Opacity"),
+    ("selection.tool.outlier", "离群点", "Outlier"),
+    ("selection.radius", "半径", "Radius"),
+    ("selection.world_center", "世界中心", "World center"),
+    ("selection.world_a", "世界 A", "World A"),
+    ("selection.world_b", "世界 B", "World B"),
+    ("selection.wireframe", "线框", "Wireframe"),
+    ("selection.cancel", "取消", "Cancel"),
+    ("selection.threshold", "阈值", "Threshold"),
+    ("selection.eyedropper", "吸管", "Eyedropper"),
+    (
+        "selection.invalid_box",
+        "盒体必须有非零尺寸",
+        "Box must have non-zero size"
+    ),
+    (
+        "selection.transparent_sample",
+        "透明背景不能作为颜色样本",
+        "Transparent background cannot be sampled"
+    ),
+    ("selection.apply_sphere", "应用球体", "Apply sphere"),
+    ("selection.apply_box", "应用盒体", "Apply box"),
+    (
+        "selection.apply_disabled",
+        "当前没有可提交的选择帧",
+        "No selectable frame is ready"
+    ),
+    ("selection.opacity_min", "最小透明度", "Min opacity"),
+    ("selection.opacity_max", "最大透明度", "Max opacity"),
+    (
+        "selection.outlier_radius",
+        "邻域半径",
+        "Neighborhood radius"
+    ),
+    (
+        "selection.outlier_neighbors",
+        "最少邻居",
+        "Minimum neighbors"
+    ),
+    ("selection.apply", "应用选择", "Apply selection"),
+    ("selection.clear", "清除", "Clear"),
+    (
+        "selection.clear_disabled",
+        "当前没有选中点",
+        "No points are selected"
+    ),
+    ("selection.mode.visible", "可见", "Visible"),
+    ("selection.mode.through", "穿透", "Through"),
+    ("selection.mode.dominant", "主贡献", "Dominant"),
+    ("selection.op.replace", "替换", "Replace"),
+    ("selection.op.add", "添加", "Add"),
+    ("selection.op.union", "并集", "Union"),
+    ("selection.op.intersect", "交集", "Intersect"),
+    ("selection.op.subtract", "减去", "Subtract"),
+    ("selection.op.toggle", "切换", "Toggle"),
+    ("selection.selected", "已选 {count}", "Selected {count}"),
     ("dock.scene", "场景", "Scene"),
     (
         "asset.empty",

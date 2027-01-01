@@ -154,6 +154,9 @@ pub struct Context {
     pub read_only: bool,
     pub busy: bool,
     pub selected_points: usize,
+    /// Let the active ClickViewport consume Escape for a transient world or
+    /// eyedropper gesture before the global clear-selection command runs.
+    pub selection_escape_passthrough: bool,
     pub point_set: Option<PointSet>,
     pub selected_nodes: usize,
     pub selected_frames: usize,
@@ -296,8 +299,8 @@ impl Descriptor {
                 return Err(EmptyScene);
             }
             Clean | Edit | Animate | Export | Translate | Rotate | Scale | Pick | Rectangle
-            | Lasso | Brush | Smaller | Larger | Wipe | Invert | Play | InsertFrame | Previous
-            | Next
+            | Lasso | Brush | Sphere | Box | Color | Opacity | Outlier | Smaller | Larger
+            | Wipe | Invert | Play | InsertFrame | Previous | Next
                 if !c.model =>
             {
                 return Err(NoModel);

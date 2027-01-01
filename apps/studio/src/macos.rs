@@ -58,6 +58,7 @@ fn command_key(logical: &Key, physical: PhysicalKey) -> Option<egui::Key> {
                     KeyCode::KeyV => K::V,
                     KeyCode::KeyB => K::B,
                     KeyCode::KeyL => K::L,
+                    KeyCode::KeyP => K::P,
                     KeyCode::KeyH => K::H,
                     KeyCode::KeyI => K::I,
                     KeyCode::KeyZ => K::Z,

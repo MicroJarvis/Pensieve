@@ -519,14 +519,16 @@ impl Studio {
             .editor_document
             .as_ref()
             .is_some_and(|document| document.document.can_redo());
-        let selection_undo = self
-            .selections
-            .values()
-            .any(|selection| selection.can_undo());
-        let selection_redo = self
-            .selections
-            .values()
-            .any(|selection| selection.can_redo());
+        let selection_undo = self.shell.mode == Mode::Clean
+            && self
+                .selections
+                .values()
+                .any(|selection| selection.can_undo());
+        let selection_redo = self.shell.mode == Mode::Clean
+            && self
+                .selections
+                .values()
+                .any(|selection| selection.can_redo());
         let can_undo =
             !read_only && (self.scene_bridge.undo_len() > 0 || document_undo || selection_undo);
         let can_redo =
@@ -534,6 +536,12 @@ impl Studio {
         let d = self.input.as_mut().unwrap();
         d.context.mode = self.shell.mode;
         d.selecting = self.selecting;
+        d.context.brush = self.selection_tool == pensieve_ui::selection::SelectionTool::Brush;
+        d.context.selection_escape_passthrough = self
+            .active
+            .or_else(|| self.viewer.preview())
+            .and_then(|node| self.selections.get(&node))
+            .is_some_and(|selection| selection.escapes_to_viewport());
         d.zen = self.shell.chrome.focused();
         let tray = self.shell.chrome.layout.tray;
         d.context.timeline = tray.open && tray.tab == Drawer::Timeline;
@@ -678,6 +686,27 @@ impl Studio {
             if self.scene_read_only() {
                 return;
             }
+            if self.shell.mode == Mode::Clean
+                && let Some(node) = self.targets.active().or(self.viewer.preview())
+            {
+                let changed = if let Some(selection) = self.selections.get_mut(&node) {
+                    if command == Undo {
+                        selection.undo_selection(self.viewer.gpu(), node)
+                    } else {
+                        selection.redo_selection(self.viewer.gpu(), node)
+                    }
+                } else {
+                    Ok(false)
+                };
+                match changed {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        return;
+                    }
+                }
+            }
             // The editor document is the most recent authoritative stream for
             // point selections and modifiers. Asset graph transactions are the
             // fallback after editor and temporary selection history are empty.
@@ -717,29 +746,6 @@ impl Studio {
                 Err(error) => {
                     self.error = Some(error);
                     return;
-                }
-            }
-            if let Some(node) = self.targets.active().or(self.viewer.preview()) {
-                let changed = if self.editor_document.is_none() {
-                    if let Some(selection) = self.selections.get_mut(&node) {
-                        if command == Undo {
-                            selection.undo_selection(self.viewer.gpu(), node)
-                        } else {
-                            selection.redo_selection(self.viewer.gpu(), node)
-                        }
-                    } else {
-                        Ok(false)
-                    }
-                } else {
-                    Ok(false)
-                };
-                match changed {
-                    Ok(true) => return,
-                    Ok(false) => {}
-                    Err(error) => {
-                        self.error = Some(error.to_string());
-                        return;
-                    }
                 }
             }
             let result = if command == Undo {
@@ -807,9 +813,47 @@ impl Studio {
             }
             return;
         }
+        if let Some(tool) = match command {
+            Pick => Some(pensieve_ui::selection::SelectionTool::Click),
+            Rectangle => Some(pensieve_ui::selection::SelectionTool::Rectangle),
+            Lasso => Some(pensieve_ui::selection::SelectionTool::Lasso),
+            Brush => Some(pensieve_ui::selection::SelectionTool::Brush),
+            Sphere => Some(pensieve_ui::selection::SelectionTool::Sphere),
+            Box => Some(pensieve_ui::selection::SelectionTool::Box),
+            Color => Some(pensieve_ui::selection::SelectionTool::Color),
+            Opacity => Some(pensieve_ui::selection::SelectionTool::Opacity),
+            Outlier => Some(pensieve_ui::selection::SelectionTool::Outlier),
+            _ => None,
+        } {
+            self.selection_tool = tool;
+            if let Some(node) = self.active.or_else(|| self.viewer.preview())
+                && let Some(selection) = self.selections.get_mut(&node)
+            {
+                selection.set_tool(tool);
+            }
+        }
+        if command == Xray {
+            if let Some(node) = self.active.or_else(|| self.viewer.preview()) {
+                if !self.selections.contains_key(&node)
+                    && let Some(asset) = self.viewer.request([1, 1]).and_then(|r| r.asset())
+                    && let Some(host) = self.assets.get(asset)
+                    && let Ok(mut selection) = pensieve_ui::selection::ClickViewport::new(host)
+                {
+                    selection.set_tool(self.selection_tool);
+                    selection.set_locked(self.shell.mode == Mode::Inspect);
+                    self.selections.insert(node, selection);
+                }
+                if let Some(selection) = self.selections.get_mut(&node) {
+                    selection.toggle_depth_mode();
+                }
+            }
+            return;
+        }
         let next = match command {
             Inspect => Mode::Inspect,
-            Clean | Pick | Rectangle | Lasso | Brush => Mode::Clean,
+            Clean | Pick | Rectangle | Lasso | Brush | Sphere | Box | Color | Opacity | Outlier => {
+                Mode::Clean
+            }
             Edit | Translate | Rotate | Scale => Mode::Edit,
             Train => Mode::Train,
             Animate => Mode::Animate,
@@ -869,6 +913,13 @@ impl Studio {
                 _ => tray.open = false,
             }
         }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn execute_shell_for_test(&mut self, command: Command) {
+        self.execute_shell(command);
+        self.sync_shell();
     }
 
     pub(super) fn tr(&self, key: &str) -> &'static str {
@@ -1641,6 +1692,7 @@ impl Studio {
                                 .is_some()
                             && let Some(tool) = self.selections.get_mut(&node)
                         {
+                            tool.set_language(self.preferences.language);
                             tool.controls(ui, node);
                         }
                     }
