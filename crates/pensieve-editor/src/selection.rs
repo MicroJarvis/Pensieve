@@ -579,7 +579,11 @@ impl SelectionSet {
                     [2.; 2]
                 })
                 .collect();
-            layers.push(Layer { bitmap, centers });
+            layers.push(Layer {
+                bitmap,
+                centers,
+                opacity: f32::from(state.opacity) / 255.,
+            });
         }
         selection::render(gpu, image.view(), &layers, overlay)
     }

@@ -6,6 +6,10 @@ use wgpu::*;
 pub struct Layer<'a> {
     pub bitmap: &'a Bitmap,
     pub centers: Vec<[f32; 2]>,
+    /// Opacity of the owning instance. Keep marker visibility in the same
+    /// 20%-100% range as the darkroom scene instead of dropping low-opacity
+    /// selections entirely.
+    pub opacity: f32,
 }
 
 /// Overlay only selected centers on an existing image, or draw a standalone
@@ -52,7 +56,10 @@ pub fn render(
     let mut hold = Vec::new();
     for layer in layers {
         let rows = layer.bitmap.rows;
-        let bytes = 8 * (u64::from(rows) + 1);
+        // The first vec4 carries the physical-pixel scale and opacity. The
+        // remaining vec4 values are projected centers in original row order.
+        // They stay GPU resident for the render pass, with no display readback.
+        let bytes = 16 * (u64::from(rows) + 1);
         if layer.centers.len() != rows as usize
             || bytes > device.limits().max_storage_buffer_binding_size
         {
@@ -61,16 +68,22 @@ pub fn render(
         let Some(bits) = &layer.bitmap.bits else {
             continue;
         };
-        let centers = buffer(gpu, "projected centers", bytes, BufferUsages::STORAGE, true)?;
-        {
-            let mut data = centers.resource().get_mapped_range_mut(..)?;
-            let pixel = [2. / size.width as f32, 2. / size.height as f32];
-            data.slice(..8)
-                .copy_from_slice(bytemuck::cast_slice(&pixel));
-            data.slice(8..)
-                .copy_from_slice(bytemuck::cast_slice(&layer.centers));
+        let centers = buffer(
+            gpu,
+            "projected centers",
+            bytes,
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            false,
+        )?;
+        let opacity = layer.opacity.clamp(0.2, 1.0);
+        let mut data = Vec::with_capacity((rows as usize + 1) * 4);
+        data.extend_from_slice(&[2. / size.width as f32, 2. / size.height as f32, opacity, 0.]);
+        for center in &layer.centers {
+            data.extend_from_slice(&[center[0], center[1], 0., 0.]);
         }
-        centers.resource().unmap();
+        gpu.handles()
+            .queue()
+            .write_buffer(centers.resource(), 0, bytemuck::cast_slice(&data));
         let group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("instance selection"),
             layout: &pipeline.get_bind_group_layout(0),

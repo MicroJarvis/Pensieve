@@ -13,6 +13,7 @@ use std::{
     path::Path,
     sync::{Arc, mpsc},
     thread,
+    time::{Duration, Instant},
 };
 
 type Response = Result<(Value, Vec<Center>), String>;
@@ -59,7 +60,30 @@ impl Connection {
     }
     fn submit(&self, action: Action, epoch: u64) -> Response {
         let _ = self.tx.as_ref().unwrap().send((action, epoch));
-        self.rx.recv().map_err(|_| "editor worker stopped")?
+        // Synchronous callers such as CLI replay are allowed to wait for the
+        // ordered answer. The native interaction path uses send/try_response
+        // below and never enters this loop.
+        loop {
+            match self.rx.try_recv() {
+                Ok(reply) => return reply,
+                Err(mpsc::TryRecvError::Empty) => thread::yield_now(),
+                Err(mpsc::TryRecvError::Disconnected) => return Err("editor worker stopped".into()),
+            }
+        }
+    }
+    fn send(&self, action: Action, epoch: u64) -> Result<(), String> {
+        self.tx
+            .as_ref()
+            .ok_or_else(|| "editor worker stopped".to_owned())?
+            .send((action, epoch))
+            .map_err(|_| "editor worker stopped".to_owned())
+    }
+    fn try_response(&self) -> Result<Option<Response>, String> {
+        match self.rx.try_recv() {
+            Ok(reply) => Ok(Some(reply)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err("editor worker stopped".into()),
+        }
     }
 }
 
@@ -70,6 +94,8 @@ pub struct Desktop {
     centers: Vec<Center>,
     message: String,
     commands: Vec<Action>,
+    pending_since: Option<Instant>,
+    replay_queue: Vec<Action>,
 }
 impl Desktop {
     pub fn open(
@@ -90,6 +116,8 @@ impl Desktop {
             centers,
             message: String::new(),
             commands,
+            pending_since: None,
+            replay_queue: Vec::new(),
         })
     }
     pub fn state(&self) -> &Value {
@@ -119,6 +147,49 @@ impl Desktop {
             }
         }
     }
+    fn begin(&mut self, action: Action) -> Result<(), String> {
+        if self.pending_since.is_some() {
+            return Ok(());
+        }
+        let epoch = self.state["epoch"].as_u64().unwrap_or_default();
+        self.connection.send(action, epoch)?;
+        self.pending_since = Some(Instant::now());
+        self.message.clear();
+        Ok(())
+    }
+    fn poll(&mut self) -> Result<bool, String> {
+        let Some(_) = self.pending_since else {
+            return Ok(false);
+        };
+        let Some(reply) = self.connection.try_response()? else {
+            return Ok(true);
+        };
+        self.pending_since = None;
+        match reply {
+            Ok((state, centers)) => {
+                self.state = state;
+                self.centers = centers;
+                self.message = if let Some(record) = self.state.pointer("/branch/record") {
+                    format!(
+                        "Started Run {} with {} points. Source sealed.",
+                        record["run"], record["points"]
+                    )
+                } else if let Some(meta) = self.state.get("delivery") {
+                    format!("Published {}", meta["format"])
+                } else {
+                    String::new()
+                };
+                Ok(false)
+            }
+            Err(error) => {
+                self.message = error.clone();
+                Err(error)
+            }
+        }
+    }
+    /// Synchronous facade retained for headless egui and replay fixtures.
+    /// Studio itself uses `show_nonblocking`, so native interaction never
+    /// waits for the worker response.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         if !self.commands.is_empty() && ui.button("Replay script").clicked() {
             for action in self.commands.clone() {
@@ -132,6 +203,50 @@ impl Desktop {
         }
         if let Some(action) = self.panel.show(ui, &self.state, &self.centers) {
             let _ = self.submit(action);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Native Studio path. Commands are sent to the session worker and
+    /// responses are polled on later frames, which keeps Metal interaction
+    /// responsive while a GPU edit or checkpoint replay is in flight.
+    pub fn show_nonblocking(&mut self, ui: &mut egui::Ui) {
+        let busy = self.poll().unwrap_or_else(|error| {
+            self.message = error;
+            false
+        });
+        if busy {
+            let elapsed = self
+                .pending_since
+                .map(|start| start.elapsed())
+                .unwrap_or_default();
+            ui.heading(if elapsed >= Duration::from_millis(100) {
+                "Waiting for GPU…"
+            } else {
+                "Working…"
+            });
+            ui.label("The Metal edit command is running on the worker thread.");
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            return;
+        }
+        if !self.commands.is_empty() && ui.button("Replay script").clicked() {
+            self.replay_queue = self.commands.clone();
+        }
+        if self.pending_since.is_none()
+            && let Some(action) = self.replay_queue.first().cloned()
+        {
+            self.replay_queue.remove(0);
+            if self.begin(action).is_err() {
+                self.replay_queue.clear();
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
+        if !self.message.is_empty() {
+            ui.label(&self.message);
+        }
+        if let Some(action) = self.panel.show(ui, &self.state, &self.centers) {
+            let _ = self.begin(action);
             ui.ctx().request_repaint();
         }
     }
@@ -180,7 +295,7 @@ impl Workspace {
             return false;
         }
         if let Some(desktop) = &mut self.desktop {
-            desktop.show(ui);
+            desktop.show_nonblocking(ui);
         } else {
             ui.heading("Edit a saved training checkpoint");
             ui.label("Project training directory");

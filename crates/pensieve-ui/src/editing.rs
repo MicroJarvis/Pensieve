@@ -501,16 +501,21 @@ impl Panel {
         };
         for center in centers {
             let [r, g, b, a] = center.rgba;
+            let color = if center.selected {
+                Color32::from_rgba_unmultiplied(255, 179, 46, a.max(51))
+            } else {
+                Color32::from_rgba_unmultiplied(r, g, b, a.max(51))
+            };
             painter.circle_filled(
                 to_screen(center.pixel),
-                2.5,
-                Color32::from_rgba_unmultiplied(r, g, b, a),
+                if center.selected { 2.5 } else { 2. },
+                color,
             );
             if center.selected {
                 painter.circle_stroke(
                     to_screen(center.pixel),
-                    4.,
-                    egui::Stroke::new(1., Color32::GOLD),
+                    3.5,
+                    egui::Stroke::new(1., Color32::from_rgb(255, 179, 46)),
                 );
             }
         }
@@ -629,6 +634,57 @@ impl Panel {
             state["selected"].as_array().unwrap().len(),
             state["version"]
         ));
+        if let Some(history) = state.get("history") {
+            ui.collapsing(
+                format!(
+                    "History · cursor {} · {} bytes · branch {} / {}",
+                    history["cursor"],
+                    history["bytes"],
+                    history["branch"]["undo"],
+                    history["branch"]["redo"]
+                ),
+                |ui| {
+                    ui.label(format!(
+                        "LEFT-{} · current {} · generation {}",
+                        history["branch"]["undo"], history["current"], history["generation"]
+                    ));
+                    let initial_selected = history["current"].as_u64() == Some(0);
+                    let initial = ui.add_enabled(
+                        locked,
+                        egui::Button::selectable(initial_selected, "v0 · initial state · 0 B"),
+                    );
+                    if initial.clicked() {
+                        self.version = 0;
+                        action = Some(Action::Seek { version: 0 });
+                    }
+                    if !locked {
+                        initial.on_disabled_hover_text(
+                            "History is read-only until a snapshot is locked.",
+                        );
+                    }
+                    if let Some(records) = history["records"].as_array() {
+                        for record in records {
+                            let version = record["version"].as_u64().unwrap_or_default();
+                            let label = record["label"].as_str().unwrap_or("command");
+                            let selected = history["current"].as_u64() == Some(version);
+                            let label =
+                                format!("v{version} · {label} · {} B", record["payload_bytes"]);
+                            let response =
+                                ui.add_enabled(locked, egui::Button::selectable(selected, label));
+                            if response.clicked() {
+                                self.version = version;
+                                action = Some(Action::Seek { version });
+                            }
+                            if !locked {
+                                response.on_disabled_hover_text(
+                                    "History is read-only until a snapshot is locked.",
+                                );
+                            }
+                        }
+                    }
+                },
+            );
+        }
         let before = (self.tool, self.op, self.mode);
         let narrow = ui.available_width() < 500.;
         let layout = if narrow {
@@ -651,7 +707,7 @@ impl Panel {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.set_width(290.);
                         ui.push_id((state["epoch"].as_u64(), locked), |ui| {
-                            ui.add_enabled_ui(locked, |ui| {
+                            let controls = ui.add_enabled_ui(locked, |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     if ui.button("Undo").clicked() {
                                         action = Some(Action::Undo);
@@ -670,6 +726,11 @@ impl Panel {
                                 self.stack(ui, state, &mut action);
                                 self.delivery(ui, &mut action);
                             });
+                            if !locked {
+                                controls.response.on_disabled_hover_text(
+                                    "Pause and lock a Metal snapshot before editing or jumping.",
+                                );
+                            }
                         });
                     });
                 },
