@@ -1,5 +1,5 @@
 use super::*;
-use glam::{DMat3, DVec3};
+use glam::{DMat3, DQuat, DVec3, Mat4, Vec4};
 
 const TRS: Transform = Transform {
     translation: [0.25, -0.5, 1.25],
@@ -87,6 +87,91 @@ fn sh_basis_oracle(direction: DVec3) -> [f64; 25] {
         -1.770_130_769_779_930_4 * z * fc2,
         0.625_835_735_449_176_1 * fc3,
     ]
+}
+
+fn sh_value(sh: &[f32], direction: DVec3) -> f64 {
+    sh_basis_oracle(direction)
+        .into_iter()
+        .enumerate()
+        .map(|(index, basis)| basis * f64::from(sh[index * 3]))
+        .sum()
+}
+
+fn affine(linear: DMat3) -> Mat4 {
+    let [a, b, c, d, e, f, g, h, i] = linear.to_cols_array();
+    Mat4::from_cols(
+        Vec4::new(a as f32, b as f32, c as f32, 0.),
+        Vec4::new(d as f32, e as f32, f as f32, 0.),
+        Vec4::new(g as f32, h as f32, i as f32, 0.),
+        Vec4::new(0., 0., 0., 1.),
+    )
+}
+
+fn sh_fixture() -> PackedGaussians {
+    let mut transforms = vec![0.; 10];
+    transforms[3] = 1.;
+    PackedGaussians::from_parts(
+        1,
+        25,
+        transforms,
+        (0..75).map(|value| value as f32 * 0.013 - 0.4).collect(),
+        vec![0.],
+    )
+    .unwrap()
+}
+
+#[test]
+fn world_sh_rotation_uses_polar_factor_for_shear_and_reflection() {
+    let child = DQuat::from_rotation_z(0.73) * DQuat::from_rotation_x(-0.41);
+    let stretch = DMat3::from_cols(
+        DVec3::new(2., 0.4, 0.1),
+        DVec3::new(0.4, 1.5, 0.2),
+        DVec3::new(0.1, 0.2, 0.8),
+    );
+    let cases = [
+        (DMat3::from_quat(child) * stretch, DMat3::from_quat(child)),
+        (
+            DMat3::from_diagonal(DVec3::new(-1., 1., 1.)),
+            DMat3::from_diagonal(DVec3::new(-1., 1., 1.)),
+        ),
+    ];
+    for (linear, expected_rotation) in cases {
+        let mut model = sh_fixture();
+        let source = model.sh().to_vec();
+        transform_matrix_preview(affine(linear), &mut model).unwrap();
+        for direction in [
+            DVec3::new(0.31, -0.44, 0.843).normalize(),
+            DVec3::new(-0.27, 0.59, 0.76).normalize(),
+            DVec3::new(0.88, 0.17, -0.44).normalize(),
+        ] {
+            let expected = sh_value(&source, expected_rotation.transpose() * direction);
+            let actual = sh_value(model.sh(), direction);
+            assert!((actual - expected).abs() < 2e-5, "{actual} != {expected}");
+        }
+    }
+}
+
+#[test]
+fn world_transform_rejects_nonfinite_matrix_and_rotation() {
+    let mut model = sh_fixture();
+    assert_eq!(
+        transform_matrix_preview(
+            Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::Z, Vec4::new(f32::NAN, 0., 0., 1.),),
+            &mut model
+        ),
+        Err(EvaluationFailed)
+    );
+    assert_eq!(
+        transform_matrix_preview(
+            Mat4::from_cols(Vec4::new(f32::NAN, 0., 0., 0.), Vec4::Y, Vec4::Z, Vec4::W,),
+            &mut model
+        ),
+        Err(DecompositionFailed)
+    );
+    assert_eq!(
+        rotate_sh_coefficients(&mut model, DQuat::from_array([f64::NAN; 4])),
+        Err(InvalidRotation)
+    );
 }
 
 #[test]

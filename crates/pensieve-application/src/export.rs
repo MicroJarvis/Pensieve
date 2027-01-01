@@ -406,6 +406,9 @@ impl Shared {
                     Err(error) if cfg!(windows) && error.kind() == io::ErrorKind::AlreadyExists => {
                         Err(Failure::AtomicUnsupported)
                     }
+                    Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                        Err(Failure::AtomicUnsupported)
+                    }
                     Err(error) => Err(Failure::Io(error.to_string())),
                 }
             }

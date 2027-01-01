@@ -27,18 +27,6 @@ struct InstanceRef {
 }
 
 impl ScopeInfo {
-    pub(super) fn single(&self, scope: Scope) -> Option<PointVersion> {
-        let instances = match scope {
-            Scope::Scene => &self.scene,
-            Scope::Current => &self.current,
-            Scope::Selected => &self.selected,
-        };
-        match instances.as_slice() {
-            [instance] => Some(instance.version),
-            _ => None,
-        }
-    }
-
     fn instances(&self, scope: Scope) -> &[InstanceRef] {
         match scope {
             Scope::Scene => &self.scene,

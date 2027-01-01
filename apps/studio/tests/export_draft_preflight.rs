@@ -414,11 +414,11 @@ fn export_draft_native_metal_frames() {
         settle(d);
         assert_eq!(draft(d), &Draft::default());
         type_path(d, &existing);
-        d.click(d.label("Confirm draft"));
+        d.click(d.label("Start export"));
         settle(d);
         d.label("Confirm target overwrite");
         assert_eq!(fs::read(&existing).unwrap(), b"preserve");
-        d.click(d.label("Cancel"));
+        d.press(Key::Escape, false);
         settle(d);
         navigation_now(d);
         assert_eq!(fs::read(&existing).unwrap(), b"preserve");
@@ -427,7 +427,20 @@ fn export_draft_native_metal_frames() {
         settle(d);
         assert_eq!(draft(d), &Draft::default());
         type_path(d, &existing);
-        d.click(d.label("Confirm draft"));
+        d.click(d.label("Start export"));
+        settle(d);
+        d.label("Confirm target overwrite");
+        assert_eq!(fs::read(&existing).unwrap(), b"preserve");
+        d.click(Pos2::new(30., 500.));
+        settle(d);
+        navigation_now(d);
+        assert_eq!(fs::read(&existing).unwrap(), b"preserve");
+
+        shortcut(d, Platform::Mac, Modifiers::MAC_CMD);
+        settle(d);
+        assert_eq!(draft(d), &Draft::default());
+        type_path(d, &existing);
+        d.click(d.label("Start export"));
         settle(d);
         d.label("Confirm target overwrite");
         assert_eq!(fs::read(&existing).unwrap(), b"preserve");
@@ -444,7 +457,7 @@ fn export_draft_native_metal_frames() {
         d.press(Key::E, true);
         settle(d);
         type_path(d, &output);
-        d.click(d.label("Confirm draft"));
+        d.click(d.label("Start export"));
         wait_export(d);
         navigation_now(d);
         assert!(output.exists());
@@ -628,7 +641,7 @@ fn f4_freeze_selected_instances(d: &mut Desktop, root: &Path) {
     settle(d);
     d.click(d.label("Selected models only"));
     type_path(d, &output);
-    d.click(d.label("Confirm draft"));
+    d.click(d.label("Start export"));
     assert_eq!(d.native.app.scene_bridge.cursor(), cursor);
     assert!(!d.native.app.exit_dirty());
 

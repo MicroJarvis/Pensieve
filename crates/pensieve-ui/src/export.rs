@@ -153,7 +153,6 @@ pub fn wizard(
     language: Language,
     draft: &mut Draft,
     sources: Sources,
-    single: impl Fn(Scope) -> bool,
     inspect: impl FnOnce(&Draft, Sources) -> Preflight,
 ) -> Option<Action> {
     let tr = |key: &str| i18n::text(key, language).unwrap();
@@ -308,11 +307,10 @@ pub fn wizard(
             );
         });
     ui.weak(tr("export.snapshot"));
-    let publish = single(draft.scope);
     ui.horizontal(|ui| {
         let confirm = ui.add_enabled(
             errors.is_empty(),
-            Button::new(tr(if publish && errors.is_empty() {
+            Button::new(tr(if errors.is_empty() {
                 "export.publish"
             } else {
                 "export.start"

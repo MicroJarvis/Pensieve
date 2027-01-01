@@ -698,11 +698,6 @@ entries![
         "File already exists. Confirm overwrite to continue."
     ),
     (
-        "export.exists_legacy",
-        "目标文件已存在。请改用新文件名。",
-        "File already exists. Choose a new name."
-    ),
-    (
         "export.overwrite_title",
         "确认覆盖目标文件",
         "Confirm target overwrite"

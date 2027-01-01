@@ -622,6 +622,7 @@ impl Studio {
         self.loading_reimport = None;
         self.scene_bridge = super::scene_bridge::SceneBridge::new(&self.viewer);
         self.targets = Default::default();
+        self.overwrite = None;
         self.selections.clear();
         self.load = None;
         self.path = None;
@@ -1434,7 +1435,7 @@ impl Studio {
                     // focus from the wizard or commit on the next blur.
                     let export_active = self.export_active();
                     let mut inactive = None;
-                    let rename = if self.export.is_some() {
+                    let rename = if self.export.is_some() || self.overwrite.is_some() {
                         &mut inactive
                     } else {
                         &mut self.shell.rename
@@ -1641,7 +1642,6 @@ impl Studio {
                 language,
                 &mut session.draft,
                 scope.sources,
-                |s| scope.single(s).is_some(),
                 export::inspect,
             )
         });
@@ -1702,7 +1702,7 @@ impl Studio {
         }
     }
 
-    fn overwrite_modal(&mut self, ctx: &egui::Context) {
+    pub(super) fn overwrite_modal(&mut self, ctx: &egui::Context) {
         let language = self.preferences.language;
         let Some(pending) = self.overwrite.as_ref() else {
             return;
@@ -1711,7 +1711,7 @@ impl Studio {
         let response = egui::Modal::new(egui::Id::new("studio.export.overwrite")).show(ctx, |ui| {
             ui.set_max_width(520.);
             ui.heading(self.tr("export.overwrite_title"));
-            ui.label(self.tr("export.exists_legacy"));
+            ui.label(self.tr("export.exists"));
             ui.label(
                 pensieve_ui::i18n::format(
                     "export.overwrite_detail",
@@ -1763,7 +1763,7 @@ impl Studio {
                         ctx,
                     );
                 }
-            } else if action == Some(false) {
+            } else {
                 self.overwrite = None;
             }
             ctx.memory_mut(|memory| {

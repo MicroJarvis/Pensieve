@@ -12,7 +12,7 @@ use pensieve_io::{
     ply_export::{PlyExportOptions, UpAxis},
     sog::{self, SogVersion},
 };
-use pensieve_scene::{AssetId, AssetPoints};
+use pensieve_scene::{AssetId, AssetPoints, Mat4, modifiers};
 use std::{
     fs,
     path::Path,
@@ -128,6 +128,73 @@ fn sh_color(sh: &[f32], direction: [f32; 3]) -> [f32; 3] {
             .map(|(coefficient, value)| value * sh[coefficient * 3 + channel])
             .sum()
     })
+}
+
+fn world_affine(linear: [f32; 9]) -> Mat4 {
+    let [a, b, c, d, e, f, g, h, i] = linear;
+    Mat4::from_cols_array(&[a, b, c, 0., d, e, f, 0., g, h, i, 0., 0., 0., 0., 1.])
+}
+
+#[test]
+fn composed_world_shear_and_reflection_round_trip_preserves_sh_colour() {
+    let root = tempfile::tempdir().unwrap();
+    let asset = AssetPoints::trained(AssetId(44), model(1, 25), 39).unwrap();
+    let source_sh = asset.parameters().sh().to_vec();
+    for (name, linear) in [
+        (
+            "shear",
+            [
+                1.491_410_7,
+                0.996_865_03,
+                0.,
+                -1.331_358_4,
+                1.116_919_8,
+                0.,
+                0.,
+                0.,
+                0.8,
+            ],
+        ),
+        ("reflection", [-1., 0., 0., 0., 1., 0., 0., 0., 1.]),
+    ] {
+        let path = root.path().join(format!("{name}.sog"));
+        let world = world_affine(linear);
+        let mut expected = asset.parameters().clone();
+        modifiers::transform_matrix_preview(world, &mut expected).unwrap();
+        let frozen = source(&asset).instance(world, [255; 3], 255);
+        let composed = Source::compose(vec![frozen]).unwrap();
+        wait(&Export::start(composed, Format::Sog(SogVersion::V3), path.clone()).unwrap()).unwrap();
+        let decoded = sog::read(&path).unwrap().model;
+        for (actual, expected) in decoded
+            .transforms()
+            .iter()
+            .zip(expected.transforms())
+            .chain(decoded.sh().iter().zip(expected.sh()))
+        {
+            assert!(
+                (actual - expected).abs() < 1e-2,
+                "{name} {actual} != {expected}"
+            );
+        }
+        if name == "reflection" {
+            for direction in [
+                normalized([0.31, -0.44, 0.843]),
+                normalized([-0.27, 0.59, 0.76]),
+                normalized([0.88, 0.17, -0.44]),
+            ] {
+                let source_color =
+                    sh_color(&source_sh, [-direction[0], direction[1], direction[2]]);
+                let target_color = sh_color(decoded.sh(), direction);
+                for (actual, expected) in target_color.into_iter().zip(source_color) {
+                    assert!(
+                        (actual - expected).abs() < 1e-2,
+                        "{name} {actual} != {expected}"
+                    );
+                }
+            }
+        }
+        clean(root.path());
+    }
 }
 
 #[test]
@@ -745,7 +812,7 @@ mod metal {
             before.check(d);
             wizard(d, &path, false, "+Z");
             wait_done(d);
-            d.label("File already exists. Choose a new name.");
+            d.label("File already exists. Confirm overwrite to continue.");
             capture(d, "failure");
             d.click(d.label("Copy details"));
             let diag: serde_json::Value = serde_json::from_str(d.copied.as_ref().unwrap()).unwrap();

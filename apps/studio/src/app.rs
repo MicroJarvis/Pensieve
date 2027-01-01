@@ -571,6 +571,7 @@ impl Studio {
         }
         self.training = None;
         self.photos = None;
+        self.overwrite = None;
         self.shell.busy = false;
     }
 
@@ -2277,7 +2278,9 @@ impl eframe::App for Studio {
             self.workspace(ui, current, frame);
         } else {
             self.diagnostics(ui, current);
-            if self.export.is_some() {
+            if self.overwrite.is_some() {
+                self.overwrite_modal(ui.ctx());
+            } else if self.export.is_some() {
                 self.export_modal(ui.ctx());
             }
         }

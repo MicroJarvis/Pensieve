@@ -131,9 +131,19 @@ pub fn transform_matrix_preview(
 ) -> Result<(), ModifierError> {
     let matrix = matrix.as_dmat4();
     let linear = DMat3::from_mat4(matrix);
+    if !linear.is_finite() {
+        return Err(ModifierError::DecompositionFailed);
+    }
+    if !matrix.is_finite() {
+        return Err(ModifierError::EvaluationFailed);
+    }
+    let sh_rotation = nearest_orthogonal(linear)?;
     for row in preview.transforms_mut().as_chunks_mut::<10>().0 {
         let p = glam::Vec3::from_slice(row).as_dvec3();
         let rotation = DQuat::from_array([row[4], row[5], row[6], row[3]].map(f64::from));
+        if !rotation.is_finite() || rotation.length_squared() == 0. {
+            return Err(ModifierError::InvalidRotation);
+        }
         let logs = glam::Vec3::from_slice(&row[7..]).as_dvec3();
         let factor =
             linear * DMat3::from_quat(rotation.normalize()) * DMat3::from_diagonal(logs.exp());
@@ -145,8 +155,7 @@ pub fn transform_matrix_preview(
             radii.map(f64::ln),
         )?;
     }
-    let rotation = matrix.to_scale_rotation_translation().1.normalize();
-    rotate_sh_coefficients(preview, rotation)?;
+    rotate_sh_coefficients_matrix(preview, sh_rotation)?;
     Ok(())
 }
 
@@ -158,7 +167,10 @@ pub fn rotate_sh_coefficients(
     model: &mut pensieve_engine::PackedGaussians,
     rotation: DQuat,
 ) -> Result<(), ModifierError> {
-    if model.sh_count() == 1 || !rotation.is_finite() {
+    if !rotation.is_finite() || rotation.length_squared() == 0. {
+        return Err(ModifierError::InvalidRotation);
+    }
+    if model.sh_count() == 1 {
         return Ok(());
     }
     let rotation = rotation.normalize();
@@ -194,6 +206,48 @@ pub fn rotate_sh_coefficients(
                     coefficients[(*start + target) * 3 + channel] = (0..*width)
                         .map(|column| source[column][channel] * matrix[target][column] as f32)
                         .sum();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply an orthogonal world transform to SH coefficients. Reflections are
+/// represented as inversion followed by a proper rotation. Inversion changes
+/// the sign of the odd spherical-harmonic bands, which preserves the handedness
+/// of the nearest orthogonal factor without introducing an arbitrary half-turn.
+fn rotate_sh_coefficients_matrix(
+    model: &mut pensieve_engine::PackedGaussians,
+    matrix: DMat3,
+) -> Result<(), ModifierError> {
+    if !matrix.is_finite() || matrix.determinant().abs() <= f64::EPSILON {
+        return Err(ModifierError::InvalidRotationMatrix);
+    }
+    let reflected = matrix.determinant() < 0.;
+    let proper = if reflected { -matrix } else { matrix };
+    let rotation = DQuat::from_mat3(&proper);
+    if !rotation.is_finite() || rotation.length_squared() == 0. {
+        return Err(ModifierError::InvalidRotation);
+    }
+    rotate_sh_coefficients(model, rotation.normalize())?;
+    if reflected {
+        let k = model.sh_count();
+        let len = model.len();
+        let sh = model.sh_mut();
+        for degree in [1, 3] {
+            let start = degree * degree;
+            if start >= k {
+                continue;
+            }
+            let width = (2 * degree + 1).min(k - start);
+            for row in 0..len {
+                let coefficients = &mut sh[row * k * 3..(row + 1) * k * 3];
+                for coefficient in start..start + width {
+                    for channel in 0..3 {
+                        coefficients[coefficient * 3 + channel] =
+                            -coefficients[coefficient * 3 + channel];
+                    }
                 }
             }
         }
@@ -366,8 +420,12 @@ fn valid_logs(logs: DVec3) -> bool {
 
 /// One-sided Jacobi SVD. Work on the factor to avoid squaring its condition
 /// number. Use relative column correlation even for very small singular values.
-fn principal_axes(f: DMat3) -> Result<(DMat3, DVec3), ModifierError> {
+fn svd(f: DMat3) -> Result<(DMat3, DVec3, DMat3), ModifierError> {
+    if !f.is_finite() {
+        return Err(ModifierError::DecompositionFailed);
+    }
     let mut cols = [f.x_axis, f.y_axis, f.z_axis];
+    let mut right = [DVec3::X, DVec3::Y, DVec3::Z];
     for _ in 0..24 {
         let mut converged = true;
         for (i, j) in [(0, 1), (0, 2), (1, 2)] {
@@ -378,26 +436,59 @@ fn principal_axes(f: DMat3) -> Result<(DMat3, DVec3), ModifierError> {
             }
             converged = false;
             let tau = (bb - aa) / (2. * ab);
-            let tangent = tau.signum() / (tau.abs() + tau.hypot(1.));
+            let tangent = if tau >= 0. {
+                1. / (tau + tau.hypot(1.))
+            } else {
+                -1. / (-tau + tau.hypot(1.))
+            };
             let cosine = 1. / tangent.hypot(1.);
             cols[i] = (a - b * tangent) * cosine;
             cols[j] = (b + a * tangent) * cosine;
+            let (a, b) = (right[i], right[j]);
+            right[i] = (a - b * tangent) * cosine;
+            right[j] = (b + a * tangent) * cosine;
         }
         if converged {
-            // Stable descending order, fixed sweep order for equal radii. Flip
-            // the last axis after odd permutations to keep the frame proper.
-            cols.sort_by(|a, b| b.length_squared().total_cmp(&a.length_squared()));
-            let radii = DVec3::from_array(cols.map(DVec3::length));
+            // Stable descending order, fixed sweep order for equal radii.
+            let mut columns = (0..3)
+                .map(|index| (cols[index], right[index]))
+                .collect::<Vec<_>>();
+            columns.sort_by(|(a, _), (b, _)| b.length_squared().total_cmp(&a.length_squared()));
+            let radii = DVec3::new(
+                columns[0].0.length(),
+                columns[1].0.length(),
+                columns[2].0.length(),
+            );
             if radii.min_element() <= 0. || !radii.is_finite() {
                 break;
             }
-            let [x, y, z] = cols.map(DVec3::normalize);
-            let mut axes = DMat3::from_cols(x, y, z);
-            if axes.determinant() < 0. {
-                axes.z_axis = -z;
-            }
-            return Ok((axes, radii));
+            let axes = DMat3::from_cols(
+                columns[0].0.normalize(),
+                columns[1].0.normalize(),
+                columns[2].0.normalize(),
+            );
+            let right = DMat3::from_cols(columns[0].1, columns[1].1, columns[2].1);
+            return Ok((axes, radii, right));
         }
     }
     Err(ModifierError::DecompositionFailed)
+}
+
+fn principal_axes(f: DMat3) -> Result<(DMat3, DVec3), ModifierError> {
+    let (mut axes, radii, _) = svd(f)?;
+    // The covariance frame is sign-ambiguous. Keep a proper quaternion in the
+    // packed row while preserving the same covariance and ordered radii.
+    if axes.determinant() < 0. {
+        axes.z_axis = -axes.z_axis;
+    }
+    Ok((axes, radii))
+}
+
+fn nearest_orthogonal(f: DMat3) -> Result<DMat3, ModifierError> {
+    let (left, _, right) = svd(f)?;
+    let matrix = left * right.transpose();
+    if !matrix.is_finite() {
+        return Err(ModifierError::DecompositionFailed);
+    }
+    Ok(matrix)
 }
