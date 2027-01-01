@@ -610,6 +610,11 @@ entries![
         "Exports the asset in its own frame. Choose a new name to preserve existing files."
     ),
     ("export.busy", "导出中 {percent}%", "Exporting {percent}%"),
+    (
+        "export.busy_hint",
+        "当前导出正在进行，请等待完成后再开始新的导出。",
+        "An export is already running. Wait for it to finish before starting another."
+    ),
     ("export.encoding", "正在编码", "Encoding"),
     ("export.writing", "正在写入", "Writing"),
     ("export.publishing", "正在发布", "Publishing"),

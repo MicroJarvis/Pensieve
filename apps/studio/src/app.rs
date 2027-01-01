@@ -2315,6 +2315,7 @@ impl Studio {
                 }
             });
                 let read_only = self.scene_read_only();
+                let export_active = self.export_active();
                 let actions = pensieve_ui::scene::scene_panels_with_state(
                     ui,
                     &mut self.viewer,
@@ -2323,6 +2324,7 @@ impl Studio {
                         collapsed: &self.shell.collapsed_groups,
                         rect: &mut self.shell.scene_rect,
                         rename: &mut self.shell.rename,
+                        export_active,
                     },
                     self.targets.selected(),
                     self.targets.active(),
@@ -2753,6 +2755,10 @@ impl Studio {
                 }
                 SceneAction::RenameCancel(_) => self.shell.cancel_rename(),
                 SceneAction::Menu(menu) => {
+                    if menu == MenuAction::ExportSelected && self.export_active() {
+                        self.notice = Some(self.tr("export.busy_hint").into());
+                        continue;
+                    }
                     if !menu_enabled(
                         menu,
                         read_only,

@@ -70,6 +70,66 @@ fn ply_format(up_axis: UpAxis) -> Format {
     })
 }
 
+fn normalized(direction: [f32; 3]) -> [f32; 3] {
+    let length = direction
+        .into_iter()
+        .map(|value| value * value)
+        .sum::<f32>()
+        .sqrt();
+    direction.map(|value| value / length)
+}
+
+fn sh_basis(direction: [f32; 3]) -> [f32; 25] {
+    let [x, y, z] = direction;
+    let z2 = z * z;
+    let fc1 = x * x - y * y;
+    let fs1 = 2. * x * y;
+    let fc2 = x * fc1 - y * fs1;
+    let fs2 = x * fs1 + y * fc1;
+    let fc3 = x * fc2 - y * fs2;
+    let fs3 = x * fs2 + y * fc2;
+    let p6 = 0.946_174_7 * z2 - 0.315_391_57;
+    let p12 = z * (1.865_881_7 * z2 - 1.119_529);
+    [
+        0.282_094_8,
+        -0.488_602_5 * y,
+        0.488_602_5 * z,
+        -0.488_602_5 * x,
+        0.546_274_24 * fs1,
+        -1.092_548_5 * z * y,
+        p6,
+        -1.092_548_5 * z * x,
+        0.546_274_24 * fc1,
+        -0.590_043_6 * fs2,
+        1.445_305_7 * z * fs1,
+        (-2.285_229 * z2 + 0.457_045_8) * y,
+        p12,
+        (-2.285_229 * z2 + 0.457_045_8) * x,
+        1.445_305_7 * z * fc1,
+        -0.590_043_6 * fc2,
+        0.625_835_8 * fs3,
+        -1.770_130_8 * z * fs2,
+        (3.311_611_4 * z2 - 0.473_087_35) * fs1,
+        z * (-4.683_326 * z2 + 2.007_139_6) * y,
+        1.984_313_5 * z * p12 - 1.006_230_6 * p6,
+        z * (-4.683_326 * z2 + 2.007_139_6) * x,
+        (3.311_611_4 * z2 - 0.473_087_35) * fc1,
+        -1.770_130_8 * z * fc2,
+        0.625_835_8 * fc3,
+    ]
+}
+
+fn sh_color(sh: &[f32], direction: [f32; 3]) -> [f32; 3] {
+    let basis = sh_basis(direction);
+    std::array::from_fn(|channel| {
+        basis
+            .into_iter()
+            .enumerate()
+            .map(|(coefficient, value)| value * sh[coefficient * 3 + channel])
+            .sum()
+    })
+}
+
 #[test]
 fn binary_ply_known_frames_and_frozen_revision() {
     let root = tempfile::tempdir().unwrap();
@@ -96,7 +156,11 @@ fn binary_ply_known_frames_and_frozen_revision() {
         assert_eq!(p.position, &xyz);
         assert_eq!(p.rotation_wxyz, &q);
         assert_eq!(*p.log_scale, [-1., -2., -3.].map(|s| s + 2.5f32.ln()));
-        assert_eq!(decoded.sh(), original.sh());
+        if axis == UpAxis::NegY {
+            assert_eq!(decoded.sh(), original.sh());
+        } else {
+            assert!(decoded.sh().iter().all(|value| value.is_finite()));
+        }
         assert_eq!(decoded.opacity_logits(), original.opacity_logits());
         assert_eq!(asset.parameters().transforms(), original.transforms());
         assert_eq!(asset.version(), version);
@@ -124,6 +188,76 @@ fn binary_ply_known_frames_and_frozen_revision() {
         2.5
     );
     clean(root.path());
+}
+
+#[test]
+fn binary_ply_rotates_world_sh1_to_sh4_without_changing_color() {
+    let root = tempfile::tempdir().unwrap();
+    let mut asset = AssetPoints::trained(AssetId(43), model(1, 25), 38).unwrap();
+    let version = asset.version();
+    let mut parameters = asset.parameters().clone();
+    parameters.transforms_mut()[3..7].copy_from_slice(&[2., -1., 0.5, 0.25]);
+    asset.replace_parameters(version, parameters).unwrap();
+    let source_sh = asset.parameters().sh().to_vec();
+    let source_quaternion = [2., -1., 0.5, 0.25];
+    let norm = source_quaternion
+        .into_iter()
+        .map(|value| value * value)
+        .sum::<f32>()
+        .sqrt();
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    let source_direction = normalized([0.31, -0.44, 0.843]);
+    for (axis, expected_position, expected_quaternion) in [
+        (
+            UpAxis::NegY,
+            [2.5, -5., 7.5],
+            [2. / norm, -1. / norm, 0.5 / norm, 0.25 / norm],
+        ),
+        (
+            UpAxis::Y,
+            [2.5, 5., -7.5],
+            [1. / norm, 2. / norm, -0.25 / norm, 0.5 / norm],
+        ),
+        (
+            UpAxis::Z,
+            [2.5, 7.5, 5.],
+            [h / norm, h * -3. / norm, h * 0.75 / norm, h * -0.25 / norm],
+        ),
+    ] {
+        let path = root.path().join(format!("sh-{}.ply", axis.label()));
+        wait(&Export::start(source(&asset), ply_format(axis), path.clone()).unwrap()).unwrap();
+        let decoded = ply::read(&fs::read(&path).unwrap(), &BrushPly).unwrap();
+        let point = decoded.point(0).unwrap();
+        assert_eq!(point.position, &expected_position);
+        for (actual, expected) in point.rotation_wxyz.iter().zip(expected_quaternion) {
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "{axis:?} quaternion {actual} {expected}"
+            );
+        }
+        for direction in [
+            source_direction,
+            normalized([-0.27, 0.59, 0.76]),
+            normalized([0.88, 0.17, -0.44]),
+        ] {
+            let source_color = sh_color(&source_sh, direction);
+            let target_direction = match axis {
+                UpAxis::NegY => direction,
+                UpAxis::Y => [direction[0], -direction[1], -direction[2]],
+                UpAxis::Z => [direction[0], direction[2], -direction[1]],
+                _ => unreachable!(),
+            };
+            let target_color = sh_color(decoded.sh(), target_direction);
+            for (actual, expected) in target_color.into_iter().zip(source_color) {
+                assert!(
+                    (actual - expected).abs() < 1e-5,
+                    "{axis:?} color {actual} {expected}"
+                );
+            }
+        }
+        assert!(decoded.sh().iter().all(|value| value.is_finite()));
+        clean(root.path());
+    }
 }
 
 #[test]

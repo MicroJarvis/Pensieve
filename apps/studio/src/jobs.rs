@@ -40,7 +40,12 @@ impl Tasks {
     }
 
     pub(super) fn badge(&mut self, ui: &mut Ui, chrome: &mut Chrome, loaded: bool) {
-        if self.panel.badge(ui, &self.queue) {
+        let (active, failed) = self.queue.counts();
+        let (export_active, export_failed) = self.exports.queue.counts();
+        if self
+            .panel
+            .badge_counts(ui, active + export_active, failed + export_failed)
+        {
             if loaded {
                 if !chrome.layout.tray.open || chrome.layout.tray.tab != Drawer::Tasks {
                     chrome.toggle_drawer(Drawer::Tasks);
@@ -275,9 +280,13 @@ impl Exports {
                                 );
                                 let enabled = matches!(p.stage, Stage::Encoding | Stage::Writing)
                                     && p.result.is_none();
-                                cancel = ui
-                                    .add_enabled(enabled, egui::Button::new(tr("export.cancel")))
-                                    .clicked();
+                                let mut response =
+                                    ui.add_enabled(enabled, egui::Button::new(tr("export.cancel")));
+                                if !enabled {
+                                    response =
+                                        response.on_disabled_hover_text(tr("export.busy_hint"));
+                                }
+                                cancel = response.clicked();
                             }
                         }
                         ui.add(egui::Label::new(&row.draft.path).truncate())

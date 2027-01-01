@@ -247,6 +247,126 @@ fn metadata(
     Ok(bytes)
 }
 
+// Real Brush SH basis blocks for Rx(-pi/2), ordered by the same coefficient
+// layout as Brush's projection kernel. Each block is orthogonal within its
+// band, so all view-dependent coefficients remain present and finite.
+const SH_Z_ROTATION_L1: [[f32; 3]; 3] = [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+const SH_Z_ROTATION_L2: [[f32; 5]; 5] = [
+    [0.0, 0.0, 0.0, 1.0, 0.0],
+    [0.0, -1.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, -0.5, 0.0, -0.866_025_4],
+    [-1.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, -0.866_025_4, 0.0, 0.5],
+];
+const SH_Z_ROTATION_L3: [[f32; 7]; 7] = [
+    [0.0, 0.0, 0.0, -0.790_569_4, 0.0, 0.612_372_46, 0.0],
+    [0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, -0.612_372_46, 0.0, -0.790_569_4, 0.0],
+    [0.790_569_4, 0.0, 0.612_372_46, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, -0.25, 0.0, -0.968_245_86],
+    [-0.612_372_46, 0.0, 0.790_569_4, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, -0.968_245_86, 0.0, 0.25],
+];
+const SH_Z_ROTATION_L4: [[f32; 9]; 9] = [
+    [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -0.935_414_3,
+        0.0,
+        0.353_553_38,
+        0.0,
+    ],
+    [0.0, -0.75, 0.0, 0.661_437_8, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -0.353_553_38,
+        0.0,
+        -0.935_414_3,
+        0.0,
+    ],
+    [0.0, 0.661_437_8, 0.0, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.375, 0.0, 0.559_017, 0.0, 0.739_509_94],
+    [0.935_414_3, 0.0, 0.353_553_38, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0, 0.559_017, 0.0, 0.5, 0.0, -0.661_437_8],
+    [
+        -0.353_553_38,
+        0.0,
+        0.935_414_3,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ],
+    [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.739_509_94,
+        0.0,
+        -0.661_437_8,
+        0.0,
+        0.125,
+    ],
+];
+
+fn apply_sh_band<const N: usize>(
+    source: &[[f32; 3]],
+    target: &mut [[f32; 3]; 25],
+    start: usize,
+    matrix: &[[f32; N]; N],
+) {
+    for column in 0..N {
+        for channel in 0..3 {
+            target[start + column][channel] = (0..N)
+                .map(|row| source[start + row][channel] * matrix[row][column])
+                .sum();
+        }
+    }
+}
+
+fn rotate_sh(source: &[[f32; 3]], axis: UpAxis) -> [[f32; 3]; 25] {
+    let mut target = [[0.0; 3]; 25];
+    target[..source.len()].copy_from_slice(source);
+    match axis {
+        UpAxis::NegY => {}
+        UpAxis::Y => {
+            const SIGNS: [f32; 25] = [
+                1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0,
+                1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, -1.0, 1.0,
+            ];
+            for (index, sign) in SIGNS.into_iter().enumerate().take(source.len()) {
+                target[index] = source[index].map(|value| value * sign);
+            }
+        }
+        UpAxis::Z => {
+            if source.len() >= 4 {
+                apply_sh_band(source, &mut target, 1, &SH_Z_ROTATION_L1);
+            }
+            if source.len() >= 9 {
+                apply_sh_band(source, &mut target, 4, &SH_Z_ROTATION_L2);
+            }
+            if source.len() >= 16 {
+                apply_sh_band(source, &mut target, 9, &SH_Z_ROTATION_L3);
+            }
+            if source.len() >= 25 {
+                apply_sh_band(source, &mut target, 16, &SH_Z_ROTATION_L4);
+            }
+        }
+        _ => {}
+    }
+    target
+}
+
 /// Studio converts from the right-handed camera frame (up = -Y). Keep X
 /// fixed and rotate both the centre and the Gaussian frame about X. The
 /// caller owns staging and publication. Memory is bounded to one batch.
@@ -302,6 +422,15 @@ element vertex {}
     let mut batch = Vec::with_capacity(65536);
     for i in 0..model.len() {
         let point = model.point(i).unwrap();
+        if point
+            .sh
+            .iter()
+            .flat_map(|coefficient| coefficient.iter())
+            .any(|value| !value.is_finite())
+        {
+            return Err(PlyExportError::InvalidParameters);
+        }
+        let sh = rotate_sh(point.sh, options.up_axis);
         let [x, y, z] = *point.position;
         let (y, z) = match options.up_axis {
             UpAxis::Y => (-y, -z),
@@ -328,8 +457,8 @@ element vertex {}
             (c * b - s * d) / norm,
             (s * b + c * d) / norm,
         ];
-        let rest = (0..3).flat_map(|channel| point.sh[1..].iter().map(move |rgb| rgb[channel]));
-        for value in fields.into_iter().chain(point.sh[0]).chain(rest) {
+        let rest = (0..3).flat_map(|channel| sh[1..k].iter().map(move |rgb| rgb[channel]));
+        for value in fields.into_iter().chain(sh[0]).chain(rest) {
             if !value.is_finite() {
                 return Err(PlyExportError::InvalidParameters);
             }

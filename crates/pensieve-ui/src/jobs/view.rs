@@ -33,6 +33,12 @@ impl Panel {
     /// The caller owns the actual shell drawer, including focus restoration.
     pub fn badge(&mut self, ui: &mut Ui, jobs: &Jobs) -> bool {
         let (active, failed) = jobs.counts();
+        self.badge_counts(ui, active, failed)
+    }
+
+    /// Render one badge from multiple producer queues while keeping the
+    /// failed-record log behavior owned by the shared panel.
+    pub fn badge_counts(&mut self, ui: &mut Ui, active: usize, failed: usize) -> bool {
         let mut clicked = false;
         if active > 0 {
             clicked |= ui

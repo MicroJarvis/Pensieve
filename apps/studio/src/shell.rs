@@ -578,6 +578,7 @@ impl Studio {
             Import if self.document.mounted.as_ref().is_some_and(|m| m.external) => {
                 Some("project.loaded")
             }
+            Export if self.export_active() => Some("export.busy_hint"),
             Export if self.export_sources().scene.points == 0 => Some("export.load_first"),
             LegacyExport if self.viewer.preview().is_none() && self.result.is_none() => {
                 Some("state.empty_scene")
@@ -1315,6 +1316,7 @@ impl Studio {
                     }
                     // A suspended inline editor must not reclaim keyboard
                     // focus from the wizard or commit on the next blur.
+                    let export_active = self.export_active();
                     let mut inactive = None;
                     let rename = if self.export.is_some() {
                         &mut inactive
@@ -1326,6 +1328,7 @@ impl Studio {
                         &mut self.viewer,
                         self.targets.selected(),
                         read_only,
+                        export_active,
                         language,
                         &visible_filter,
                         &self.shell.collapsed_groups,
@@ -1675,9 +1678,11 @@ impl Studio {
                         let ready = !self.export_active();
                         let ply = ui
                             .add_enabled(ready, Button::new(self.tr("menu.export_ply")))
+                            .on_disabled_hover_text(self.tr("export.busy_hint"))
                             .clicked();
                         if ui
                             .add_enabled(ready, Button::new(self.tr("menu.export_sog")))
+                            .on_disabled_hover_text(self.tr("export.busy_hint"))
                             .clicked()
                             || ply
                         {

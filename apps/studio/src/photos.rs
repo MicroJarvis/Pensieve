@@ -582,6 +582,7 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
                 !studio.export_active(),
                 egui::Button::new(studio.tr("menu.export_ply")),
             )
+            .on_disabled_hover_text(studio.tr("export.busy_hint"))
             .clicked()
         {
             studio.direct_export(version, true, ui.ctx());
@@ -594,6 +595,7 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
                 !studio.export_active(),
                 egui::Button::new(studio.tr("menu.export_sog")),
             )
+            .on_disabled_hover_text(studio.tr("export.busy_hint"))
             .clicked()
         {
             studio.direct_export(version, false, ui.ctx());
