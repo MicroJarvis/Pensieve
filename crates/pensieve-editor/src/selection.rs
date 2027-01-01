@@ -21,7 +21,7 @@ pub use pensieve_viewport::picking::{
     PickPoint, PickSelection, PickingMode, VISIBLE_CONTRIBUTION_THRESHOLD, select,
 };
 use pensieve_viewport::{
-    Frustum, NativeImage,
+    Frustum, NativeImage, OrthographicProjection,
     picking::{PickInstance, PickQuery},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -546,6 +546,21 @@ impl SelectionSet {
         instances: &[(&LockedInstance<'_>, InstanceState)],
         overlay: bool,
     ) -> Result<wgpu::CommandBuffer, Failure> {
+        self.render_with_projection(gpu, image, camera, None, instances, overlay)
+    }
+
+    /// Orthographic-aware variant used by the Studio point viewport. The
+    /// compatibility render entry point remains perspective-defaulted for
+    /// existing checkpoint and Metal callers.
+    pub fn render_with_projection(
+        &self,
+        gpu: &Gpu,
+        image: &NativeImage,
+        camera: Camera,
+        orthographic: Option<OrthographicProjection>,
+        instances: &[(&LockedInstance<'_>, InstanceState)],
+        overlay: bool,
+    ) -> Result<wgpu::CommandBuffer, Failure> {
         let size = image.view().texture().size();
         if camera.intrinsics.size().to_array() != [size.width, size.height] {
             return Err("selection camera extent mismatch".into());
@@ -572,7 +587,10 @@ impl SelectionSet {
                     );
                     if points.masks().get(Mask::Visibility, row) == Ok(true)
                         && source.evaluated().is_none_or(|scene| scene.is_visible(row))
-                        && let Ok(p) = Frustum(camera).project(world)
+                        && let Ok(p) = orthographic.map_or_else(
+                            || Frustum(camera).project(world),
+                            |projection| projection.project_unbounded(world),
+                        )
                     {
                         return p.ndc.truncate().as_vec2().to_array();
                     }

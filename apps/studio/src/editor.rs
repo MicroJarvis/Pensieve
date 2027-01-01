@@ -295,7 +295,7 @@ impl Desktop {
         let busy = self.poll().unwrap_or_else(|error| {
             self.replay_queue.clear();
             self.message = error;
-            self.failed = true;
+            self.failed = self.connection.stopped();
             false
         });
         if busy {
@@ -303,12 +303,15 @@ impl Desktop {
                 .pending_since
                 .map(|start| start.elapsed())
                 .unwrap_or_default();
-            ui.heading(if elapsed >= Duration::from_millis(100) {
-                pensieve_ui::i18n::text("editor.waiting_gpu", self.language).unwrap()
-            } else {
-                pensieve_ui::i18n::text("editor.working", self.language).unwrap()
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(if elapsed >= Duration::from_millis(100) {
+                    pensieve_ui::i18n::text("editor.waiting_gpu", self.language).unwrap()
+                } else {
+                    pensieve_ui::i18n::text("editor.working", self.language).unwrap()
+                });
+                ui.weak(pensieve_ui::i18n::text("editor.worker", self.language).unwrap());
             });
-            ui.label(pensieve_ui::i18n::text("editor.worker", self.language).unwrap());
             ui.ctx().request_repaint_after(Duration::from_millis(16));
             return;
         }

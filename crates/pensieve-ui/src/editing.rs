@@ -611,42 +611,80 @@ impl Panel {
         let locked = state["phase"] == "Locked";
         let paused = state["phase"] == "Paused";
         let status = if state["completed"] == true {
-            "Completed"
+            i18n::text("edit.completed", self.language).unwrap()
         } else {
-            state["training"].as_str().unwrap_or("Unavailable")
+            state["training"]
+                .as_str()
+                .unwrap_or_else(|| i18n::text("edit.unavailable", self.language).unwrap())
         };
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!(
-                "Run {} · step {} · {status}",
-                state["run"], state["step"]
-            ));
+            ui.strong(
+                i18n::format(
+                    "edit.run_step",
+                    self.language,
+                    &[
+                        ("run", &state["run"].to_string()),
+                        ("step", &state["step"].to_string()),
+                        ("status", status),
+                    ],
+                )
+                .unwrap(),
+            );
             if locked {
-                ui.label(format!(
-                    "Edit locked #{} · snapshot {}",
-                    state["epoch"],
-                    &state["snapshot"]["parameters"].as_str().unwrap()[..12]
-                ));
+                ui.label(
+                    i18n::format(
+                        "edit.locked_snapshot",
+                        self.language,
+                        &[
+                            ("epoch", &state["epoch"].to_string()),
+                            (
+                                "snapshot",
+                                &state["snapshot"]["parameters"].as_str().unwrap()[..12],
+                            ),
+                        ],
+                    )
+                    .unwrap(),
+                );
             } else if paused {
-                ui.label("Read-only · lock snapshot to edit");
-                if ui.button("Lock snapshot").clicked() {
+                ui.label(i18n::text("edit.readonly_lock", self.language).unwrap());
+                if ui
+                    .button(i18n::text("edit.lock_snapshot", self.language).unwrap())
+                    .clicked()
+                {
                     action = Some(Action::Lock);
                 }
             } else {
-                ui.label("Read-only · pause training before editing");
-                if ui.button("Pause").clicked() {
+                ui.label(i18n::text("edit.readonly_pause", self.language).unwrap());
+                if ui
+                    .button(i18n::text("edit.pause", self.language).unwrap())
+                    .clicked()
+                {
                     action = Some(Action::Pause);
                 }
             }
-            if (locked || paused && state["completed"] != true) && ui.button("Return").clicked() {
+            if (locked || paused && state["completed"] != true)
+                && ui
+                    .button(i18n::text("edit.return", self.language).unwrap())
+                    .clicked()
+            {
                 action = Some(Action::Return);
             }
         });
-        ui.label(format!(
-            "Instance {} · {} selected · version {}",
-            state["instance"],
-            state["selected"].as_array().unwrap().len(),
-            state["version"]
-        ));
+        ui.label(
+            i18n::format(
+                "edit.instance_summary",
+                self.language,
+                &[
+                    ("instance", &state["instance"].to_string()),
+                    (
+                        "selected",
+                        &state["selected"].as_array().unwrap().len().to_string(),
+                    ),
+                    ("version", &state["version"].to_string()),
+                ],
+            )
+            .unwrap(),
+        );
         if let Some(history) = state.get("history") {
             ui.collapsing(
                 i18n::format(
@@ -745,14 +783,31 @@ impl Panel {
                         ui.push_id((state["epoch"].as_u64(), locked), |ui| {
                             let controls = ui.add_enabled_ui(locked, |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Undo").clicked() {
+                                    if ui
+                                        .button(i18n::text("edit.undo", self.language).unwrap())
+                                        .clicked()
+                                    {
                                         action = Some(Action::Undo);
                                     }
-                                    if ui.button("Redo").clicked() {
+                                    if ui
+                                        .button(i18n::text("edit.redo", self.language).unwrap())
+                                        .clicked()
+                                    {
                                         action = Some(Action::Redo);
                                     }
-                                    integer(ui, "Version ", &mut self.version, 0);
-                                    if ui.button("Seek").clicked() {
+                                    integer(
+                                        ui,
+                                        &format!(
+                                            "{} ",
+                                            i18n::text("edit.version", self.language).unwrap()
+                                        ),
+                                        &mut self.version,
+                                        0,
+                                    );
+                                    if ui
+                                        .button(i18n::text("edit.seek", self.language).unwrap())
+                                        .clicked()
+                                    {
                                         action = Some(Action::Seek {
                                             version: self.version,
                                         });
@@ -764,7 +819,7 @@ impl Panel {
                             });
                             if !locked {
                                 controls.response.on_disabled_hover_text(
-                                    "Pause and lock a Metal snapshot before editing or jumping.",
+                                    i18n::text("edit.edit_guard", self.language).unwrap(),
                                 );
                             }
                         });

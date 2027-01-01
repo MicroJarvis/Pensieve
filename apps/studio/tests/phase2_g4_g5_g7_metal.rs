@@ -46,6 +46,10 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
     let error = desktop.submit(Action::Seek { version: 99 }).unwrap_err();
     assert!(error.contains("unknown") || error.contains("version"));
     assert_eq!(desktop.state(), &before);
+    assert!(
+        !desktop.failed(),
+        "ordinary command errors must not mark startup failed"
+    );
 
     desktop
         .submit(Action::Add {
@@ -65,6 +69,10 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
     assert_eq!(desktop.state()["history"]["branch"]["redo"], 1);
     drop(desktop);
     let script = Script::parse(SCRIPT).unwrap();
+    assert!(
+        script.commands.len() >= 9,
+        "nine-tool replay must stay covered"
+    );
     let report = pensieve_editor::workspace::replay(&gpu, &brush, root.path(), &script).unwrap();
     assert_eq!(report["status"], "ok");
     assert_eq!(
@@ -77,18 +85,23 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
             && step["visible"].is_array()
     }));
     let source = PackedGaussians::from_parts(
+        3,
         1,
-        1,
-        vec![0., 0., 2., 1., 0., 0., 0., -2., -2., -2.],
+        vec![
+            -0.5, 0., 2., 1., 0., 0., 0., -2., -2., -2., 0., 0., 2., 1., 0., 0., 0., -2., -2., -2.,
+            0.5, 0., 2., 1., 0., 0., 0., -2., -2., -2.,
+        ],
+        vec![1., 0., 0., 0., 1., 0., 0., 0., 1.],
         vec![0., 0., 0.],
-        vec![0.],
     )
     .unwrap();
-    let mut masks = EditMasks::new(1).unwrap();
-    masks
-        .set(pensieve_scene::Mask::Visibility, 0, true)
-        .unwrap();
-    let mut upload = brush.assets(&gpu).begin(AssetId(901), 1, 1, 1).unwrap();
+    let mut masks = EditMasks::new(3).unwrap();
+    for row in 0..3 {
+        masks
+            .set(pensieve_scene::Mask::Visibility, row, true)
+            .unwrap();
+    }
+    let mut upload = brush.assets(&gpu).begin(AssetId(901), 3, 1, 3).unwrap();
     upload.write(&source, || {}).unwrap();
     let version = upload.finish_with_masks(masks).unwrap().publish().unwrap();
     assert_eq!(version.asset, AssetId(901));
@@ -97,7 +110,7 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
         .get(AssetId(901))
         .unwrap()
         .points()
-        .point_at(version, 0)
+        .point_at(version, 1)
         .unwrap()
         .id;
     let camera = Camera {
@@ -110,14 +123,26 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
         )
         .unwrap(),
     };
+    let selected_request = ModelRequest::from_camera(AssetId(901), camera)
+        .with_instance_node(SceneNodeId(0))
+        .with_selected_ids(SceneNodeId(0), [selected_id].into_iter().collect());
+    assert!(
+        !selected_request
+            .clone()
+            .with_center_overlay(false, 0.0)
+            .draw_centers()
+    );
+    assert!(
+        selected_request
+            .clone()
+            .with_center_overlay(false, 1.0)
+            .draw_centers()
+    );
     let render = |alpha: f32| {
         brush
             .export_rgb(
                 &gpu,
-                ModelRequest::from_camera(AssetId(901), camera)
-                    .with_instance_node(SceneNodeId(0))
-                    .with_selected_ids(SceneNodeId(0), [selected_id].into_iter().collect())
-                    .with_center_overlay(true, alpha),
+                selected_request.clone().with_center_overlay(true, alpha),
             )
             .unwrap()
     };
@@ -134,6 +159,14 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
     assert_eq!(hidden.len(), alpha100.len());
     assert_eq!(hidden, plain, "alpha zero must hide the center pass");
     assert!(hidden != alpha20 || hidden != alpha60 || hidden != alpha100);
+    assert!(
+        alpha20.iter().map(|v| u64::from(*v)).sum::<u64>()
+            < alpha60.iter().map(|v| u64::from(*v)).sum::<u64>()
+    );
+    assert!(
+        alpha60.iter().map(|v| u64::from(*v)).sum::<u64>()
+            < alpha100.iter().map(|v| u64::from(*v)).sum::<u64>()
+    );
     let golden = alpha100
         .as_chunks::<3>()
         .0
@@ -143,8 +176,52 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
         })
         .count();
     assert!(golden > 0, "real center pass produced no warm-gold pixels");
+    let colors = alpha100
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .fold([0usize; 3], |mut counts, pixel| {
+            let spread = u8::max(pixel[0], u8::max(pixel[1], pixel[2]))
+                .saturating_sub(u8::min(pixel[0], u8::min(pixel[1], pixel[2])));
+            if spread > 12 {
+                let channel = pixel
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, value)| **value)
+                    .map(|(index, _)| index)
+                    .unwrap_or(0);
+                counts[channel] += 1;
+            }
+            counts
+        });
+    assert!(
+        colors.iter().all(|count| *count > 0),
+        "multi-point colors collapsed: {colors:?}"
+    );
+    let m_off = brush
+        .export_rgb(
+            &gpu,
+            selected_request.clone().with_center_overlay(false, 1.0),
+        )
+        .unwrap();
+    assert_ne!(
+        m_off, plain,
+        "selected center must remain visible with M disabled"
+    );
+    let m_off_golden = m_off
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|pixel| {
+            pixel[0] > pixel[1] && pixel[1] > pixel[2] && pixel[0].saturating_sub(pixel[2]) > 30
+        })
+        .count();
+    assert!(
+        m_off_golden > 0,
+        "M-disabled selected point lost warm-gold marker"
+    );
     println!(
-        "CENTERS_METAL alpha0={} alpha20={} alpha60={} alpha100={} golden={golden}",
+        "CENTERS_METAL alpha0={} alpha20={} alpha60={} alpha100={} golden={golden} colors={colors:?}",
         hidden.iter().map(|v| u64::from(*v)).sum::<u64>(),
         alpha20.iter().map(|v| u64::from(*v)).sum::<u64>(),
         alpha60.iter().map(|v| u64::from(*v)).sum::<u64>(),

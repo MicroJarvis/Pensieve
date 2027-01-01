@@ -473,6 +473,28 @@ impl ModelRequest {
         self.center_overlay
     }
 
+    /// Draw the center pass when it is enabled globally or when a selected
+    /// point needs the warm-gold marker to remain visible with M disabled.
+    /// Zero opacity is an explicit hide state and suppresses both paths.
+    pub fn draw_centers(&self) -> bool {
+        if self.center_opacity <= 0.0 {
+            return false;
+        }
+        let selected = match (self.node, self.scene.as_deref()) {
+            (Some(node), _) => self
+                .selected_ids
+                .get(&node)
+                .is_some_and(|ids| !ids.is_empty()),
+            (None, Some(instances)) => instances.iter().any(|instance| {
+                self.selected_ids
+                    .get(&instance.node)
+                    .is_some_and(|ids| !ids.is_empty())
+            }),
+            (None, None) => false,
+        };
+        self.center_overlay || selected
+    }
+
     pub fn center_opacity(&self) -> f32 {
         self.center_opacity
     }

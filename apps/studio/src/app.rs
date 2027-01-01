@@ -856,6 +856,7 @@ pub(crate) struct Studio {
 struct StudioDocument {
     document: Document,
     history_bytes_cache: usize,
+    history_entry_bytes: std::collections::BTreeMap<usize, usize>,
 }
 
 impl StudioDocument {
@@ -881,10 +882,12 @@ impl StudioDocument {
             .collect::<Result<Vec<_>, _>>()?;
         Document::new(scene, points)
             .map(|document| {
-                let history_bytes_cache = Self::calculate_history_bytes(&document);
+                let (history_bytes_cache, history_entry_bytes) =
+                    Self::calculate_history_bytes(&document);
                 Self {
                     document,
                     history_bytes_cache,
+                    history_entry_bytes,
                 }
             })
             .map_err(|error| error.to_string())
@@ -906,17 +909,28 @@ impl StudioDocument {
         self.history_bytes_cache
     }
 
-    fn calculate_history_bytes(document: &Document) -> usize {
-        document
+    fn calculate_history_bytes(
+        document: &Document,
+    ) -> (usize, std::collections::BTreeMap<usize, usize>) {
+        let entries = document
             .history()
             .entries
             .iter()
-            .map(|entry| serde_json::to_vec(entry).map_or(0, |bytes| bytes.len()))
-            .sum()
+            .enumerate()
+            .map(|(index, entry)| {
+                (
+                    index + 1,
+                    serde_json::to_vec(entry).map_or(0, |bytes| bytes.len()),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        (entries.values().sum(), entries)
     }
 
     fn refresh_history_bytes(&mut self) {
-        self.history_bytes_cache = Self::calculate_history_bytes(&self.document);
+        let (total, entries) = Self::calculate_history_bytes(&self.document);
+        self.history_bytes_cache = total;
+        self.history_entry_bytes = entries;
     }
 }
 
@@ -1053,6 +1067,37 @@ impl Studio {
             .get(&node)
             .map(|selection| selection.selected_ids(node).len())
             .unwrap_or_default()
+    }
+
+    fn selected_ids_for_view(
+        &self,
+    ) -> std::collections::BTreeMap<
+        pensieve_application::viewer::SceneNodeId,
+        std::collections::BTreeSet<pensieve_scene::StablePointId>,
+    > {
+        let mut selected = self
+            .selections
+            .iter()
+            .map(|(&node, selection)| (node, selection.selected_ids(node)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        if let Some(document) = &self.editor_document {
+            for row in self.viewer.rows() {
+                if let Ok(state) = document.document.live().editor(row.id.0) {
+                    selected
+                        .entry(row.id)
+                        .or_default()
+                        .extend(state.selected.iter().copied());
+                }
+            }
+        }
+        selected.retain(|_, ids| !ids.is_empty());
+        selected
+    }
+
+    fn has_selected_points_for_view(&self) -> bool {
+        self.selected_ids_for_view()
+            .values()
+            .any(|ids| !ids.is_empty())
     }
 
     /// Publish the current per-instance evaluation view once per PointVersion.
@@ -3352,23 +3397,25 @@ impl Studio {
                             },
                         )
                         .changed();
-                    let mut center_alpha = self.preferences.overlays.centers_alpha;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut center_alpha, 20..=100).text(
-                                pensieve_ui::i18n::text(
-                                    "overlay.opacity",
-                                    self.preferences.language,
-                                )
-                                .unwrap(),
-                            ),
-                        )
-                        .changed()
-                    {
-                        self.update_overlays(pensieve_ui::hud::Overlays {
-                            centers_alpha: center_alpha,
-                            ..self.preferences.overlays
-                        });
+                    if self.preferences.overlays.centers || self.has_selected_points_for_view() {
+                        let mut center_alpha = self.preferences.overlays.centers_alpha;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut center_alpha, 20..=100).text(
+                                    pensieve_ui::i18n::text(
+                                        "overlay.opacity",
+                                        self.preferences.language,
+                                    )
+                                    .unwrap(),
+                                ),
+                            )
+                            .changed()
+                        {
+                            self.update_overlays(pensieve_ui::hud::Overlays {
+                                centers_alpha: center_alpha,
+                                ..self.preferences.overlays
+                            });
+                        }
                     }
                     let toggle = self.input.is_none()
                         && !ui.ctx().egui_wants_keyboard_input()
@@ -3489,9 +3536,9 @@ impl Studio {
             }
             if !diagnostic {
                 let language = self.preferences.language;
-                let mut center_alpha = self.preferences.overlays.centers_alpha;
-                let changed =
-                    egui::Area::new(egui::Id::new("studio.center-opacity"))
+                if self.preferences.overlays.centers || self.has_selected_points_for_view() {
+                    let mut center_alpha = self.preferences.overlays.centers_alpha;
+                    let changed = egui::Area::new(egui::Id::new("studio.center-opacity"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(rect.left_top() + egui::vec2(12., 12.))
                         .show(ui.ctx(), |ui| {
@@ -3501,11 +3548,12 @@ impl Studio {
                             .changed()
                         })
                         .inner;
-                if changed {
-                    self.update_overlays(pensieve_ui::hud::Overlays {
-                        centers_alpha: center_alpha,
-                        ..self.preferences.overlays
-                    });
+                    if changed {
+                        self.update_overlays(pensieve_ui::hud::Overlays {
+                            centers_alpha: center_alpha,
+                            ..self.preferences.overlays
+                        });
+                    }
                 }
             }
             let nodes = self
@@ -3619,10 +3667,10 @@ impl Studio {
                 request
             };
             let request = self
-                .selections
-                .iter()
-                .fold(request, |request, (node, selection)| {
-                    request.with_selected_ids(*node, selection.selected_ids(*node))
+                .selected_ids_for_view()
+                .into_iter()
+                .fold(request, |request, (node, ids)| {
+                    request.with_selected_ids(node, ids)
                 });
             let request = request.with_center_overlay(
                 self.preferences.overlays.centers,

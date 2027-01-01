@@ -430,6 +430,45 @@ entries![
         "历史为只读，请先锁定快照。",
         "History is read-only until a snapshot is locked."
     ),
+    (
+        "edit.run_step",
+        "运行 {run} · 步骤 {step} · {status}",
+        "Run {run} · step {step} · {status}"
+    ),
+    ("edit.completed", "已完成", "Completed"),
+    ("edit.unavailable", "不可用", "Unavailable"),
+    (
+        "edit.locked_snapshot",
+        "已锁定编辑 #{epoch} · 快照 {snapshot}",
+        "Edit locked #{epoch} · snapshot {snapshot}"
+    ),
+    (
+        "edit.readonly_lock",
+        "只读 · 锁定快照后可编辑",
+        "Read-only · lock a snapshot to edit"
+    ),
+    (
+        "edit.readonly_pause",
+        "只读 · 暂停训练后可编辑",
+        "Read-only · pause training before editing"
+    ),
+    ("edit.lock_snapshot", "锁定快照", "Lock snapshot"),
+    ("edit.pause", "暂停", "Pause"),
+    ("edit.return", "返回", "Return"),
+    (
+        "edit.instance_summary",
+        "实例 {instance} · 已选 {selected} · 版本 {version}",
+        "Instance {instance} · {selected} selected · version {version}"
+    ),
+    ("edit.undo", "撤销", "Undo"),
+    ("edit.redo", "重做", "Redo"),
+    ("edit.version", "版本", "Version"),
+    ("edit.seek", "跳转", "Seek"),
+    (
+        "edit.edit_guard",
+        "暂停并锁定 Metal 快照后才能编辑或跳转。",
+        "Pause and lock a Metal snapshot before editing or jumping."
+    ),
     ("editor.waiting_gpu", "等待 GPU…", "Waiting for GPU…"),
     ("editor.working", "处理中…", "Working…"),
     (

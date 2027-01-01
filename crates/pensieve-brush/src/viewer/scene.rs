@@ -274,7 +274,7 @@ impl BrushViewer {
         }
         if let Some(ortho) = ortho {
             let centers = request
-                .center_overlay()
+                .draw_centers()
                 .then(|| {
                     upload_centers(
                         gpu,
@@ -310,7 +310,7 @@ impl BrushViewer {
             return Err("scene projection exceeds device limits".into());
         }
         let centers = request
-            .center_overlay()
+            .draw_centers()
             .then(|| {
                 upload_centers(
                     gpu,

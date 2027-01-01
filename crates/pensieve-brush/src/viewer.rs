@@ -489,7 +489,7 @@ impl Model {
                 brush_cube::bytemuck::cast_slice(&projected),
             );
             let centers = request
-                .center_overlay()
+                .draw_centers()
                 .then(|| {
                     upload_center_markers(
                         gpu,
@@ -532,35 +532,38 @@ impl Model {
             .map_or(source_all_visible, |evaluated| evaluated.all_visible());
         let z = axial_depth(scene);
         let transforms = parameters.transforms().as_chunks::<10>().0;
-        let mut center_rows = (0..self.n as u32)
-            .filter(|&row| {
-                request.evaluated().map_or_else(
-                    || host.points().masks().get(Mask::Visibility, row as usize) == Ok(true),
-                    |evaluated| evaluated.is_visible(row as usize),
-                ) && scene.clip.ndc_depth(z(&transforms[row as usize])).is_some()
-            })
-            .collect::<Vec<_>>();
-        center_rows.sort_unstable_by(|&a, &b| {
-            draw_order(
-                (z(&transforms[a as usize]), a),
-                (z(&transforms[b as usize]), b),
-            )
-        });
-        let centers = request
-            .center_overlay()
-            .then(|| {
-                upload_center_markers(
-                    gpu,
-                    parameters,
-                    &center_rows,
-                    scene,
-                    None,
-                    &host,
-                    request,
-                    request.center_opacity(),
+        let centers = if request.draw_centers() {
+            let mut rows = (0..self.n as u32)
+                .filter(|&row| {
+                    request.evaluated().map_or_else(
+                        || host.points().masks().get(Mask::Visibility, row as usize) == Ok(true),
+                        |evaluated| evaluated.is_visible(row as usize),
+                    ) && scene.clip.ndc_depth(z(&transforms[row as usize])).is_some()
+                })
+                .collect::<Vec<_>>();
+            rows.sort_unstable_by(|&a, &b| {
+                draw_order(
+                    (z(&transforms[a as usize]), a),
+                    (z(&transforms[b as usize]), b),
                 )
-            })
-            .transpose()?;
+            });
+            (!rows.is_empty())
+                .then(|| {
+                    upload_center_markers(
+                        gpu,
+                        parameters,
+                        &rows,
+                        scene,
+                        None,
+                        &host,
+                        request,
+                        request.center_opacity(),
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
         // project_visible expects pre-culled, depth-ordered indices. Keep the
         // fit order immutable and only stream indices for a moving camera.
         let (indices, visible, charge) = if request.navigation() == Default::default()

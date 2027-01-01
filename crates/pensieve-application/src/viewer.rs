@@ -632,9 +632,19 @@ impl Viewer {
 
     /// Include all effective nodes, even if the active edit target is hidden.
     pub fn scene_request(&self, size: [u32; 2]) -> Option<ModelRequest> {
-        let nodes = self.rows().into_iter().filter_map(|row| {
-            (row.effective && matches!(row.node.kind, NodeKind::Instance(_))).then_some(row.id)
-        });
+        let rows = self.rows();
+        if rows.is_empty() {
+            return None;
+        }
+        let nodes = rows
+            .into_iter()
+            .filter_map(|row| {
+                (row.effective && matches!(row.node.kind, NodeKind::Instance(_))).then_some(row.id)
+            })
+            .collect::<Vec<_>>();
+        if nodes.is_empty() {
+            return None;
+        }
         let mut request = ModelRequest::from_instances(self.project()?, self.preview, nodes, size)?;
         if let Some(scene) = request.instances_mut_for_viewer() {
             for item in scene {

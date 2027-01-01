@@ -1886,14 +1886,20 @@ impl Studio {
                         .as_ref()
                         .map(|document| document.document.history().clone())
                     {
+                        let cached_entry_bytes = self
+                            .editor_document
+                            .as_ref()
+                            .map(|document| document.history_entry_bytes.clone())
+                            .unwrap_or_default();
                         let branch_count = history_snapshot.tips.len();
                         if branch_count > 1 {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(self.tr("dock.history_branch"));
                                 for candidate in 0..branch_count {
                                     let selected = branch == candidate;
-                                    if ui
-                                        .selectable_label(
+                                    let response = ui.add_enabled(
+                                        !self.scene_read_only(),
+                                        Button::selectable(
                                             selected,
                                             i18n::format(
                                                 "dock.history_branch_value",
@@ -1901,10 +1907,9 @@ impl Studio {
                                                 &[("branch", &candidate.to_string())],
                                             )
                                             .unwrap(),
-                                        )
-                                        .clicked()
-                                        && !self.scene_read_only()
-                                    {
+                                        ),
+                                    );
+                                    if response.clicked() && !self.scene_read_only() {
                                         let tip = history_snapshot
                                             .tips
                                             .get(candidate)
@@ -1915,6 +1920,11 @@ impl Studio {
                                         {
                                             self.error = Some(error);
                                         }
+                                    }
+                                    if self.scene_read_only() {
+                                        response.on_disabled_hover_text(
+                                            self.tr("dock.history_read_only"),
+                                        );
                                     }
                                 }
                             });
@@ -1932,10 +1942,13 @@ impl Studio {
                                 .iter()
                                 .enumerate()
                                 .filter(|(index, _)| path.contains(&(index + 1)))
-                                .map(|(index, entry)| {
+                                .map(|(index, _entry)| {
                                     (
                                         index + 1,
-                                        serde_json::to_vec(entry).map_or(0, |bytes| bytes.len()),
+                                        cached_entry_bytes
+                                            .get(&(index + 1))
+                                            .copied()
+                                            .unwrap_or_default(),
                                     )
                                 }),
                         );

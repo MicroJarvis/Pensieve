@@ -798,11 +798,14 @@ impl ClickViewport {
                 };
                 self.selection.sync(gpu, &active)?;
                 if !self.selection.selected(&active)?.is_empty() {
+                    let orthographic = (request.projection() == ProjectionMode::Orthographic)
+                        .then(|| brush.local_pick_projection(&request, camera, active.input()));
                     image.overlay(|target| {
-                        self.selection.render(
+                        self.selection.render_with_projection(
                             gpu,
                             target,
                             camera,
+                            orthographic,
                             &[(&active, request.preview_state())],
                             true,
                         )
