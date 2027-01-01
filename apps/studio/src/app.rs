@@ -1121,6 +1121,40 @@ impl Studio {
 
     #[cfg(test)]
     #[allow(dead_code)]
+    pub(crate) fn test_arm_real_budget_load(&mut self) {
+        self.budget_recovery = None;
+        self.shell.budget_recovery_seen = false;
+        self.pending.clear();
+        self.load = None;
+        self.queued_reimport = None;
+        self.loading_reimport = None;
+        self.shell.budget_request = Some(Budget::Custom(Budget::STARTUP_BYTES));
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_queue_real_budget_load(&mut self, source: PathBuf) {
+        self.pending.push_back(source);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_detach_selected_for_reclaim(&mut self) -> u64 {
+        let node = *self
+            .targets
+            .selected()
+            .iter()
+            .next()
+            .expect("selected node");
+        self.scene_bridge
+            .delete_many(&mut self.viewer, [node])
+            .expect("detach selected node");
+        self.scene_bridge = scene_bridge::SceneBridge::new(&self.viewer);
+        self.viewer.gpu().reclaimable_bytes()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn test_trigger_budget_recovery(&mut self, source: PathBuf, keep_target: bool) {
         self.budget_recovery = None;
         self.shell.budget_recovery_seen = false;

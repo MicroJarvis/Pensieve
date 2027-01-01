@@ -1,6 +1,6 @@
 //! Exercise the production DLG-07 recovery card through Native<Studio> frames.
-//! The trigger is test-only state setup. Every assertion after that point uses
-//! the real Studio raw-input hook, shell budget request, and egui card.
+//! The first recovery path is a real Load/jobs.poll budget failure. The later
+//! assertions use the real Studio raw-input hook, shell budget request, and egui card.
 #[path = "../src/app.rs"]
 #[allow(dead_code)]
 mod app;
@@ -9,6 +9,67 @@ use eframe::egui::{self, Pos2};
 #[test]
 fn budget_recovery_dlg07_native_frames() {
     app::top_metal_frames(|d, root| {
+        let real_source = root.join("real-budget.ply");
+        write_one_point_ply(&real_source);
+        d.native.app.test_arm_real_budget_load();
+        d.draw(vec![]);
+        assert_eq!(
+            d.native.app.viewer.gpu().ledger().budget(),
+            pensieve_gpu::Budget::Custom(pensieve_gpu::Budget::STARTUP_BYTES)
+        );
+        d.native
+            .app
+            .test_queue_real_budget_load(real_source.clone());
+        let mut entered = false;
+        for _ in 0..120 {
+            d.draw(vec![]);
+            if d.has("Import budget recovery") {
+                entered = true;
+                break;
+            }
+        }
+        assert!(
+            entered,
+            "real Load/jobs.poll budget failure did not enter DLG-07"
+        );
+        assert!(d.has("Requested") && d.has("Available") && d.has("Limit"));
+        assert!(!d.has("View reason"), "Budget must not open DLG-08");
+        d.click(d.label("Pro 8G"));
+        d.draw(vec![]);
+        assert_eq!(
+            d.native.app.viewer.gpu().ledger().budget(),
+            pensieve_gpu::Budget::Pro
+        );
+        let real_camera = d.native.app.input.as_ref().unwrap().camera();
+        d.click(d.label("Retry import"));
+        d.click(d.label("Retry import"));
+        for _ in 0..180 {
+            d.draw(vec![]);
+            if d.has("Import complete real-budget.ply · 1 points") {
+                break;
+            }
+        }
+        assert!(d.has("Import complete real-budget.ply · 1 points"));
+        assert_eq!(d.native.app.input.as_ref().unwrap().camera(), real_camera);
+
+        // Detach the completed asset and release the test-only history pin.
+        // The asset is now a real guarded reclaim candidate held by the GPU
+        // catalog, so the next Load failure can exercise positive-byte reclaim.
+        let reclaimable = d.native.app.test_detach_selected_for_reclaim();
+        assert!(reclaimable > 0, "detached real asset must be reclaimable");
+        d.native
+            .app
+            .test_trigger_budget_recovery(real_source.clone(), false);
+        d.draw(vec![]);
+        d.draw(vec![]);
+        assert!(d.has("Import budget recovery"));
+        let release = d.label("Release reclaimable memory");
+        d.click(release);
+        d.draw(vec![]);
+        let released = d.native.app.test_budget_recovery_snapshot().unwrap();
+        assert!(released.4.is_some_and(|bytes| bytes > 0));
+        assert!(released.5.as_deref().is_some_and(|text| text.contains("B")));
+
         d.scene_fixture(root);
         let source = root.join("shell.ply");
 
@@ -93,4 +154,19 @@ fn budget_recovery_dlg07_native_frames() {
         assert!(!narrow.0);
         assert_eq!(d.native.app.input.as_ref().unwrap().camera(), before);
     });
+}
+
+fn write_one_point_ply(path: &std::path::Path) {
+    let mut header = "ply\nformat binary_little_endian 1.0\nelement vertex 1\n".to_owned();
+    for field in
+        "x y z rot_0 rot_1 rot_2 rot_3 scale_0 scale_1 scale_2 opacity f_dc_0 f_dc_1 f_dc_2"
+            .split_whitespace()
+    {
+        header.push_str(&format!("property float {field}\n"));
+    }
+    let mut data = (header + "end_header\n").into_bytes();
+    for value in [0f32, 0., 0., 1., 0., 0., 0., -2., -2., -2., 1., 1., 0., 0.] {
+        data.extend(value.to_le_bytes());
+    }
+    std::fs::write(path, data).unwrap();
 }
