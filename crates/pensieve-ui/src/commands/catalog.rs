@@ -67,7 +67,7 @@ commands! {
     DeleteCard, "edit.delete_card", "Delete this card", Editing, Global, [];
     Overlays, "view.overlays", "Overlays", Diagnostics, Global, [];
     Centers, "overlay.centers", "Centers", Diagnostics, Global, [bare(M)];
-    Xray, "select.depth_mode", "Toggle visible or dominant picking", Selection, InspectOrClean, [bare(N)];
+    Xray, "overlay.xray", "Toggle visible or dominant picking", Selection, InspectOrClean, [bare(N)];
     Grid, "overlay.grid", "Grid", Diagnostics, Global, [bare(G)];
     Wipe, "overlay.wipe", "Split wipe", Diagnostics, Global, [bare(Backslash)];
     Translate, "edit.translate", "Translate", Editing, Orbit, [bare(W)];

@@ -265,6 +265,10 @@ impl ClickViewport {
         self.panel.toggle_depth_mode();
     }
 
+    pub fn set_depth_mode(&mut self, mode: PickingMode) {
+        self.panel.set_depth_mode(mode);
+    }
+
     pub fn selection(&self) -> &SelectionSet {
         &self.selection
     }
@@ -1122,20 +1126,36 @@ impl ClickViewport {
                 for &p in &self.path {
                     painter.circle_filled(p, r, tint);
                 }
+                // Keep the feather boundary visible while the hard hit test
+                // continues to use the deterministic PixelBrush geometry.
+                painter.circle_stroke(
+                    center,
+                    r * 0.72,
+                    (1., egui::Color32::from_rgba_unmultiplied(180, 220, 255, 70)),
+                );
+                painter.circle_stroke(
+                    center,
+                    r * 0.88,
+                    (1., egui::Color32::from_rgba_unmultiplied(180, 220, 255, 45)),
+                );
                 painter.circle_stroke(center, r, (1.5, egui::Color32::LIGHT_BLUE));
             }
         } else if self.path.len() >= 2 {
-            let points = self.path.to_vec();
-            let painter = ui.painter();
-            painter.line(
-                points.clone(),
-                egui::Stroke::new(1.5, egui::Color32::LIGHT_BLUE),
-            );
-            if let (Some(first), Some(last)) = (points.first(), points.last()) {
-                painter.line(
-                    vec![*last, *first],
-                    egui::Stroke::new(1.5, egui::Color32::LIGHT_BLUE),
-                );
+            let painter = ui
+                .ctx()
+                .layer_painter(egui::LayerId::new(egui::Order::Foreground, response.id))
+                .with_clip_rect(rect.intersect(ui.clip_rect()));
+            let stroke = egui::Stroke::new(1.5, egui::Color32::LIGHT_BLUE);
+            let fill = egui::Color32::from_rgba_unmultiplied(90, 180, 255, 35);
+            if self.panel.tool == SelectionTool::Rectangle {
+                if let (Some(first), Some(last)) = (self.path.first(), self.path.last()) {
+                    let preview = egui::Rect::from_two_pos(*first, *last);
+                    painter.rect_filled(preview, 0., fill);
+                    painter.rect_stroke(preview, 0., stroke, egui::StrokeKind::Inside);
+                }
+            } else {
+                let points = self.path.to_vec();
+                painter.add(egui::Shape::closed_line(points, stroke));
             }
         }
         Ok(sample)
@@ -1224,6 +1244,11 @@ fn pointer_click(
                         if path.last().is_none_or(|last| *last != pos) {
                             path.push(pos);
                         }
+                    }
+                }
+                Event::ModifiersChanged(modifiers) => {
+                    if pressed.is_some() {
+                        *press_modifiers = Some(modifiers);
                     }
                 }
                 Event::PointerButton {

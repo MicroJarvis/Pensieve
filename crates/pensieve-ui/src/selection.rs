@@ -18,6 +18,7 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 pub struct SelectionPanel {
     pub tool: SelectionTool,
     pub mode: PickingMode,
+    pub last_depth_mode: PickingMode,
     operation: Operation,
     radius: f32,
     color: [f32; 3],
@@ -64,6 +65,7 @@ impl Default for SelectionPanel {
         Self {
             tool: SelectionTool::Click,
             mode: PickingMode::VisibleOnly,
+            last_depth_mode: PickingMode::VisibleOnly,
             operation: Operation::Replace,
             radius: 8.,
             color: [0.5; 3],
@@ -103,11 +105,19 @@ impl SelectionPanel {
     }
 
     pub fn toggle_depth_mode(&mut self) {
-        self.mode = match self.mode {
-            PickingMode::VisibleOnly => PickingMode::Dominant,
-            PickingMode::Dominant => PickingMode::VisibleOnly,
-            PickingMode::Through => PickingMode::VisibleOnly,
-        };
+        if self.mode == PickingMode::Through {
+            self.mode = self.last_depth_mode;
+        } else {
+            self.last_depth_mode = self.mode;
+            self.mode = PickingMode::Through;
+        }
+    }
+
+    pub fn set_depth_mode(&mut self, mode: PickingMode) {
+        if mode != PickingMode::Through {
+            self.last_depth_mode = mode;
+        }
+        self.mode = mode;
     }
 
     pub fn mode(&self) -> PickingMode {
@@ -249,7 +259,10 @@ impl SelectionPanel {
                     (PickingMode::Through, tr("selection.mode.through")),
                     (PickingMode::Dominant, tr("selection.mode.dominant")),
                 ] {
-                    ui.selectable_value(&mut self.mode, mode, label);
+                    let response = ui.selectable_label(self.mode == mode, label);
+                    if response.clicked() {
+                        self.set_depth_mode(mode);
+                    }
                 }
                 ui.separator();
             }
@@ -376,7 +389,12 @@ fn nine_tools_and_temporary_modifiers_are_bounded() {
     );
     assert_eq!(panel.operation(), Operation::Replace);
     panel.toggle_depth_mode();
-    assert_eq!(panel.mode(), PickingMode::Dominant);
+    assert_eq!(panel.mode(), PickingMode::Through);
     panel.toggle_depth_mode();
     assert_eq!(panel.mode(), PickingMode::VisibleOnly);
+    panel.set_depth_mode(PickingMode::Dominant);
+    panel.toggle_depth_mode();
+    assert_eq!(panel.mode(), PickingMode::Through);
+    panel.toggle_depth_mode();
+    assert_eq!(panel.mode(), PickingMode::Dominant);
 }

@@ -667,6 +667,25 @@ impl Studio {
             if self.scene_read_only() {
                 return;
             }
+            if let Some(node) = self.targets.active().or(self.viewer.preview()) {
+                let changed = if let Some(selection) = self.selections.get_mut(&node) {
+                    if command == Undo {
+                        selection.undo_selection(self.viewer.gpu(), node)
+                    } else {
+                        selection.redo_selection(self.viewer.gpu(), node)
+                    }
+                } else {
+                    Ok(false)
+                };
+                match changed {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        return;
+                    }
+                }
+            }
             // The editor document is the most recent authoritative stream for
             // point selections and modifiers. Asset graph transactions are the
             // fallback after editor and temporary selection history are empty.
@@ -706,29 +725,6 @@ impl Studio {
                 Err(error) => {
                     self.error = Some(error);
                     return;
-                }
-            }
-            if let Some(node) = self.targets.active().or(self.viewer.preview()) {
-                let changed = if self.editor_document.is_none() {
-                    if let Some(selection) = self.selections.get_mut(&node) {
-                        if command == Undo {
-                            selection.undo_selection(self.viewer.gpu(), node)
-                        } else {
-                            selection.redo_selection(self.viewer.gpu(), node)
-                        }
-                    } else {
-                        Ok(false)
-                    }
-                } else {
-                    Ok(false)
-                };
-                match changed {
-                    Ok(true) => return,
-                    Ok(false) => {}
-                    Err(error) => {
-                        self.error = Some(error.to_string());
-                        return;
-                    }
                 }
             }
             let result = if command == Undo {
@@ -813,10 +809,19 @@ impl Studio {
             }
         }
         if command == Xray {
-            if let Some(node) = self.active.or_else(|| self.viewer.preview())
-                && let Some(selection) = self.selections.get_mut(&node)
-            {
-                selection.toggle_depth_mode();
+            if let Some(node) = self.active.or_else(|| self.viewer.preview()) {
+                if !self.selections.contains_key(&node)
+                    && let Some(asset) = self.viewer.request([1, 1]).and_then(|r| r.asset())
+                    && let Some(host) = self.assets.get(asset)
+                    && let Ok(mut selection) = pensieve_ui::selection::ClickViewport::new(host)
+                {
+                    selection.set_tool(self.selection_tool);
+                    selection.set_locked(self.shell.mode == Mode::Inspect);
+                    self.selections.insert(node, selection);
+                }
+                if let Some(selection) = self.selections.get_mut(&node) {
+                    selection.toggle_depth_mode();
+                }
             }
             return;
         }
