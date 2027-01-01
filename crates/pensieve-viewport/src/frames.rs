@@ -330,6 +330,15 @@ impl ReadFrame {
             .expect("viewport registration type changed")
     }
 
+    /// Inspect the native image without installing a renderer registration.
+    ///
+    /// Readback helpers often need a transient texture view for a single
+    /// command buffer.  Those views must not consume the two persistent
+    /// eframe registration slots, which are reserved for the paint pass.
+    pub fn sample_view<T>(&self, sample: impl FnOnce(&NativeImage) -> T) -> T {
+        sample(&self.pair.images[self.slot])
+    }
+
     /// Register once per slot and submit all sampling commands together.
     /// Use the same registration type for the life of the viewport. Do not
     /// submit separately or retain native handles beyond these closures.

@@ -18,7 +18,7 @@ use pensieve_scene::InstanceState;
 use pensieve_ui::{
     commands::Mode,
     i18n::Language,
-    selection::{ClickAction, SelectionPanel},
+    selection::{ClickAction, SelectionPanel, SelectionTool},
 };
 use support::{Harness, button};
 
@@ -53,11 +53,33 @@ fn direct_world_query_commit_and_cancel() {
     h.control("Sphere");
     h.tool
         .set_sphere(SphereSelectQuery {
-            center: [0.; 3],
+            center: [0., 0., 2.],
             radius: 0.75,
         })
         .unwrap();
     h.ready();
+    h.tool
+        .set_sphere(SphereSelectQuery {
+            center: [0., 0., 2.],
+            radius: 0.75,
+        })
+        .unwrap();
+    h.draw(vec![Event::Key {
+        key: Key::Enter,
+        physical_key: Some(Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }])
+    .unwrap();
+    h.ready();
+    assert!(matches!(
+        h.tool.last_record().map(|record| &record.action),
+        Some(ClickAction::Sphere { .. })
+    ));
+    assert!(!h.tool.preview_ids().is_empty());
+    assert!(h.tool.undo_selection(&h.gpu, h.node).unwrap());
+    assert!(h.tool.redo_selection(&h.gpu, h.node).unwrap());
     let record_before = h.tool.last_record().cloned();
     let center = h.pos(64.5, 64.5);
     h.draw(vec![
@@ -99,6 +121,32 @@ fn direct_world_query_commit_and_cancel() {
         Some(ClickAction::Box { state, .. }) if *state == InstanceState::default()
     ));
     assert!(h.tool.can_undo());
+
+    // Drive the real color path through the native viewport.  Sampling uses
+    // the offscreen frame and the foreground magnifier path, then commits the
+    // resulting color query through the same replay and history machinery.
+    h.tool.set_tool(SelectionTool::Color);
+    assert!(h.tool.sample_color_rgba([0, 0, 0, 0]).is_err());
+    h.tool.sample_color_rgba([255, 128, 0, 255]).unwrap();
+    h.ready();
+    h.control("Eyedropper");
+    let sample = h.pos(64., 64.);
+    h.draw(vec![Event::PointerMoved(sample)]).unwrap();
+    h.draw(vec![Event::PointerButton {
+        pos: sample,
+        pressed: false,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    }])
+    .unwrap();
+    assert!(!h.tool.escapes_to_viewport());
+    let apply = support::label(&h.ready().0, "Apply selection");
+    h.draw(support::click(apply)).unwrap();
+    h.ready();
+    assert!(matches!(
+        h.tool.last_record().map(|record| &record.action),
+        Some(ClickAction::Color { .. })
+    ));
     h.finish();
 }
 
