@@ -267,6 +267,18 @@ fn setup(mode: &str) -> (Handles, Vec<identity::Case>) {
     (owner, cases)
 }
 
+fn verify_zero_ledgers(owner: &Handles, mode: &str) {
+    owner.wait(None).unwrap();
+    let host = Gpu::global_cpu_ledger().unwrap().snapshot();
+    let gpu = Gpu::global_ledger().unwrap().snapshot();
+    eprintln!("PASS {mode} four-ledger host={host:?} gpu={gpu:?}");
+    assert_eq!(
+        (host.active, host.reserved, gpu.active, gpu.reserved),
+        (0, 0, 0, 0),
+        "{mode} Host/GPU four-ledger did not drain"
+    );
+}
+
 fn draw(
     studio: &mut Studio,
     frame: &mut eframe::Frame,
@@ -618,5 +630,7 @@ fn main() -> eframe::Result {
         REQUESTS.load(SeqCst),
         trace.submitted
     );
+    drop(trace);
+    verify_zero_ledgers(&owner, &mode);
     Ok(())
 }

@@ -499,6 +499,11 @@ entries![
         "{source} {version} · v{model} · review {review} · {scale} · {points} sparse points"
     ),
     (
+        "inspection.original_missing",
+        "原图离线或缺失，仍可交互 3D 稀疏点和视锥。",
+        "Original image is offline or missing. 3D sparse points and frustum remain interactive."
+    ),
+    (
         "training.pending",
         "训练操作正在处理，请稍候。",
         "Training is processing. Please wait."
@@ -524,6 +529,22 @@ entries![
     ("training.step", "步数", "Step"),
     ("training.loss", "损失", "Loss"),
     ("training.elapsed", "耗时", "Elapsed"),
+    (
+        "training.no_metrics",
+        "暂无可用曲线数据",
+        "No curve metrics available"
+    ),
+    ("evaluation.step", "评测步 {step}", "Evaluation step {step}"),
+    (
+        "evaluation.metric_missing",
+        "{metric} 缺测 / N/A · {reason}",
+        "{metric} missing / N/A · {reason}"
+    ),
+    (
+        "evaluation.failed",
+        "评测失败，训练状态保持不变。",
+        "Evaluation failed. Training state was left unchanged."
+    ),
     (
         "training.unavailable",
         "训练不可用，当前构建缺少 LPIPS 权重。",

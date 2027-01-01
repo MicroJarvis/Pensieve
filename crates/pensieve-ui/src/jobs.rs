@@ -22,6 +22,7 @@ pub struct Id(u64);
 pub enum Kind {
     Import,
     Export,
+    Training,
     Runtime,
 }
 

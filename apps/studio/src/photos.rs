@@ -859,10 +859,62 @@ pub(super) fn summary(ui: &mut egui::Ui, studio: &mut Studio) -> bool {
             .unwrap(),
         );
         if let Some(summary) = &report.evaluation {
+            ui.label(
+                pensieve_ui::i18n::format(
+                    "evaluation.step",
+                    studio.preferences.language,
+                    &[("step", &summary.step.to_string())],
+                )
+                .unwrap(),
+            );
+            let mut evaluation_failed = false;
             for (name, metric) in &summary.metrics {
-                if let MetricResult::Available { value } = metric {
-                    ui.monospace(format!("{name} {:.4}", value.as_f64()));
+                match metric {
+                    MetricResult::Available { value } => {
+                        ui.monospace(format!("{name} {:.4}", value.as_f64()));
+                    }
+                    MetricResult::Unavailable { reason } => {
+                        evaluation_failed = true;
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            pensieve_ui::i18n::format(
+                                "evaluation.metric_missing",
+                                studio.preferences.language,
+                                &[("metric", name), ("reason", reason)],
+                            )
+                            .unwrap(),
+                        );
+                    }
                 }
+            }
+            for view in &summary.per_view {
+                let prefix = format!("view {} @ step {}", view.id, view.step);
+                if let Some(metric) = &view.psnr {
+                    match metric {
+                        MetricResult::Available { value } => {
+                            ui.monospace(format!("{prefix} PSNR {:.4}", value.as_f64()));
+                        }
+                        MetricResult::Unavailable { reason } => {
+                            evaluation_failed = true;
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                pensieve_ui::i18n::format(
+                                    "evaluation.metric_missing",
+                                    studio.preferences.language,
+                                    &[("metric", "PSNR"), ("reason", reason)],
+                                )
+                                .unwrap(),
+                            );
+                        }
+                    }
+                }
+            }
+            if evaluation_failed {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    pensieve_ui::i18n::text("evaluation.failed", studio.preferences.language)
+                        .unwrap(),
+                );
             }
             for (name, status) in &summary.licenses {
                 if !status.available {

@@ -67,6 +67,7 @@ pub struct Inspection {
     model: Reconstruction,
     views: Vec<Overlay>,
     pixels: Vec<Vec<u8>>,
+    original_available: Vec<bool>,
     checked: Instant,
     confirmed: bool,
 }
@@ -83,6 +84,10 @@ impl Inspection {
     }
     pub fn rgb(&self, index: usize) -> &[u8] {
         &self.pixels[index]
+    }
+
+    pub fn original_available(&self, index: usize) -> bool {
+        self.original_available.get(index).copied().unwrap_or(false)
     }
     pub fn confirmed(&self) -> bool {
         self.confirmed
@@ -334,6 +339,7 @@ impl Wizard {
         let manifest = model.manifest();
         let mut views = Vec::new();
         let mut pixels = Vec::new();
+        let mut original_available = Vec::new();
         for image in &manifest.images {
             // Reconstruction guarantees both joins and all track indices.
             let frame = manifest
@@ -363,12 +369,26 @@ impl Wizard {
                 }
             }
             views.push(view);
-            pixels.push(
-                image::open(dir.join(&image.original.path))
-                    .map_err(input)?
-                    .into_rgb8()
-                    .into_raw(),
-            );
+            match image::open(dir.join(&image.original.path)) {
+                Ok(image) => {
+                    pixels.push(image.into_rgb8().into_raw());
+                    original_available.push(true);
+                }
+                Err(_) => {
+                    let size = camera.calibration.intrinsics().map_err(input)?.size();
+                    let pixels_len = usize::try_from(size.x)
+                        .ok()
+                        .and_then(|width| {
+                            usize::try_from(size.y)
+                                .ok()
+                                .and_then(|height| width.checked_mul(height))
+                        })
+                        .and_then(|pixels| pixels.checked_mul(3))
+                        .ok_or_else(|| input("original image size overflow"))?;
+                    pixels.push(vec![0; pixels_len]);
+                    original_available.push(false);
+                }
+            }
         }
         self.generation = self.generation.checked_add(1).ok_or(Error::Stale)?;
         self.current = Some(Box::new(Inspection {
@@ -381,6 +401,7 @@ impl Wizard {
             model,
             views,
             pixels,
+            original_available,
             checked: Instant::now(),
             confirmed: false,
         }));

@@ -143,6 +143,17 @@ pub trait Observer {
 }
 impl Observer for () {}
 
+/// Keep the final validation views outside every optimizer update. The last
+/// view is deterministic and always remains available for evaluation, while
+/// the training slice is independently borrowed by the optimizer loop.
+pub fn split_training_validation<T>(views: &[T]) -> Result<(&[T], &[T]), Error> {
+    if views.len() < 2 {
+        return Err("at least one training view and one validation view are required".into());
+    }
+    let split = views.len() - 1;
+    Ok((&views[..split], &views[split..]))
+}
+
 struct QueueObserver;
 impl Observer for QueueObserver {
     fn confirm_inspection(&mut self, _: &InspectionSummary) -> bool {
@@ -243,8 +254,8 @@ fn train(
     let mut next = started;
     let mut last = None;
     let mut sequence = 0;
-    // The last image is held out of every optimizer update.
-    let train_views = &data.views[..data.views.len() - 1];
+    // The validation slice is held out of every optimizer update.
+    let (train_views, _) = split_training_validation(&data.views)?;
     job.stage(Stage::Training);
     loop {
         if let Err(error) = job.check() {
@@ -259,7 +270,7 @@ fn train(
         let completed = queue.session().state() == RunState::Completed;
         if !completed {
             match (job.observer.control(), queue.session().state()) {
-                (Control::Stop, _) if last.is_some() => {
+                (Control::Stop, RunState::Running | RunState::Paused) => {
                     queue.session_mut().stop()?;
                     break;
                 }
@@ -267,7 +278,7 @@ fn train(
                     queue.session_mut().pause()?;
                     job.stage(Stage::Paused);
                 }
-                (Control::Run | Control::Stop, RunState::Paused) => {
+                (Control::Run, RunState::Paused) => {
                     queue.session_mut().resume()?;
                     job.stage(Stage::Training);
                 }
@@ -593,12 +604,18 @@ impl Pipeline<'_> {
             .insert("solver".into(), self.solver.name().into());
         eval.external
             .insert("inspection".into(), data.digest.into());
-        let run = offline_eval::evaluate(
-            &eval,
-            &data.views[data.views.len() - 1..],
-            &mut renderer,
-            job.cancel,
-        )?;
+        let (_, validation_views) = split_training_validation(&data.views)?;
+        let run = match offline_eval::evaluate(&eval, validation_views, &mut renderer, job.cancel) {
+            Ok(run) => run,
+            Err(error) => {
+                job.report.evaluation = Some(offline_eval::EvaluationSummary::unavailable(
+                    u64::from(job.report.step),
+                    validation_views,
+                    error.to_string(),
+                ));
+                return Err(error.to_string().into());
+            }
+        };
         job.check()?;
         job.report.evaluation = Some(run.summary.clone());
         job.stage(Stage::Exporting);
@@ -804,6 +821,15 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn training_validation_split_keeps_holdout_out_of_optimizer_slice() {
+        let views = [10_u8, 20, 30, 40];
+        let (training, validation) = split_training_validation(&views).unwrap();
+        assert_eq!(training, &[10, 20, 30]);
+        assert_eq!(validation, &[40]);
+        assert!(split_training_validation::<u8>(&[1]).is_err());
     }
 
     #[test]

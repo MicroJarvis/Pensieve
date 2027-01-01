@@ -114,6 +114,10 @@ impl Panel {
                                     i18n::text("state.loading", language).unwrap_or("Loading…"),
                                 ),
                                 Kind::Export => (Icon::Export, "Export"),
+                                Kind::Training => (
+                                    Icon::Train,
+                                    i18n::text("training.title", language).unwrap_or("Training"),
+                                ),
                                 Kind::Runtime => (Icon::Tasks, "Operation"),
                             };
                             let (rect, _) = ui.allocate_exact_size(

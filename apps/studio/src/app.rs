@@ -3231,7 +3231,7 @@ impl Studio {
                     self.controls.cancel();
                     self.viewport.suspend();
                     if let Some(panel) = &mut self.inspection
-                        && !panel.show(area)
+                        && !panel.show_with_language(area, self.preferences.language)
                     {
                         self.inspection = None;
                         self.work_panel = None;
