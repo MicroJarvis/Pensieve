@@ -1012,6 +1012,9 @@ impl Dispatcher {
 
     fn escape(&mut self) -> Route {
         if let Some(capture) = self.capture.take() {
+            if capture == Capture::Stroke && self.context.selection_escape_passthrough {
+                return pass(Owner::Viewport);
+            }
             return (
                 Owner::Capture(capture),
                 Some(Action::Cancel(capture)),
@@ -1040,6 +1043,9 @@ impl Dispatcher {
         if self.load_focused {
             self.load_focused = false;
             return emit(Owner::Command, Action::CancelLoad);
+        }
+        if self.context.selection_escape_passthrough {
+            return pass(Owner::Viewport);
         }
         if self.context.selected_points > 0 {
             self.context.selected_points = 0;

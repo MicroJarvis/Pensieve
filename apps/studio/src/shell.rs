@@ -529,6 +529,11 @@ impl Studio {
         d.context.mode = self.shell.mode;
         d.selecting = self.selecting;
         d.context.brush = self.selection_tool == pensieve_ui::selection::SelectionTool::Brush;
+        d.context.selection_escape_passthrough = self
+            .active
+            .or_else(|| self.viewer.preview())
+            .and_then(|node| self.selections.get(&node))
+            .is_some_and(|selection| selection.escapes_to_viewport());
         d.zen = self.shell.chrome.focused();
         let tray = self.shell.chrome.layout.tray;
         d.context.timeline = tray.open && tray.tab == Drawer::Timeline;

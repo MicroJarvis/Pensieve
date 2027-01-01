@@ -591,6 +591,11 @@ entries![
     ("selection.tool.opacity", "透明度", "Opacity"),
     ("selection.tool.outlier", "离群点", "Outlier"),
     ("selection.radius", "半径", "Radius"),
+    ("selection.world_center", "世界中心", "World center"),
+    ("selection.world_a", "世界 A", "World A"),
+    ("selection.world_b", "世界 B", "World B"),
+    ("selection.wireframe", "线框", "Wireframe"),
+    ("selection.cancel", "取消", "Cancel"),
     ("selection.threshold", "阈值", "Threshold"),
     ("selection.eyedropper", "吸管", "Eyedropper"),
     (

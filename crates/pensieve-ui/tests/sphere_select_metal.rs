@@ -475,10 +475,10 @@ fn sphere_inputs(h: &mut Harness) {
     .unwrap();
     h.draw(vec![Event::PointerMoved(end)]).unwrap();
     h.draw(vec![support::button(end, false)]).unwrap();
-    let zero = query(initial.center, 0.);
+    let zero = query(initial.center, 1e-4);
     apply_current(h, zero);
     h.verify(&[1]);
-    println!("SPHERE_UI drag=0.30 delta_pt=-100 radius=0 show=ok");
+    println!("SPHERE_UI drag=0.30 delta_pt=-100 radius=0.0001 show=ok");
     for exit in ["Cancel", "Escape", "Secondary"] {
         match exit {
             "Cancel" => h.control("Cancel"),
@@ -521,7 +521,7 @@ fn sphere_inputs(h: &mut Harness) {
             let mut expected = seed;
             if text == "-1.25" {
                 if field == 3 {
-                    expected.radius = 0.;
+                    expected.radius = 1e-4;
                 } else {
                     expected.center[field] = -1.25;
                 }
