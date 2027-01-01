@@ -31,7 +31,9 @@ pub use color_select::{
     ShDegree, ShEvaluation,
 };
 pub use layout::GaussianLayout;
-pub use ledger::{Allocation, AllocationLedger, Budget, OverBudget, Reservation, Snapshot};
+pub use ledger::{
+    Allocation, AllocationLedger, Budget, BudgetError, OverBudget, Reservation, Snapshot,
+};
 pub use managed::{AllocationError, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
 pub use opacity_select::{OpacityReplay, OpacitySelectError, OpacitySelectQuery, OpacitySelection};
 pub use scheduling::{Dispatch, DispatchToken, Priority, Scheduler, Work};
@@ -118,6 +120,7 @@ pub enum Rejection {
     Device,
     Queue,
     AlreadyRegistered,
+    Budget,
 }
 
 impl std::fmt::Display for Rejection {
@@ -246,6 +249,11 @@ impl Gpu {
         budget: Budget,
         host_bytes: u64,
     ) -> Result<Self, Rejection> {
+        // The tiny startup reservation must be representable before owner
+        // registration, otherwise a failed start would poison the singleton.
+        if budget.validate().is_err() {
+            return Err(Rejection::Budget);
+        }
         if let Err((other, _)) = OWNER.set((handles, AllocationLedger::new(budget))) {
             OWNER.get().unwrap().0.verify(&other)?;
             return Err(Rejection::AlreadyRegistered);
@@ -268,6 +276,11 @@ impl Gpu {
             opacity_select: OnceLock::new(),
             highlights: OnceLock::new(),
         })
+    }
+
+    /// Only the GPU owner may change the GPU quota. Host limits are independent.
+    pub fn change_budget(&self, budget: Budget) -> Result<(), BudgetError> {
+        self.ledger().change_budget(budget)
     }
 
     pub fn ledger(&self) -> &AllocationLedger {

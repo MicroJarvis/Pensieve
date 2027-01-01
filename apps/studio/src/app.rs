@@ -726,6 +726,7 @@ pub(crate) struct Studio {
     shell: shell::Shell,
     targets: targets::Targets,
     telemetry: telemetry::TelemetrySampler,
+    presented: telemetry::PresentedFrameTracker,
     compact_scene: bool,
     actions: Option<pensieve_studio::project_actions::Panel>,
     project: Option<pensieve_ui::project::Desktop<pensieve_project::Project>>,
@@ -812,6 +813,7 @@ impl Studio {
             shell: Default::default(),
             targets: Default::default(),
             telemetry,
+            presented: Default::default(),
             compact_scene: false,
             actions: None,
             project: std::env::args_os()
@@ -886,6 +888,15 @@ impl Studio {
         };
         self.preference_file = Some(path);
         self.preferences = load.preferences;
+        if self
+            .viewer
+            .gpu()
+            .change_budget(self.preferences.budget)
+            .is_err()
+        {
+            self.preferences.budget = pensieve_gpu::Budget::Standard;
+            self.shell.warning = Some("top.vram_budget_failed");
+        }
         self.hud.overlays = self.preferences.overlays;
         if let Some(d) = &mut self.input {
             d.grid = self.preferences.overlays.grid;
@@ -2562,6 +2573,24 @@ impl Studio {
                 self.sampled_request = Some(displayed.clone());
                 self.sampled = Some((rect, frame.id(), frame.generation(), frame.slot()));
             }
+            let model = self
+                .viewer
+                .selected_asset()
+                .map(|info| telemetry::PresentedTelemetry {
+                    points: info.points as u64,
+                    sh_degree: if request
+                        .instances()
+                        .is_some_and(|instances| instances.len() > 1)
+                    {
+                        None
+                    } else {
+                        Some(info.sh_count as u32)
+                    },
+                    ..Default::default()
+                });
+            let at = Duration::from_secs_f64(ui.input(|input| input.time.max(0.0)));
+            self.presented
+                .record(Some(frame.id()), at, model.unwrap_or_default());
             let image = pensieve_ui::native_viewport(&frame, current);
             let painter = ui.painter().with_clip_rect(rect);
             let overlays = self.preferences.overlays;
@@ -2623,6 +2652,20 @@ impl Studio {
             let clean = self.input.as_ref().is_some_and(|dispatch| {
                 matches!(dispatch.context.mode, pensieve_ui::commands::Mode::Clean)
             });
+            if !diagnostic {
+                let sample = self.presented.snapshot();
+                self.hud.show_telemetry(
+                    &painter,
+                    rect,
+                    pensieve_ui::hud::FrameHudState {
+                        fps: sample.fps,
+                        frame_ms: sample.frame_ms,
+                        points: sample.points,
+                        sh_degree: sample.sh_degree,
+                        selected: 0,
+                    },
+                );
+            }
             if diagnostic {
                 // The legacy diagnostic inspector is the pixel oracle for
                 // the viewport and samples the full image rect. Keep its

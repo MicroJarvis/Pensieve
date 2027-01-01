@@ -3,6 +3,7 @@
 use super::{Studio, egui, egui_wgpu, photos};
 use super::{export, telemetry::TelemetryReadout};
 use egui::{Align2, Button, Event, Key, Label, Rect, ScrollArea, Sense, TextEdit, Ui, vec2};
+use pensieve_gpu::Budget;
 use pensieve_studio::input::Action;
 use pensieve_ui::export::{self as wizard, Scope};
 use pensieve_ui::{
@@ -165,6 +166,7 @@ pub(super) struct Shell {
     pub(super) scene_rect: Option<Rect>,
     pub(super) popup_buttons: Vec<egui::PointerButton>,
     vram: pensieve_ui::budget::CapsuleState,
+    pub(super) budget_request: Option<Budget>,
     pub(super) rename: Option<(pensieve_application::viewer::SceneNodeId, String)>,
 }
 
@@ -998,6 +1000,9 @@ impl Studio {
             ui.add_enabled_ui(loaded, |ui| self.side_toggle(ui, Side::Right, compact));
             ui.add_space(4.);
             self.shell.vram.show(ui, telemetry, compact);
+            if let Some(request) = self.shell.vram.take_budget_request() {
+                self.shell.budget_request = Some(request);
+            }
             if self.path.is_some()
                 && !self.scene_read_only()
                 && !self.shell.busy

@@ -1,5 +1,6 @@
 //! UI-only preference persistence with safe defaults and path rendering.
 
+use pensieve_gpu::Budget;
 use pensieve_ui::{
     hud::{Backdrop, Overlays},
     i18n::Language,
@@ -21,6 +22,7 @@ pub struct UiPreferences {
     pub show_tooltips: bool,
     pub left_panel_width: Option<f32>,
     pub right_panel_width: Option<f32>,
+    pub budget: Budget,
 }
 
 impl Default for UiPreferences {
@@ -32,6 +34,7 @@ impl Default for UiPreferences {
             show_tooltips: true,
             left_panel_width: None,
             right_panel_width: None,
+            budget: Budget::Standard,
         }
     }
 }
@@ -179,6 +182,7 @@ impl UiPreferences {
             "show_tooltips": self.show_tooltips,
             "left_panel_width": self.left_panel_width,
             "right_panel_width": self.right_panel_width,
+            "gpu_budget": self.budget.to_string(),
         })
         .to_string()
         .into_bytes()
@@ -195,6 +199,10 @@ impl UiPreferences {
         let show_tooltips = object.get("show_tooltips")?.as_bool()?;
         let left_panel_width = optional_width(object, "left_panel_width")?;
         let right_panel_width = optional_width(object, "right_panel_width")?;
+        let budget = match object.get("gpu_budget").and_then(Value::as_str) {
+            Some(value) => value.parse::<Budget>().ok()?,
+            None => Budget::Standard,
+        };
         let flag = |name: &str| object.get(name).map_or(Some(false), Value::as_bool);
         let backdrop = match object.get("backdrop") {
             None => Backdrop::default(),
@@ -213,6 +221,7 @@ impl UiPreferences {
             show_tooltips,
             left_panel_width,
             right_panel_width,
+            budget,
         })
     }
 }
@@ -308,6 +317,7 @@ mod tests {
             show_tooltips: false,
             left_panel_width: Some(320.0),
             right_panel_width: None,
+            budget: Budget::Standard,
         };
         expected.save(&path).unwrap();
         assert_eq!(UiPreferences::load(&path).preferences, expected);

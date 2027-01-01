@@ -481,6 +481,18 @@ entries![
     ("top.vram_unavailable", "不可用", "Unavailable"),
     ("top.vram_gpu", "GPU", "GPU"),
     ("top.vram_host", "主机", "Host"),
+    ("top.vram_budget", "显存预算", "VRAM budget"),
+    (
+        "top.vram_budget_failed",
+        "无法应用显存预算",
+        "Could not apply VRAM budget"
+    ),
+    (
+        "top.vram_budget_in_use",
+        "当前占用高于目标预算",
+        "Current usage exceeds the target budget"
+    ),
+    ("top.vram_budget_started", "预算已更新", "Budget updated"),
     (
         "top.vram_reserved_b5b6",
         "B5/B6 数据位预留",

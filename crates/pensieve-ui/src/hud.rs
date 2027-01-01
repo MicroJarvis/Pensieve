@@ -84,6 +84,45 @@ pub struct Overlays {
     pub backdrop: Backdrop,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameHudState {
+    pub fps: Option<f64>,
+    pub frame_ms: Option<f64>,
+    pub points: u64,
+    pub sh_degree: Option<u32>,
+    pub selected: u64,
+}
+impl FrameHudState {
+    pub fn health_color(self) -> Color32 {
+        match self.fps {
+            None => crate::theme::MUTED,
+            Some(fps) if !fps.is_finite() || fps < 12.0 => crate::theme::DANGER,
+            Some(fps) if fps < 24.0 => crate::theme::WARNING,
+            Some(_) => crate::theme::SUCCESS,
+        }
+    }
+    pub fn line(self, compact: bool) -> String {
+        let fps = self.fps.map_or(String::from("--"), |v| format!("{v:.0}"));
+        let mut out = format!(
+            "● {fps} FPS · {} pts · 选 {} 点",
+            self.points, self.selected
+        );
+        if !compact {
+            let ms = self
+                .frame_ms
+                .map_or(String::from("--"), |v| format!("{v:.1}"));
+            let sh = self
+                .sh_degree
+                .map_or(String::from("SH mixed"), |v| format!("SH{v}"));
+            out = format!(
+                "● {fps} FPS · {ms} ms · {} pts · {sh} · 选 {} 点",
+                self.points, self.selected
+            );
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 pub struct Hud {
     pub overlays: Overlays,
@@ -108,6 +147,31 @@ pub struct Hud {
 }
 
 impl Hud {
+    pub fn show_telemetry(&self, painter: &Painter, viewport: Rect, state: FrameHudState) {
+        if !viewport.is_positive() {
+            return;
+        }
+        let compact = viewport.width() < 960.;
+        let text = state.line(compact);
+        let rect = Rect::from_min_size(
+            viewport.left_bottom() + Vec2::new(12., -32.),
+            Vec2::new(
+                (text.len() as f32 * 7.2 + 18.)
+                    .min(viewport.width() - 24.)
+                    .max(120.),
+                22.,
+            ),
+        );
+        painter.rect_filled(rect, 7., Color32::from_rgba_unmultiplied(22, 28, 40, 220));
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::monospace(11.5),
+            state.health_color(),
+        );
+    }
+
     pub fn clear(&mut self) {
         *self = Self {
             overlays: self.overlays,
@@ -963,5 +1027,37 @@ mod tests {
         assert!(hud.rects().iter().all(Option::is_none));
         assert!(!hud.overlay_event(&edge(trigger, Primary, true)));
         assert!(!hud.captures(card.center()));
+    }
+}
+
+#[cfg(test)]
+mod frame_hud_tests {
+    use super::*;
+    #[test]
+    fn frame_hud_exact_thresholds_and_mixed_label() {
+        assert_eq!(
+            FrameHudState {
+                fps: Some(12.),
+                ..Default::default()
+            }
+            .health_color(),
+            crate::theme::WARNING
+        );
+        assert_eq!(
+            FrameHudState {
+                fps: Some(24.),
+                ..Default::default()
+            }
+            .health_color(),
+            crate::theme::SUCCESS
+        );
+        assert!(
+            FrameHudState {
+                sh_degree: None,
+                ..Default::default()
+            }
+            .line(false)
+            .contains("SH mixed")
+        );
     }
 }

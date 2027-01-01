@@ -124,6 +124,7 @@ impl From<PlyError> for LoadError {
 impl From<AssetError> for LoadError {
     fn from(e: AssetError) -> Self {
         match e {
+            AssetError::PointBudget(detail) => Self::Upload(detail.to_string()),
             AssetError::HostBudget(detail) => Self::Budget {
                 resource: "CPU",
                 detail,

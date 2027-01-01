@@ -6,7 +6,7 @@
 
 use crate::{i18n, theme};
 use egui::{Color32, CornerRadius, Rect, Response, Sense, Stroke, StrokeKind, Ui, vec2};
-use pensieve_gpu::{AllocationLedger, Budget};
+use pensieve_gpu::{AllocationLedger, Budget, BudgetError};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -14,6 +14,37 @@ use std::{
 
 pub const SAMPLE_PERIOD: Duration = Duration::from_millis(500);
 pub const GIB: u64 = 1 << 30;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BudgetChoice {
+    pub active: Budget,
+    pub pending: Option<Budget>,
+    pub error: Option<BudgetError>,
+}
+impl BudgetChoice {
+    pub const fn new(active: Budget) -> Self {
+        Self {
+            active,
+            pending: None,
+            error: None,
+        }
+    }
+    pub fn choose(&mut self, ledger: &AllocationLedger, budget: Budget) -> bool {
+        match ledger.change_budget(budget) {
+            Ok(()) => {
+                self.active = budget;
+                self.pending = None;
+                self.error = None;
+                true
+            }
+            Err(error) => {
+                self.pending = Some(budget);
+                self.error = Some(error);
+                false
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LedgerReading {
@@ -266,13 +297,15 @@ fn paint_meter(ui: &Ui, rect: Rect, channel: ChannelReading) {
     }
 }
 
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone)]
 pub struct CapsuleState {
     pub open: bool,
     pub capsule_rect: Option<Rect>,
     pub popup_rect: Option<Rect>,
     capsule_pressed: bool,
     toggle_requested: bool,
+    budget_requested: Option<Budget>,
+    custom_input: String,
 }
 
 impl CapsuleState {
@@ -388,6 +421,10 @@ impl CapsuleState {
         }
     }
 
+    pub fn take_budget_request(&mut self) -> Option<Budget> {
+        self.budget_requested.take()
+    }
+
     pub fn show(&mut self, ui: &mut Ui, telemetry: TelemetryReadout, compact: bool) -> Response {
         let channel = telemetry.gpu;
         let health = VramHealth::from_reading(channel);
@@ -481,6 +518,63 @@ impl CapsuleState {
                                 telemetry.host,
                             );
                             ui.separator();
+                            ui.strong(
+                                i18n::text("top.vram_budget", i18n::Language::En)
+                                    .unwrap_or("VRAM budget"),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for budget in [Budget::Lite, Budget::Standard, Budget::Pro] {
+                                    let active = telemetry.gpu.budget_bytes() == budget.bytes();
+                                    let response = ui
+                                        .add_enabled(
+                                            !active,
+                                            egui::Button::new(budget_name(budget)),
+                                        )
+                                        .on_disabled_hover_text(
+                                            i18n::text(
+                                                "top.vram_budget_started",
+                                                i18n::Language::En,
+                                            )
+                                            .unwrap_or("Budget updated"),
+                                        );
+                                    if response.clicked() {
+                                        self.budget_requested = Some(budget);
+                                    }
+                                }
+                                let active = ![
+                                    Budget::Lite.bytes(),
+                                    Budget::Standard.bytes(),
+                                    Budget::Pro.bytes(),
+                                ]
+                                .contains(&telemetry.gpu.budget_bytes());
+                                let response = ui.add_enabled(
+                                    !active,
+                                    egui::Button::new(budget_name(Budget::Custom(
+                                        telemetry.gpu.budget_bytes(),
+                                    ))),
+                                );
+                                if response.clicked() {
+                                    self.custom_input = telemetry.gpu.budget_bytes().to_string();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Custom");
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(&mut self.custom_input)
+                                        .desired_width(110.),
+                                );
+                                if edit.lost_focus()
+                                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                                    && let Some(bytes) = self
+                                        .custom_input
+                                        .trim()
+                                        .parse::<u64>()
+                                        .ok()
+                                        .filter(|bytes| *bytes > 0)
+                                {
+                                    self.budget_requested = Some(Budget::Custom(bytes));
+                                }
+                            });
                             ui.weak(
                                 i18n::text("top.vram_reserved_b5b6", i18n::Language::En)
                                     .unwrap_or("B5/B6 data slots reserved"),

@@ -125,8 +125,7 @@ impl AssetStore {
             .map_err(AssetError::HostBudget)?;
         let mut reservation = Gpu::global_ledger()
             .unwrap()
-            .reserve(size + staging)
-            .map_err(|e| AssetError::Allocation(AllocationError::Budget(e)))?;
+            .reserve_model(size + staging, n)?;
         let max = self.owner.device().limits().max_buffer_size;
         if size > max {
             return Err(AssetError::Upload(format!(

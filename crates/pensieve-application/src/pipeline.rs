@@ -137,13 +137,18 @@ pub struct Pipeline<'a> {
 }
 
 pub fn headless() -> Result<(Gpu, BrushViewer), Error> {
+    headless_with_budget(Default::default())
+}
+
+fn headless_with_budget(budget: pensieve_gpu::Budget) -> Result<(Gpu, BrushViewer), Error> {
+    budget.validate()?;
     let backends = if cfg!(target_os = "macos") {
         wgpu::Backends::METAL
     } else {
         wgpu::Backends::PRIMARY
     };
     let source = pollster::block_on(Source::request(backends))?;
-    let gpu = Gpu::register(pollster::block_on(source.open())?)?;
+    let gpu = Gpu::register_with_budget(pollster::block_on(source.open())?, budget)?;
     let (brush, _) = BrushViewer::attach(&gpu)?;
     Ok((gpu, brush))
 }
@@ -642,6 +647,14 @@ pub struct QueueReport {
 }
 
 pub fn run_queue(batch: BatchConfig<'_>) -> Result<QueueReport, Error> {
+    run_queue_with_budget(batch, Default::default())
+}
+
+pub fn run_queue_with_budget(
+    batch: BatchConfig<'_>,
+    budget: pensieve_gpu::Budget,
+) -> Result<QueueReport, Error> {
+    budget.validate()?;
     if batch.jobs.is_empty() {
         return Err("empty batch".into());
     }
@@ -657,7 +670,7 @@ pub fn run_queue(batch: BatchConfig<'_>) -> Result<QueueReport, Error> {
             photos = Some(config.photos.clone());
             output_dir = Some(config.output_dir.clone());
             let (gpu, brush) = backend
-                .get_or_insert_with(|| headless().map_err(|e| e.to_string()))
+                .get_or_insert_with(|| headless_with_budget(budget).map_err(|e| e.to_string()))
                 .as_ref()
                 .map_err(Clone::clone)?;
             let pipeline = Pipeline {
