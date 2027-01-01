@@ -454,6 +454,11 @@ impl<T, A: Clone + Default, S: Clone + Default> EditScheduler<T, A, S> {
     /// camera keeps the request in `PauseRequested`, so the caller may cancel
     /// immediately or poll again after the current boundary completes.
     pub fn poll_pause(&mut self, request: PauseRequest) -> Result<Option<EditSnapshot>, EditError> {
+        if let Gate::Paused(r, snapshot) = &self.gate
+            && *r == request
+        {
+            return Ok(Some(snapshot.clone()));
+        }
         if !matches!(self.gate, Gate::Requested(r) if r == request) {
             return Err(EditError::StaleRequest);
         }
