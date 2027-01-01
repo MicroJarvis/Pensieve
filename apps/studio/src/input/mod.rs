@@ -698,6 +698,18 @@ impl Dispatcher {
                 return consume(Owner::Layer(layer.id));
             }
             if self.widget_layer {
+                // Dock popups and overlays own text input, while Studio
+                // commands keep their normal keyboard scope. This preserves
+                // history, visibility and viewport navigation with a panel
+                // open without stealing local text edits handled above.
+                if let Some(shortcut) = Shortcut::from_event(self.platform, key, modifiers, pad)
+                    && (shortcut.primary
+                        || (key == Key::V
+                            && self.context.focus == pensieve_ui::commands::Focus::Tree))
+                    && let Some(entry) = self.registry.lookup(shortcut, &self.context)
+                {
+                    return self.execute(entry);
+                }
                 return pass(Owner::Widget);
             }
             let Some(shortcut) = Shortcut::from_event(self.platform, key, modifiers, pad) else {

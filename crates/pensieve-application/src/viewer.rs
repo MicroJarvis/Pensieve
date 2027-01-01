@@ -14,7 +14,7 @@ pub use pensieve_scene::{
     AssetId, LocalTransform, Mat4, NodeKind, PointVersion, Project, SceneNode, SceneNodeId,
 };
 use pensieve_scene::{EvaluatedScene, GraphError, ObjectId, SceneId};
-use pensieve_viewport::ModelRequest;
+use pensieve_viewport::{ModelRequest, ModelRequestError};
 
 /// The two graph nodes owned by the Studio document shell.
 pub const SCENE_ROOT: SceneNodeId = SceneNodeId(1);
@@ -682,6 +682,37 @@ impl Viewer {
         )
     }
 
+    /// Strict scene publication for the Studio frame loop. Every visible
+    /// instance must have an evaluation fenced by its current PointVersion.
+    /// The caller receives the version error instead of silently falling back
+    /// to a resident or source-only request.
+    pub fn scene_request_with_evaluated_map_strict(
+        &self,
+        size: [u32; 2],
+        evaluated: &BTreeMap<SceneNodeId, Arc<EvaluatedScene>>,
+    ) -> Result<Option<ModelRequest>, ModelRequestError> {
+        let Some(mut request) = self.scene_request(size) else {
+            return Ok(None);
+        };
+        let instances = request
+            .instances()
+            .ok_or(ModelRequestError::WrongAsset)?
+            .iter()
+            .map(|instance| instance.node)
+            .collect::<Vec<_>>();
+        for node in instances {
+            let scene = evaluated
+                .get(&node)
+                .ok_or(ModelRequestError::MissingEvaluation(node))?;
+            let expected = self
+                .target(node)
+                .map_err(|_| ModelRequestError::MissingEvaluation(node))?
+                .expected;
+            request = request.with_instance_evaluated_for_version(node, expected, scene.clone())?;
+        }
+        Ok(Some(request))
+    }
+
     /// Keep the original resident fast path for one unmodified instance.
     pub fn viewport_request(&self, size: [u32; 2]) -> Option<ModelRequest> {
         let request = self.scene_request(size)?;
@@ -719,6 +750,42 @@ impl Viewer {
         evaluated: Arc<EvaluatedScene>,
     ) -> Option<ModelRequest> {
         self.request(size)?.with_evaluated(evaluated).ok()
+    }
+
+    /// Strict single-instance publication used by Studio even when the scene
+    /// has only one visible node. This keeps the single-model path on the same
+    /// evaluator and PointVersion fence as the composite path.
+    pub fn request_with_evaluated_for_version(
+        &self,
+        size: [u32; 2],
+        node: SceneNodeId,
+        expected: PointVersion,
+        evaluated: Arc<EvaluatedScene>,
+    ) -> Result<Option<ModelRequest>, ModelRequestError> {
+        let Some(request) = self.request(size) else {
+            return Ok(None);
+        };
+        let current = self
+            .target(node)
+            .map_err(|_| ModelRequestError::MissingEvaluation(node))?;
+        if current.expected != expected {
+            return Err(ModelRequestError::StalePointVersion {
+                node,
+                expected,
+                actual: current.expected,
+            });
+        }
+        if evaluated.source_version() != expected {
+            return Err(ModelRequestError::StalePointVersion {
+                node,
+                expected,
+                actual: evaluated.source_version(),
+            });
+        }
+        request
+            .with_evaluated(evaluated)
+            .map(Some)
+            .map_err(|_| ModelRequestError::WrongAsset)
     }
 }
 

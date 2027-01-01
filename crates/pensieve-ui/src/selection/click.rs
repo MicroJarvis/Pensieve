@@ -14,7 +14,7 @@ use pensieve_viewport::{
     DoubleBuffer, ModelRequest, ProjectionMode, ReadFrame,
     click::{PixelBrush, PixelPolygon, PixelRect, PixelViewport},
 };
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClickAction {
@@ -122,6 +122,8 @@ pub struct ClickViewport {
     path: Vec<Pos2>,
     dirty: bool,
     last: Option<ClickRecord>,
+    selection_history: Vec<BTreeSet<pensieve_scene::StablePointId>>,
+    selection_cursor: usize,
 }
 
 // DragValue clamps parsed NaN and infinities to finite endpoints before
@@ -177,6 +179,8 @@ impl ClickViewport {
             path: Vec::new(),
             dirty: false,
             last: None,
+            selection_history: vec![BTreeSet::new()],
+            selection_cursor: 0,
         })
     }
 
@@ -216,6 +220,67 @@ impl ClickViewport {
 
     pub fn selection(&self) -> &SelectionSet {
         &self.selection
+    }
+
+    pub fn selected_ids(&self, node: SceneNodeId) -> BTreeSet<pensieve_scene::StablePointId> {
+        self.selection.selected_ids(node).unwrap_or_default()
+    }
+
+    fn record_selection(
+        &mut self,
+        before: BTreeSet<pensieve_scene::StablePointId>,
+        after: BTreeSet<pensieve_scene::StablePointId>,
+    ) {
+        if before == after {
+            return;
+        }
+        self.selection_history.truncate(self.selection_cursor + 1);
+        self.selection_history.push(after);
+        self.selection_cursor = self.selection_history.len() - 1;
+    }
+
+    fn restore_selection_snapshot(
+        &mut self,
+        gpu: &Gpu,
+        node: SceneNodeId,
+        ids: &BTreeSet<pensieve_scene::StablePointId>,
+    ) -> Result<(), Failure> {
+        let display = self.shown.as_ref().ok_or(EditError::StaleFrame)?;
+        let lease = self.lease.ok_or(EditError::StaleLease)?;
+        let active = self.run.pick_instance(lease, &display.frame, node)?;
+        self.selection
+            .replace_ids(gpu, &active, ids.iter().copied())?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn restore_ids(
+        &mut self,
+        gpu: &Gpu,
+        node: SceneNodeId,
+        ids: &BTreeSet<pensieve_scene::StablePointId>,
+    ) -> Result<(), Failure> {
+        self.restore_selection_snapshot(gpu, node, ids)
+    }
+
+    pub fn undo_selection(&mut self, gpu: &Gpu, node: SceneNodeId) -> Result<bool, Failure> {
+        if self.selection_cursor == 0 {
+            return Ok(false);
+        }
+        let target = self.selection_history[self.selection_cursor - 1].clone();
+        self.restore_selection_snapshot(gpu, node, &target)?;
+        self.selection_cursor -= 1;
+        Ok(true)
+    }
+
+    pub fn redo_selection(&mut self, gpu: &Gpu, node: SceneNodeId) -> Result<bool, Failure> {
+        if self.selection_cursor + 1 >= self.selection_history.len() {
+            return Ok(false);
+        }
+        let target = self.selection_history[self.selection_cursor + 1].clone();
+        self.restore_selection_snapshot(gpu, node, &target)?;
+        self.selection_cursor += 1;
+        Ok(true)
     }
     pub fn last_record(&self) -> Option<&ClickRecord> {
         self.last.as_ref()
@@ -385,6 +450,7 @@ impl ClickViewport {
         {
             return Err(EditError::StaleFrame.into());
         }
+        let before_selection = self.selected_ids(record.instance);
         let active = self.run.pick_instance(
             self.lease.ok_or(EditError::StaleLease)?,
             &record.frame,
@@ -616,6 +682,7 @@ impl ClickViewport {
         self.cancel_gesture();
         self.dirty = true;
         self.last = Some(normalized);
+        self.record_selection(before_selection, self.selected_ids(record.instance));
         Ok(())
     }
 

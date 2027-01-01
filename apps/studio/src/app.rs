@@ -785,7 +785,8 @@ pub(crate) struct Studio {
     leaving: Option<pensieve_ui::exit::PendingExit>,
     pub(crate) export: Option<export::Session>,
     editor: Option<pensieve_studio::editor::Workspace>,
-    editor_view: Option<EditorViewState>,
+    editor_document: Option<StudioDocument>,
+    editor_escape: bool,
     evaluated_instances: std::collections::BTreeMap<
         pensieve_application::viewer::SceneNodeId,
         Arc<pensieve_scene::EvaluatedScene>,
@@ -829,10 +830,35 @@ pub(crate) struct Studio {
     pub(crate) preferences: pensieve_studio::preferences::UiPreferences,
 }
 
-struct EditorViewState {
-    camera: Option<Navigation>,
-    selected: std::collections::BTreeSet<pensieve_application::viewer::SceneNodeId>,
-    active: Option<pensieve_application::viewer::SceneNodeId>,
+struct StudioDocument {
+    document: Document,
+}
+
+impl StudioDocument {
+    fn from_viewer(studio: &Studio) -> Result<Self, String> {
+        let scene = studio.viewer_scene();
+        let points = scene
+            .versions()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|version| {
+                let host = studio
+                    .viewer
+                    .resolve(version)
+                    .map_err(|error| error.to_string())?;
+                let snapshot = host
+                    .points()
+                    .snapshot_at(version)
+                    .map_err(|error| format!("{error:?}"))?;
+                pensieve_scene::AssetPoints::restore(snapshot)
+                    .map(Arc::new)
+                    .map_err(|error| format!("{error:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Document::new(scene, points)
+            .map(|document| Self { document })
+            .map_err(|error| error.to_string())
+    }
 }
 
 impl Studio {
@@ -849,7 +875,6 @@ impl Studio {
         let assets = brush.assets(&gpu);
         let telemetry = telemetry::sampler_for_gpu(&gpu);
         let image = pensieve_ui::register_viewport(&mut renderer.write(), preview.startup());
-        eprintln!("egui register image={image:?}");
         let viewer = Viewer::new(gpu);
         Ok(Self {
             owner,
@@ -892,7 +917,8 @@ impl Studio {
             leaving: None,
             export: None,
             editor: None,
-            editor_view: None,
+            editor_document: None,
+            editor_escape: false,
             evaluated_instances: Default::default(),
             training: None,
             input: None,
@@ -944,11 +970,12 @@ impl Studio {
         if self.editor.is_some() {
             return;
         }
-        self.editor_view = Some(EditorViewState {
-            camera: self.input.as_ref().map(|dispatch| dispatch.camera()),
-            selected: self.targets.selected().clone(),
-            active: self.targets.active(),
-        });
+        if self.editor_document.is_none()
+            && self.viewer.project().is_some()
+            && let Ok(document) = StudioDocument::from_viewer(self)
+        {
+            self.editor_document = Some(document);
+        }
         self.editor = Some(Default::default());
     }
 
@@ -959,51 +986,72 @@ impl Studio {
     fn refresh_evaluated_instances(
         &mut self,
         nodes: impl IntoIterator<Item = pensieve_application::viewer::SceneNodeId>,
-    ) {
+    ) -> Result<(), String> {
         let nodes = nodes.into_iter().collect::<std::collections::BTreeSet<_>>();
         self.evaluated_instances
             .retain(|node, _| nodes.contains(node));
-        let mut sources = std::collections::BTreeMap::new();
-        for node in nodes {
-            let Ok(target) = self.viewer.target(node) else {
-                continue;
-            };
-            if self
-                .evaluated_instances
-                .get(&node)
-                .is_some_and(|scene| scene.source_version() == target.expected)
-            {
-                continue;
-            }
-            let Some(host) = self.assets.get(target.expected.asset) else {
-                continue;
-            };
-            let source = sources.entry(target.expected).or_insert_with(|| {
-                host.points()
-                    .snapshot_at(target.expected)
-                    .ok()
-                    .map(Arc::new)
+        let current_scene = self
+            .viewer_scene()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let rebuild = self
+            .editor_document
+            .as_ref()
+            .is_none_or(|bridge| bridge.document.live().scene() != &current_scene);
+        if rebuild {
+            self.editor_document = Some(StudioDocument::from_viewer(self)?);
+            self.evaluated_instances.clear();
+        }
+        let bridge = self
+            .editor_document
+            .as_mut()
+            .ok_or("Studio document is unavailable")?;
+        let evaluated = bridge
+            .document
+            .evaluate_instances(nodes.iter().map(|node| node.0))
+            .map_err(|error| error.to_string())?;
+        for (node, scene) in evaluated {
+            let keep = self.evaluated_instances.get(&node).is_some_and(|old| {
+                old.source_version() == scene.source_version()
+                    && old.stack_version() == scene.stack_version()
             });
-            let Some(source) = source.clone() else {
-                continue;
-            };
-            if let Ok(scene) = pensieve_scene::EvaluatedScene::new(source, 0, None) {
-                self.evaluated_instances.insert(node, Arc::new(scene));
+            if !keep {
+                self.evaluated_instances.insert(node, scene);
             }
+        }
+        Ok(())
+    }
+
+    fn sync_editor_selection(
+        &mut self,
+        node: pensieve_application::viewer::SceneNodeId,
+        ids: std::collections::BTreeSet<pensieve_scene::StablePointId>,
+    ) {
+        let Some(bridge) = &mut self.editor_document else {
+            return;
+        };
+        let current = bridge
+            .document
+            .live()
+            .editor(node.0)
+            .map(|state| state.selected.clone())
+            .unwrap_or_default();
+        if current != ids {
+            let _ = bridge.document.select(node.0, ids);
         }
     }
 
     fn close_editor(&mut self, ctx: &egui::Context) {
-        let Some(view) = self.editor_view.take() else {
+        if self.editor.is_some() {
+            self.editor = None;
+        } else if self.editor_document.is_none() {
             return;
-        };
-        self.targets
-            .restore_selection(&mut self.viewer, view.selected, view.active);
-        if let Some(camera) = view.camera
-            && let Some(dispatch) = &mut self.input
-        {
-            dispatch.set_camera_immediate(camera);
         }
+        // Edit Run owns its worker connection and the point viewport owns a
+        // double buffer plus selection lease. Release both at the boundary,
+        // while leaving the latest Studio camera and tree selection intact.
+        self.suspend_selection();
+        self.viewport.suspend();
         ctx.request_repaint();
     }
 
@@ -2496,6 +2544,18 @@ impl eframe::App for Studio {
                 }
             )
         });
+        if escape && self.editor.is_some() {
+            self.editor_escape = true;
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        ..
+                    }
+                )
+            });
+        }
         // Inline rename owns Escape at the L1 shell boundary. Clear the draft
         // before global command arbitration sees the key so the original row
         // name is restored without dispatching viewport or scene commands.
@@ -2551,7 +2611,6 @@ impl eframe::App for Studio {
         let fit_bounds = self.focus_bounds(None);
         if let Some(dispatch) = &mut self.input {
             let covered = self.actions.is_some()
-                || self.editor.is_some()
                 || self.project.is_some()
                 || self.inspection.is_some()
                 || self.photos.is_some()
@@ -2820,6 +2879,11 @@ impl eframe::App for Studio {
                 self.actions = Some(panel);
             }
             return;
+        }
+        if self.editor_escape {
+            self.editor_escape = false;
+            self.editor.take();
+            self.close_editor(ui.ctx());
         }
         if let Some(mut editor) = self.editor.take() {
             let mut keep = true;
@@ -3227,44 +3291,76 @@ impl Studio {
                 self.hud.clear();
                 return;
             }
-            let local_tool = editing.is_some_and(|_asset| {
-                let tool = &self.selections[&node];
-                !(tool.uses_scene_click()
-                    || (tool.uses_scene_area()
-                        && self.input.as_ref().is_some_and(|dispatch| {
-                            dispatch.projection() == pensieve_viewport::ProjectionMode::Orthographic
-                        })))
-            });
-            let Some(request) = (if local_tool {
-                self.viewer.request(size)
-            } else {
-                let nodes = self
-                    .viewer
-                    .rows()
-                    .into_iter()
-                    .filter_map(|row| {
-                        (row.effective && matches!(row.node.kind, NodeKind::Instance(_)))
-                            .then_some(row.id)
-                    })
-                    .collect::<Vec<_>>();
-                if nodes.len() > 1 {
-                    self.refresh_evaluated_instances(nodes);
-                    self.viewer
-                        .scene_request_with_evaluated_map(size, &self.evaluated_instances)
-                        .or_else(|| self.viewer.viewport_request(size))
-                } else {
-                    self.viewer.viewport_request(size)
+            let nodes = self
+                .viewer
+                .rows()
+                .into_iter()
+                .filter_map(|row| {
+                    (row.effective && matches!(row.node.kind, NodeKind::Instance(_)))
+                        .then_some(row.id)
+                })
+                .collect::<Vec<_>>();
+            let request_result = self
+                .refresh_evaluated_instances(nodes.iter().copied())
+                .and_then(|()| {
+                    if editing.is_some() {
+                        Ok(self.viewer.viewport_request(size))
+                    } else if nodes.len() > 1 {
+                        self.viewer
+                            .scene_request_with_evaluated_map_strict(
+                                size,
+                                &self.evaluated_instances,
+                            )
+                            .map_err(|error| error.to_string())
+                    } else if let Some(only) = nodes.first().copied() {
+                        let target = self
+                            .viewer
+                            .target(only)
+                            .map_err(|error| error.to_string())?;
+                        let evaluated =
+                            self.evaluated_instances
+                                .get(&only)
+                                .cloned()
+                                .ok_or_else(|| {
+                                    format!("missing evaluated scene for node {}", only.0)
+                                })?;
+                        self.viewer
+                            .request_with_evaluated_for_version(
+                                size,
+                                only,
+                                target.expected,
+                                evaluated,
+                            )
+                            .map_err(|error| error.to_string())
+                    } else {
+                        Ok(None)
+                    }
+                });
+            let request = match request_result {
+                Ok(Some(request)) => request,
+                Ok(None) => {
+                    self.suspend_selection();
+                    self.controls.cancel();
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.suspend();
+                    }
+                    self.viewport.suspend();
+                    self.viewport_rect = None;
+                    self.hud.clear();
+                    return;
                 }
-            }) else {
-                self.suspend_selection();
-                self.controls.cancel();
-                if let Some(dispatch) = &mut self.input {
-                    dispatch.suspend();
+                Err(error) => {
+                    self.notice = Some(error);
+                    self.suspend_selection();
+                    self.controls.cancel();
+                    if let Some(dispatch) = &mut self.input {
+                        dispatch.suspend();
+                    }
+                    self.viewport.suspend();
+                    self.viewport_rect = None;
+                    self.hud.clear();
+                    return;
                 }
-                self.viewport.suspend();
-                self.viewport_rect = None;
-                self.hud.clear();
-                return;
             };
             let origin = egui::pos2(
                 (rect.left() * ppp).round() / ppp,
@@ -3286,12 +3382,7 @@ impl Studio {
                 self.viewer.target(node).ok().map(|t| t.expected.asset)
             };
             let request = if let Some(_asset) = navigation_asset {
-                if self.active.replace(node) != Some(node) {
-                    self.controls.reset_view();
-                    if let Some(dispatch) = &mut self.input {
-                        dispatch.reset_view();
-                    }
-                }
+                self.active = Some(node);
                 let live_navigation = if let Some(dispatch) = &mut self.input {
                     if self.export.is_some() || (self.shell.covered() && !diagnostic) {
                         dispatch.suspend();
@@ -3360,6 +3451,11 @@ impl Studio {
                 self.viewport
                     .update(&self.viewer, &self.brush, request.clone())
             };
+            if editing.is_some()
+                && let Some(selection) = self.selections.get(&node)
+            {
+                self.sync_editor_selection(node, selection.selected_ids(node));
+            }
             let (frame, displayed) = match sample {
                 Ok(Some(sample)) => {
                     if sample.1 != request {
@@ -3625,9 +3721,9 @@ impl Studio {
             | scene_bridge::SceneBridgeError::TransformTarget(_) => {
                 self.error = Some(self.tr("scene.transform_invalid").into());
             }
-            scene_bridge::SceneBridgeError::Gpu(_)
-            | scene_bridge::SceneBridgeError::InjectedFailure => {
-                self.notice = Some(error.to_string())
+            scene_bridge::SceneBridgeError::Gpu(error) => self.notice = Some(error.to_string()),
+            scene_bridge::SceneBridgeError::InjectedFailure => {
+                self.notice = Some("scene transaction publish was rejected".into())
             }
             scene_bridge::SceneBridgeError::NoOp => (),
             _ => self.error = Some(error.to_string()),

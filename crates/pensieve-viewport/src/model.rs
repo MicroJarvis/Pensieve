@@ -49,11 +49,31 @@ pub struct ModelRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModelRequestError {
     WrongAsset,
+    StalePointVersion {
+        node: SceneNodeId,
+        expected: PointVersion,
+        actual: PointVersion,
+    },
+    MissingEvaluation(SceneNodeId),
 }
 
 impl std::fmt::Display for ModelRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "model request error: {self:?}")
+        match self {
+            Self::StalePointVersion {
+                node,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "stale point version for node {}: expected {:?}, got {:?}",
+                node.0, expected, actual
+            ),
+            Self::MissingEvaluation(node) => {
+                write!(f, "missing evaluated scene for node {}", node.0)
+            }
+            Self::WrongAsset => write!(f, "model request error: wrong asset"),
+        }
     }
 }
 
@@ -194,7 +214,11 @@ impl ModelRequest {
         evaluated: Arc<EvaluatedScene>,
     ) -> Result<Self, ModelRequestError> {
         if evaluated.source_version() != expected {
-            return Err(ModelRequestError::WrongAsset);
+            return Err(ModelRequestError::StalePointVersion {
+                node,
+                expected,
+                actual: evaluated.source_version(),
+            });
         }
         self.with_instance_evaluated(node, evaluated)
     }

@@ -459,7 +459,7 @@ impl Studio {
             return;
         }
         if command == Visibility {
-            if self.shell.rename.is_some() || self.shell.covered() {
+            if self.shell.rename.is_some() {
                 return;
             }
             let Some(id) = self.targets.active().or(self.viewer.preview()) else {
@@ -476,7 +476,63 @@ impl Studio {
             if self.scene_read_only() {
                 return;
             }
+            // Asset graph transactions must remain on the single SceneBridge
+            // stream. A temporary point selection is independent and only
+            // consumes history when the next scene transaction is not an
+            // asset attach/replace/reimport.
             let asset_edit = self.scene_bridge.asset_history(command == Undo);
+            if !asset_edit
+                && self.selecting
+                && let Some(node) = self.targets.active().or(self.viewer.preview())
+            {
+                let changed = if let Some(document) = &mut self.editor_document {
+                    if command == Undo {
+                        document.document.undo().map_err(|error| error.to_string())
+                    } else {
+                        document.document.redo().map_err(|error| error.to_string())
+                    }
+                } else {
+                    Ok(false)
+                };
+                match changed {
+                    Ok(true) => {
+                        let ids = self
+                            .editor_document
+                            .as_ref()
+                            .and_then(|document| document.document.live().editor(node.0).ok())
+                            .map(|state| state.selected.clone())
+                            .unwrap_or_default();
+                        if let Some(selection) = self.selections.get_mut(&node)
+                            && let Err(error) = selection.restore_ids(self.viewer.gpu(), node, &ids)
+                        {
+                            self.error = Some(error.to_string());
+                        }
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.error = Some(error);
+                        return;
+                    }
+                }
+                let changed = if let Some(selection) = self.selections.get_mut(&node) {
+                    if command == Undo {
+                        selection.undo_selection(self.viewer.gpu(), node)
+                    } else {
+                        selection.redo_selection(self.viewer.gpu(), node)
+                    }
+                } else {
+                    Ok(false)
+                };
+                match changed {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        return;
+                    }
+                }
+            }
             let result = if command == Undo {
                 self.scene_bridge.undo(&mut self.viewer)
             } else {
@@ -629,7 +685,8 @@ impl Studio {
         self.targets = Default::default();
         self.selections.clear();
         self.editor = None;
-        self.editor_view = None;
+        self.editor_document = None;
+        self.editor_escape = false;
         self.evaluated_instances.clear();
         self.load = None;
         self.path = None;
