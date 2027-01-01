@@ -3268,7 +3268,9 @@ impl Studio {
                     return;
                 }
                 Err(e) => {
-                    self.notice = Some(format!("Viewport unavailable: {e}"));
+                    self.notice = Some(format!(
+                        "Viewport budget fallback: keeping the last valid frame at its previous resolution ({e})"
+                    ));
                     if let Some(sample) = self.viewport.fallback(&request) {
                         sample
                     } else {
@@ -3988,11 +3990,8 @@ impl Viewport {
             .filter(|(_, shown_request)| *shown_request == request))
     }
 
-    fn fallback(&self, request: &ModelRequest) -> Option<Sample> {
-        self.shown
-            .clone()
-            .zip(self.shown_request.clone())
-            .filter(|(_, shown_request)| shown_request == request)
+    fn fallback(&self, _request: &ModelRequest) -> Option<Sample> {
+        self.shown.clone().zip(self.shown_request.clone())
     }
 }
 

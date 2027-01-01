@@ -108,6 +108,7 @@ pub struct OptimizerProgress {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
     NotReady,
+    Budget,
     InStep,
     Unflushed,
     Synchronization,

@@ -160,7 +160,7 @@ impl FixedTrainer {
         Gpu::global_ledger()
             .ok_or(StepError::InvalidModel)?
             .reserve_kind(pensieve_gpu::AllocationKind::Densification, bytes)
-            .map_err(|_| StepError::InvalidModel)
+            .map_err(|_| StepError::Budget)
     }
 
     pub fn checkpoint(&self) -> Result<Checkpoint, StepError> {
@@ -286,7 +286,11 @@ impl FixedTrainer {
         self.trainer.adam = adam;
         self.stats_step = step;
         self.trainer.step = step;
-        drop(densification.commit());
+        drop(
+            densification
+                .commit_checked()
+                .map_err(|_| StepError::Budget)?,
+        );
         Ok(StepReport {
             step,
             sample,

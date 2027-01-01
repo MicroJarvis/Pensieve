@@ -168,12 +168,14 @@ pub(super) fn advance(
     let densification = Gpu::global_ledger()
         .ok_or(Rejection::Upload)?
         .reserve_kind(pensieve_gpu::AllocationKind::Densification, bytes)
-        .map_err(|_| Rejection::Upload)?;
+        .map_err(|_| Rejection::Budget)?;
     let mut replacement = viewer
         .restore_fixed(state, fixed.schedule)
         .map_err(|_| Rejection::Readback)?;
     replacement.trainer.bounds = fixed.trainer.bounds;
-    let densification = densification.commit();
+    let densification = densification
+        .commit_checked()
+        .map_err(|_| Rejection::Budget)?;
     *fixed = replacement;
     drop(densification);
     Ok((report, observed))

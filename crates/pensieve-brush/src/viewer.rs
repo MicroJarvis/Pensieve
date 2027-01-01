@@ -216,7 +216,7 @@ impl BrushViewer {
                     let charge = gpu
                         .ledger()
                         .reserve_kind(pensieve_gpu::AllocationKind::Sorting, bytes * 2)?
-                        .commit();
+                        .commit_checked()?;
                     let _order = store.cpu_ledger().reserve_kind(
                         pensieve_gpu::AllocationKind::Sorting,
                         model.n as u64 * 4 + if transformed { bytes } else { 0 },
@@ -529,7 +529,7 @@ impl Model {
             (
                 create_tensor_from_slice(&ids, device, uint),
                 ids.len() as u32,
-                Some(charge.commit()),
+                Some(charge.commit_checked()?),
             )
         };
         self.project(

@@ -577,12 +577,13 @@ impl<'a> Run<'a> {
         let _staging = self
             .store
             .gpu
-            .ledger()
+            .asset_store()
+            .cpu_ledger()
             .reserve_kind(
                 pensieve_gpu::AllocationKind::SaveStaging,
                 bytes.len() as u64,
             )?
-            .commit();
+            .commit_checked()?;
         let mut stage = tempfile::NamedTempFile::new_in(&path)?;
         stage.write_all(&bytes)?;
         stage.as_file().sync_all()?;

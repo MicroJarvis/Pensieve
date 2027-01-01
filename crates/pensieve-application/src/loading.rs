@@ -364,15 +364,21 @@ impl Job<'_> {
         batch: usize,
     ) -> Result<PendingUpload, LoadError> {
         let mut batch = batch.max(1);
+        let mut retried_after_single_reclaim = false;
         loop {
             match self.store.begin(self.id, count, k, batch) {
                 Ok(upload) => return Ok(upload),
                 Err(error @ AssetError::Allocation(AllocationError::Budget(_))) => {
                     self.store.reclaim_for_admission();
                     if batch == 1 {
-                        return Err(error.into());
+                        if retried_after_single_reclaim {
+                            return Err(error.into());
+                        }
+                        retried_after_single_reclaim = true;
+                    } else {
+                        batch = batch.div_ceil(2);
+                        retried_after_single_reclaim = false;
                     }
-                    batch = batch.div_ceil(2);
                 }
                 Err(error) => return Err(error.into()),
             }

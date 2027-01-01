@@ -487,7 +487,7 @@ impl Export {
         path: PathBuf,
         publication: Publication,
     ) -> Result<Self, Failure> {
-        let staging = Gpu::global_ledger()
+        let staging = Gpu::global_cpu_ledger()
             .map(|ledger| {
                 let bytes = match format {
                     Format::Ply(_) => {
@@ -499,9 +499,13 @@ impl Export {
                 };
                 ledger
                     .reserve_kind(AllocationKind::SaveStaging, bytes)
-                    .map(|reservation| reservation.commit())
                     .map_err(|error| {
-                        Failure::Io(format!("GPU SaveStaging budget exceeded: {error}"))
+                        Failure::Io(format!("Host SaveStaging budget exceeded: {error}"))
+                    })
+                    .and_then(|reservation| {
+                        reservation.commit_checked().map_err(|error| {
+                            Failure::Io(format!("Host SaveStaging allocation failed: {error}"))
+                        })
                     })
             })
             .transpose()?;

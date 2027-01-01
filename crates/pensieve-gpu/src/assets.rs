@@ -151,13 +151,15 @@ impl AssetManager {
         match self.parameters.lock().unwrap().get_mut(&id) {
             None => Err(AssetError::Missing(id)),
             Some(p) if p.retiring => Err(AssetError::Retiring(id)),
-            Some(p) => {
-                // A previously detached version can be attached again by an
-                // undo, redo, or replacement. Clear the stale eviction mark
-                // before admission retries inspect the upload table.
-                p.detached = false;
-                Ok(())
-            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn attach(&self, id: AssetId) {
+        if let Some(parameters) = self.parameters.lock().unwrap().get_mut(&id) {
+            // Clear the stale eviction mark only after every graph validation
+            // and mutation that can still fail has completed.
+            parameters.detached = false;
         }
     }
 
@@ -444,10 +446,14 @@ impl Gpu {
         if self.assets.scenes.contains_key(&id) {
             return Err(AssetError::DuplicateScene(id));
         }
-        for asset in project.referenced_assets() {
+        let assets = project.referenced_assets().collect::<BTreeSet<_>>();
+        for &asset in &assets {
             self.assets.live(asset)?;
         }
         self.assets.scenes.insert(id, project);
+        for asset in assets {
+            self.assets.attach(asset);
+        }
         Ok(())
     }
 
@@ -471,6 +477,9 @@ impl Gpu {
             self.assets.live(asset)?;
         }
         self.assets.scenes.insert(scene, project);
+        for &asset in new.difference(&old) {
+            self.assets.attach(asset);
+        }
         for &asset in old.difference(&new) {
             self.assets.retire_if_unused(asset);
         }
@@ -513,6 +522,7 @@ impl Gpu {
             project.remove_asset(asset)?;
             return Err(error.into());
         }
+        self.assets.attach(asset);
         Ok(())
     }
 
@@ -525,7 +535,14 @@ impl Gpu {
         if let NodeKind::Instance(asset) = node.kind {
             self.assets.live(asset)?;
         }
+        let asset = match node.kind {
+            NodeKind::Instance(asset) => Some(asset),
+            _ => None,
+        };
         self.assets.scene_mut(scene)?.add_node(id, node)?;
+        if let Some(asset) = asset {
+            self.assets.attach(asset);
+        }
         Ok(())
     }
 
@@ -551,6 +568,7 @@ impl Gpu {
         self.assets
             .scene_mut(scene)?
             .replace_instance(node, expected, asset, name)?;
+        self.assets.attach(asset);
         self.assets.retire_if_unused(expected);
         Ok(())
     }
@@ -588,6 +606,7 @@ impl Gpu {
         self.assets
             .scene_mut(scene)?
             .add_training_run(id, dataset, asset)?;
+        self.assets.attach(asset);
         Ok(())
     }
 

@@ -1,4 +1,6 @@
 //! Logical byte accounting. Pool pages and driver allocations are observed separately.
+#[cfg(any(test, feature = "fault-injection"))]
+use std::sync::MutexGuard;
 use std::sync::{Arc, Mutex};
 
 /// Point capacity supplements the hard logical byte ceiling.
@@ -157,6 +159,9 @@ pub enum AllocationFault {
     Allocation,
     DeviceLost,
 }
+
+#[cfg(any(test, feature = "fault-injection"))]
+static FAULT_SCOPE_LOCK: Mutex<()> = Mutex::new(());
 
 impl AllocationKind {
     pub const fn as_str(self) -> &'static str {
@@ -370,13 +375,18 @@ impl AllocationLedger {
     /// reservation is still taken first and is rolled back when the managed
     /// creation observes the failure. This hook is intentionally one-shot.
     #[cfg(any(test, feature = "fault-injection"))]
-    pub fn inject_next_fault(&self, kind: AllocationKind, fault: AllocationFault) {
+    fn inject_next_fault(&self, kind: AllocationKind, fault: AllocationFault) {
         self.state.lock().unwrap().faults.push((kind, fault));
     }
 
     #[cfg(any(test, feature = "fault-injection"))]
     pub(crate) fn take_fault(&self, kind: AllocationKind) -> Option<AllocationFault> {
         let mut account = self.state.lock().unwrap();
+        Self::take_fault_locked(&mut account, kind)
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    fn take_fault_locked(account: &mut Account, kind: AllocationKind) -> Option<AllocationFault> {
         let index = account
             .faults
             .iter()
@@ -390,6 +400,7 @@ impl AllocationLedger {
     pub fn fault_scope(&self) -> FaultScope {
         FaultScope {
             ledger: self.clone(),
+            _serial: FAULT_SCOPE_LOCK.lock().unwrap(),
         }
     }
 
@@ -425,7 +436,9 @@ impl AllocationLedger {
         kind: AllocationKind,
         bytes: u64,
     ) -> Result<Reservation, OverBudget> {
-        self.reserve_locked(&mut self.state.lock().unwrap(), bytes, 0, kind)
+        let mut account = self.state.lock().unwrap();
+        let pending = self.reserve_locked(&mut account, bytes, 0, kind)?;
+        Ok(attach_scoped_fault(&mut account, kind, pending))
     }
 
     pub fn reserve_model(&self, bytes: u64, points: u64) -> Result<Reservation, crate::AssetError> {
@@ -505,6 +518,8 @@ impl AllocationLedger {
             points,
             kind,
             active: false,
+            #[cfg(any(test, feature = "fault-injection"))]
+            fault: None,
         }))
     }
 
@@ -522,6 +537,7 @@ impl AllocationLedger {
 #[must_use]
 pub struct FaultScope {
     ledger: AllocationLedger,
+    _serial: MutexGuard<'static, ()>,
 }
 
 #[cfg(any(test, feature = "fault-injection"))]
@@ -545,6 +561,8 @@ struct Charge {
     active: bool,
     points: u64,
     kind: AllocationKind,
+    #[cfg(any(test, feature = "fault-injection"))]
+    fault: Option<AllocationFault>,
 }
 
 impl Drop for Charge {
@@ -623,12 +641,26 @@ impl Reservation {
             points: 0, // staging bytes never own model capacity
             kind,
             active: false,
+            #[cfg(any(test, feature = "fault-injection"))]
+            fault: self.0.fault.take(),
         }))
     }
 
-    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0.bytes
+    }
+
     pub(crate) fn kind(&self) -> AllocationKind {
         self.0.kind
+    }
+
+    pub(crate) fn matches_ledger(&self, ledger: &AllocationLedger) -> bool {
+        Arc::ptr_eq(&self.0.ledger.state, &ledger.state)
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn take_fault(&mut self) -> Option<AllocationFault> {
+        self.0.fault.take()
     }
 
     pub fn commit(self) -> Allocation {
@@ -654,6 +686,44 @@ impl Reservation {
         }
         Allocation { charge }
     }
+
+    /// Commit after consuming any scoped synthetic fault. Production builds
+    /// compile this as the same single ledger transition as [`Self::commit`].
+    pub fn commit_checked(self) -> Result<Allocation, crate::AllocationError> {
+        commit_checked(self)
+    }
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn attach_scoped_fault(
+    account: &mut Account,
+    kind: AllocationKind,
+    mut pending: Reservation,
+) -> Reservation {
+    pending.0.fault = AllocationLedger::take_fault_locked(account, kind);
+    pending
+}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+fn attach_scoped_fault(
+    _account: &mut Account,
+    _kind: AllocationKind,
+    pending: Reservation,
+) -> Reservation {
+    pending
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn commit_checked(mut pending: Reservation) -> Result<Allocation, crate::AllocationError> {
+    if let Some(fault) = pending.take_fault() {
+        return Err(crate::AllocationError::Injected(fault));
+    }
+    Ok(pending.commit())
+}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+fn commit_checked(pending: Reservation) -> Result<Allocation, crate::AllocationError> {
+    Ok(pending.commit())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -946,15 +1016,21 @@ mod tests {
         ] {
             for kind in kinds {
                 let ledger = AllocationLedger::new(budget);
-                ledger.inject_next_fault(kind, AllocationFault::Allocation);
+                let scope = ledger.fault_scope();
+                scope.inject_next_fault(kind, AllocationFault::Allocation);
                 let pending = ledger.reserve_kind(kind, 128).unwrap();
                 // The injected operation fails after admission. Dropping the
                 // pending transaction is the same rollback used by create.
-                assert_eq!(ledger.take_fault(kind), Some(AllocationFault::Allocation));
-                drop(pending);
+                assert!(matches!(
+                    pending.commit_checked(),
+                    Err(crate::AllocationError::Injected(
+                        AllocationFault::Allocation
+                    ))
+                ));
                 assert_eq!(ledger.snapshot().reserved, 0);
                 assert_eq!(ledger.snapshot().active, 0);
                 assert_eq!(ledger.breakdown(), AllocationBreakdown::default());
+                drop(scope);
 
                 let pending = ledger.reserve_kind(kind, 128).unwrap();
                 drop(pending); // cancellation before publication

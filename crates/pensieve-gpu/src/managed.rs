@@ -1,12 +1,21 @@
 #[cfg(any(test, feature = "fault-injection"))]
 use crate::AllocationFault;
-use crate::{Allocation, AllocationKind, Gpu, OverBudget};
+use crate::{Allocation, AllocationKind, AllocationLedger, Gpu, OverBudget, Reservation};
 use wgpu::{Buffer, BufferDescriptor, ErrorFilter, Texture, TextureDescriptor};
 
 #[derive(Debug)]
 pub enum AllocationError {
     Budget(OverBudget),
     Overflow,
+    ReservationLedger,
+    ReservationBytes {
+        requested: u64,
+        available: u64,
+    },
+    ReservationKind {
+        expected: AllocationKind,
+        actual: AllocationKind,
+    },
     #[cfg(any(test, feature = "fault-injection"))]
     Injected(AllocationFault),
     Device(wgpu::Error),
@@ -17,8 +26,26 @@ impl std::fmt::Display for AllocationError {
         match self {
             Self::Budget(e) => e.fmt(f),
             Self::Overflow => f.write_str("GPU size or allocation counter overflow"),
+            Self::ReservationLedger => f.write_str("reservation belongs to a different GPU ledger"),
+            Self::ReservationBytes {
+                requested,
+                available,
+            } => write!(
+                f,
+                "reservation covers {available} bytes but texture requires {requested} bytes"
+            ),
+            Self::ReservationKind { expected, actual } => write!(
+                f,
+                "reservation kind {actual} is invalid for a {expected} texture"
+            ),
             #[cfg(any(test, feature = "fault-injection"))]
-            Self::Injected(fault) => write!(f, "injected GPU fault: {fault:?}"),
+            Self::Injected(AllocationFault::Allocation) => {
+                f.write_str("injected GPU allocation failure")
+            }
+            #[cfg(any(test, feature = "fault-injection"))]
+            Self::Injected(AllocationFault::DeviceLost) => {
+                f.write_str("GPU device lost, reopen the project or restart the GPU session")
+            }
             Self::Device(e) => e.fmt(f),
         }
     }
@@ -81,16 +108,7 @@ impl Gpu {
         destroy: fn(&T),
         create: impl FnOnce(&wgpu::Device) -> T,
     ) -> Result<Managed<T>, AllocationError> {
-        #[cfg(any(test, feature = "fault-injection"))]
-        {
-            let kind = pending.kind();
-            if let Some(fault) = Gpu::global_ledger()
-                .expect("registered GPU")
-                .take_fault(kind)
-            {
-                return Err(AllocationError::Injected(fault));
-            }
-        }
+        let pending = consume_scoped_fault(pending)?;
         let device = handles.device();
         // Native wgpu scopes are per thread. Invalid placeholder handles must
         // never escape or be committed as live allocations.
@@ -151,6 +169,8 @@ impl Gpu {
         height: u32,
         pending: crate::Reservation,
     ) -> Result<Managed<Texture>, AllocationError> {
+        let bytes = target_bytes(width, height)?;
+        let pending = validate_target_reservation(self.ledger(), pending, bytes)?;
         let desc = TextureDescriptor {
             label: Some("Pensieve RGBA8"),
             size: wgpu::Extent3d {
@@ -189,9 +209,7 @@ impl Gpu {
         height: u32,
         usage: wgpu::TextureUsages,
     ) -> Result<Managed<Texture>, AllocationError> {
-        let bytes = (u64::from(width) * u64::from(height))
-            .checked_mul(4)
-            .ok_or(AllocationError::Overflow)?;
+        let bytes = target_bytes(width, height)?;
         let desc = TextureDescriptor {
             label: Some("Pensieve RGBA8"),
             size: wgpu::Extent3d {
@@ -228,5 +246,122 @@ impl Gpu {
         self.create_kind(kind, bytes, Texture::destroy, |device| {
             device.create_texture(desc)
         })
+    }
+}
+
+#[cfg(any(test, feature = "fault-injection"))]
+fn consume_scoped_fault(mut pending: Reservation) -> Result<Reservation, AllocationError> {
+    if let Some(fault) = pending.take_fault() {
+        return Err(AllocationError::Injected(fault));
+    }
+    Ok(pending)
+}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+fn consume_scoped_fault(pending: Reservation) -> Result<Reservation, AllocationError> {
+    Ok(pending)
+}
+
+fn target_bytes(width: u32, height: u32) -> Result<u64, AllocationError> {
+    (u64::from(width) * u64::from(height))
+        .checked_mul(4)
+        .ok_or(AllocationError::Overflow)
+}
+
+fn validate_target_reservation(
+    ledger: &AllocationLedger,
+    mut pending: Reservation,
+    bytes: u64,
+) -> Result<Reservation, AllocationError> {
+    if !pending.matches_ledger(ledger) {
+        return Err(AllocationError::ReservationLedger);
+    }
+    if pending.kind() != AllocationKind::Textures {
+        return Err(AllocationError::ReservationKind {
+            expected: AllocationKind::Textures,
+            actual: pending.kind(),
+        });
+    }
+    if pending.bytes() < bytes {
+        return Err(AllocationError::ReservationBytes {
+            requested: bytes,
+            available: pending.bytes(),
+        });
+    }
+    if pending.bytes() == bytes {
+        return Ok(pending);
+    }
+    let exact = pending.split_off(bytes);
+    drop(pending);
+    Ok(exact)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Budget;
+
+    fn ledger() -> AllocationLedger {
+        AllocationLedger::new(Budget::Custom(1024))
+    }
+
+    #[test]
+    fn target_reservation_rejects_foreign_ledger() {
+        let owner = ledger();
+        let foreign = ledger();
+        let pending = foreign.reserve_kind(AllocationKind::Textures, 64).unwrap();
+        assert!(matches!(
+            validate_target_reservation(&owner, pending, 64),
+            Err(AllocationError::ReservationLedger)
+        ));
+        assert_eq!(foreign.snapshot().reserved, 0);
+    }
+
+    #[test]
+    fn target_reservation_rejects_short_reservation() {
+        let owner = ledger();
+        let pending = owner.reserve_kind(AllocationKind::Textures, 63).unwrap();
+        assert!(matches!(
+            validate_target_reservation(&owner, pending, 64),
+            Err(AllocationError::ReservationBytes {
+                requested: 64,
+                available: 63,
+            })
+        ));
+        assert_eq!(owner.snapshot().reserved, 0);
+    }
+
+    #[test]
+    fn target_reservation_rejects_wrong_kind() {
+        let owner = ledger();
+        let pending = owner.reserve_kind(AllocationKind::Sorting, 64).unwrap();
+        assert!(matches!(
+            validate_target_reservation(&owner, pending, 64),
+            Err(AllocationError::ReservationKind {
+                expected: AllocationKind::Textures,
+                actual: AllocationKind::Sorting,
+            })
+        ));
+        assert_eq!(owner.snapshot().reserved, 0);
+    }
+
+    #[test]
+    fn target_reservation_accepts_and_trims_texture_charge() {
+        let owner = ledger();
+        let pending = owner.reserve_kind(AllocationKind::Textures, 96).unwrap();
+        let exact = validate_target_reservation(&owner, pending, 64).unwrap();
+        assert_eq!(exact.bytes(), 64);
+        assert_eq!(owner.snapshot().reserved, 64);
+        drop(exact);
+        assert_eq!(owner.snapshot().reserved, 0);
+    }
+
+    #[test]
+    fn device_lost_error_requests_reopen() {
+        assert!(
+            AllocationError::Injected(AllocationFault::DeviceLost)
+                .to_string()
+                .contains("reopen")
+        );
     }
 }
