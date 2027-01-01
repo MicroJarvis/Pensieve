@@ -5,6 +5,7 @@ use pensieve_application::viewer::SceneNodeId;
 use pensieve_application::{
     export::{DestinationIdentity, Source},
     loading::Load,
+    save_generation::SaveMonitor,
     scheduling::{Scheduler, Work},
     viewer::{
         AssetAction, AssetCard, AssetState, MergeHistory, NodeKind, PersistedAsset, Target, Viewer,
@@ -382,12 +383,32 @@ impl Mounted {
                 lease.metadata().format_version,
             ));
         }
+        // A verified v2 workspace is a native Studio document.  The external
+        // flag is reserved for a project with no assembled scene or a live
+        // workflow that still depends on external data.  Treating every disk
+        // project as external made normal v2 scenes read-only on re-open.
+        let external = match workspace.as_ref() {
+            None => true,
+            Some(workspace) => {
+                let assembled = workspace
+                    .document
+                    .live()
+                    .scene()
+                    .versions()
+                    .collect::<std::collections::BTreeSet<_>>();
+                workspace.workflow.dataset.is_some()
+                    || lease
+                        .gaussian_versions()?
+                        .into_iter()
+                        .any(|version| !assembled.contains(&version))
+            }
+        };
         Ok(Self {
             path,
             metadata: lease.metadata().clone(),
             lease: Some(Arc::new(lease)),
             reader,
-            external: true,
+            external,
             catalog: None,
             workspace,
         })
@@ -405,7 +426,23 @@ struct ProjectState {
     failure: Option<&'static str>,
     save_serial: u64,
     save_cancel: Option<Arc<AtomicBool>>,
+    save_monitor: Option<SaveMonitor<SaveProgress>>,
+    save_progress: Option<SaveProgress>,
     committed_generation: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SavePhase {
+    Staging,
+    Committing,
+    Published,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SaveProgress {
+    phase: SavePhase,
+    completed_units: usize,
+    total_units: usize,
 }
 
 struct SaveResult {
@@ -423,6 +460,7 @@ struct FrozenScene {
     scene: Scene,
     assets: Vec<Arc<pensieve_gpu::HostPoints>>,
     document_snapshot: Option<Document>,
+    source_path: Option<PathBuf>,
 }
 
 impl FrozenScene {
@@ -469,7 +507,20 @@ impl FrozenScene {
         Ok(())
     }
 
-    fn create(&self, path: &Path, original: Option<&Project>) -> Result<Project, ProjectError> {
+    fn create(
+        &self,
+        path: &Path,
+        original: Option<&Project>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Project, ProjectError> {
+        let check_cancel = || {
+            cancel
+                .load(Ordering::Acquire)
+                .then_some(ProjectError::Invalid("save cancelled"))
+        };
+        if let Some(error) = check_cancel() {
+            return Err(error);
+        }
         let id = format!(
             "studio-{}-{}",
             std::process::id(),
@@ -482,7 +533,7 @@ impl FrozenScene {
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or(ProjectError::Invalid("name"))?;
-        let destination = if path.exists() {
+        if path.exists() {
             // Confirm the destination's system lock before touching its tree.
             // A busy or malformed destination is left byte-for-byte intact.
             let _existing = Project::open(path)?;
@@ -497,32 +548,11 @@ impl FrozenScene {
                     .unwrap_or_default()
                     .as_nanos()
             ));
-            let created = Project::create_populated(&temporary, &id, name, |p| {
-                if let Some(source) = original {
-                    // Never silently drop training data or reconstruct lineage from guessed IDs.
-                    if !source.dataset_ids()?.is_empty() || !source.run_ids()?.is_empty() {
-                        return Err(ProjectError::Invalid("project tools required"));
-                    }
-                    for version in source.gaussian_versions()? {
-                        let asset = source.gaussian_asset(version)?;
-                        p.save_gaussian_asset(
-                            &asset.points,
-                            asset.index.lineage,
-                            asset.index.chunk_size,
-                        )?;
-                    }
-                    self.write_missing_assets(p)?;
-                    let workflow = source
-                        .load_scene()?
-                        .map_or_else(Workflow::default, |ws| ws.workflow);
-                    p.save_scene(&self.document(p)?, &workflow)?;
-                } else {
-                    self.write_missing_assets(p)?;
-                    p.save_scene(&self.document(p)?, &Workflow::default())?;
-                }
-                Ok(())
-            })?;
+            let created = self.create_copy(&temporary, name, original, cancel, &id)?;
             drop(created);
+            if let Some(error) = check_cancel() {
+                return Err(error);
+            }
             let backup = parent.join(format!(
                 ".pensieve-save-as-old-{}-{}",
                 std::process::id(),
@@ -537,35 +567,51 @@ impl FrozenScene {
                 return Err(error.into());
             }
             let _ = std::fs::remove_dir_all(backup);
-            return Project::open(path);
+            Project::open(path)
         } else {
-            path.to_owned()
-        };
-        Project::create_populated(&destination, &id, name, |p| {
-            if let Some(source) = original {
-                // Never silently drop training data or reconstruct lineage from guessed IDs.
-                if !source.dataset_ids()?.is_empty() || !source.run_ids()?.is_empty() {
-                    return Err(ProjectError::Invalid("project tools required"));
-                }
-                for version in source.gaussian_versions()? {
-                    let asset = source.gaussian_asset(version)?;
-                    p.save_gaussian_asset(
-                        &asset.points,
-                        asset.index.lineage,
-                        asset.index.chunk_size,
-                    )?;
-                }
-                self.write_missing_assets(p)?;
-                let workflow = source
-                    .load_scene()?
-                    .map_or_else(Workflow::default, |ws| ws.workflow);
-                p.save_scene(&self.document(p)?, &workflow)?;
+            self.create_copy(path, name, original, cancel, &id)
+        }
+    }
+
+    fn create_copy(
+        &self,
+        path: &Path,
+        name: &str,
+        original: Option<&Project>,
+        cancel: &Arc<AtomicBool>,
+        id: &str,
+    ) -> Result<Project, ProjectError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ProjectError::Invalid("save cancelled"));
+        }
+        let mut project =
+            if let (Some(_source), Some(source_path)) = (original, self.source_path.as_deref()) {
+                let mut copy = Project::restore(source_path, path)?;
+                // Restore retains the source identity and name.  Save As owns a
+                // fresh project identity while preserving all datasets, runs,
+                // history and assets copied from the source tree.
+                copy.rename(name)?;
+                copy
             } else {
-                self.write_missing_assets(p)?;
-                p.save_scene(&self.document(p)?, &Workflow::default())?;
+                Project::create(path, id, name)?
+            };
+        if cancel.load(Ordering::Acquire) {
+            return Err(ProjectError::Invalid("save cancelled"));
+        }
+        if original.is_some() {
+            self.write_missing_assets(&mut project)?;
+            let workflow = original
+                .and_then(|source| source.load_scene().ok().flatten())
+                .map_or_else(Workflow::default, |workspace| workspace.workflow);
+            if cancel.load(Ordering::Acquire) {
+                return Err(ProjectError::Invalid("save cancelled"));
             }
-            Ok(())
-        })
+            project.save_scene(&self.document(&project)?, &workflow)?;
+        } else {
+            self.write_missing_assets(&mut project)?;
+            project.save_scene(&self.document(&project)?, &Workflow::default())?;
+        }
+        Ok(project)
     }
 
     fn publish(
@@ -573,6 +619,7 @@ impl FrozenScene {
         project: Project,
         external: bool,
         cancel: Arc<AtomicBool>,
+        monitor: SaveMonitor<SaveProgress>,
     ) -> Result<i64, ProjectError> {
         let existing_versions = project.gaussian_versions()?;
         let workflow = if external {
@@ -612,7 +659,21 @@ impl FrozenScene {
             )?;
         }
         let worker_cancel = cancel.clone();
-        writer.start(4096, move |_| !worker_cancel.load(Ordering::Acquire))?;
+        let worker_monitor = monitor.clone();
+        writer.start(4096, move |progress| {
+            let completed_units = progress.completed_units;
+            let total_units = progress
+                .completed_units
+                .saturating_add(progress.new_blocks)
+                .saturating_add(progress.linked_blocks)
+                .max(1);
+            worker_monitor.report(SaveProgress {
+                phase: SavePhase::Staging,
+                completed_units,
+                total_units,
+            });
+            !worker_cancel.load(Ordering::Acquire)
+        })?;
         if cancel.load(Ordering::Acquire) {
             writer.cancel();
             return Err(ProjectError::Invalid("save cancelled"));
@@ -622,7 +683,17 @@ impl FrozenScene {
             return Err(ProjectError::Invalid("save cancelled"));
         }
         let generation = receipt.progress.generation;
+        monitor.report(SaveProgress {
+            phase: SavePhase::Committing,
+            completed_units: 1,
+            total_units: 1,
+        });
         writer.publish(&receipt)?;
+        monitor.report(SaveProgress {
+            phase: SavePhase::Published,
+            completed_units: 1,
+            total_units: 1,
+        });
         Ok(generation)
     }
 }
@@ -802,9 +873,21 @@ impl Studio {
         let mut records = Vec::new();
         let mut names = std::collections::BTreeMap::new();
         let mut disk_assets = Vec::new();
+        // Node names are the persisted Studio asset labels.  Seed them before
+        // adding fallback catalog names so opening a project cannot rename an
+        // asset to an implementation-derived `asset-*` label.
+        for node in &scene.nodes {
+            if let Some(instance) = node.instance() {
+                names
+                    .entry(instance.version.asset)
+                    .or_insert_with(|| node.name.clone());
+            }
+        }
         for version in versions {
             let asset = project.gaussian_asset(version)?;
-            names.insert(version.asset, format!("asset-{}", version.asset.0));
+            names
+                .entry(version.asset)
+                .or_insert_with(|| format!("asset-{}", version.asset.0));
             records.push(PersistedAsset {
                 version,
                 parent: asset.index.lineage.parent_version,
@@ -817,13 +900,6 @@ impl Studio {
                     .collect(),
             });
             disk_assets.push(asset);
-        }
-        for node in &scene.nodes {
-            if let Some(instance) = node.instance() {
-                names
-                    .entry(instance.version.asset)
-                    .or_insert_with(|| node.name.clone());
-            }
         }
         let (graph, selected, preview, hidden, node_names, transforms, next_node) =
             Self::scene_graph(&scene, &names)?;
@@ -868,22 +944,24 @@ impl Studio {
             Some(Err(error)) => return Err(error),
             None => None,
         };
-        if self.viewer.scene_state().is_some() {
-            self.viewer
-                .close_scene()
-                .map_err(|_| ProjectError::Changed)?;
-            self.viewer.collect_released_assets();
-        }
         let mut uploaded = Vec::new();
         for asset in &disk_assets {
+            if let Some(current) = self
+                .viewer
+                .gpu()
+                .asset_store()
+                .get(asset.index.version.asset)
+            {
+                if current.points().version() == asset.index.version {
+                    continue;
+                }
+                return Err(ProjectError::Changed);
+            }
             if let Err(error) = self.upload_persisted_asset(asset) {
                 for id in uploaded {
                     let _ = self.viewer.gpu().release_asset(id);
                 }
                 self.viewer.collect_released_assets();
-                if let Some((state, old_assets)) = backup.clone() {
-                    self.restore_scene_backup(state, old_assets)?;
-                }
                 return Err(error);
             }
             uploaded.push(asset.index.version.asset);
@@ -899,13 +977,28 @@ impl Studio {
                 let _ = self.viewer.gpu().release_asset(id);
             }
             self.viewer.collect_released_assets();
-            if let Some((state, old_assets)) = backup {
+            let still_old = backup.as_ref().is_some_and(|(state, _)| {
+                self.viewer
+                    .scene_state()
+                    .is_some_and(|current| current.project == state.project)
+            });
+            if !still_old && let Some((state, old_assets)) = backup {
                 self.restore_scene_backup(state, old_assets)?;
             }
             return Err(ProjectError::Invalid("GPU scene assembly failed"));
         }
         self.viewer.collect_released_assets();
-        let document = workspace.document.clone();
+        let mut document = workspace.document.clone();
+        let instance_ids = document
+            .live()
+            .scene()
+            .nodes
+            .iter()
+            .filter_map(|node| node.instance().map(|_| node.id))
+            .collect::<Vec<_>>();
+        document
+            .evaluate_instances(instance_ids)
+            .map_err(|_| ProjectError::Invalid("scene evaluation failed"))?;
         let (history_bytes_cache, history_entry_bytes) =
             StudioDocument::calculate_history_bytes(&document);
         Ok(Some(StudioDocument {
@@ -1118,10 +1211,16 @@ impl Studio {
             .as_ref()
             .filter(|document| document.document.live().scene() == &scene)
             .map(|document| document.document.clone());
+        let source_path = self
+            .document
+            .mounted
+            .as_ref()
+            .map(|mounted| mounted.path.clone());
         let frozen = FrozenScene {
             scene,
             assets,
             document_snapshot,
+            source_path,
         };
         let current = self.document.mounted.as_mut();
         let Some(path) = destination
@@ -1139,7 +1238,7 @@ impl Studio {
         // Clone the pinned input, never reopen a mutable pathname for Save As.
         let source = current
             .as_ref()
-            .filter(|m| m.external && destination.is_some())
+            .filter(|_| destination.is_some())
             .and_then(|m| m.lease.clone());
         let lease = if destination.is_none() {
             current.and_then(|m| m.lease.take())
@@ -1152,13 +1251,32 @@ impl Studio {
         let save_serial = self.document.save_serial;
         let cancel = Arc::new(AtomicBool::new(false));
         self.document.save_cancel = Some(cancel.clone());
+        let (monitor, _progress) = SaveMonitor::channel();
+        self.document.save_monitor = Some(monitor.clone());
+        self.document.save_progress = None;
         self.save_in_flight = for_exit;
         self.document.saving = Some(std::thread::spawn(move || {
             let (project, generation) = if destination.is_some() {
                 if external && source.is_none() {
                     return Err(ProjectError::Changed);
                 }
-                (frozen.create(&path, source.as_deref())?, 0)
+                monitor.report(SaveProgress {
+                    phase: SavePhase::Staging,
+                    completed_units: 0,
+                    total_units: 1,
+                });
+                let project = frozen.create(&path, source.as_deref(), &cancel)?;
+                monitor.report(SaveProgress {
+                    phase: SavePhase::Committing,
+                    completed_units: 1,
+                    total_units: 1,
+                });
+                monitor.report(SaveProgress {
+                    phase: SavePhase::Published,
+                    completed_units: 1,
+                    total_units: 1,
+                });
+                (project, 0)
             } else {
                 let generation = frozen.publish(
                     lease
@@ -1166,6 +1284,7 @@ impl Studio {
                         .ok_or(ProjectError::Changed)?,
                     external,
                     cancel.clone(),
+                    monitor.clone(),
                 )?;
                 (Project::open(&path)?, generation)
             };
@@ -1192,10 +1311,18 @@ impl Studio {
             return false;
         };
         cancel.store(true, Ordering::Release);
+        if let Some(monitor) = &self.document.save_monitor {
+            monitor.cancel();
+        }
         true
     }
 
     fn poll_save(&mut self, ctx: &egui::Context) {
+        if let Some(monitor) = &self.document.save_monitor
+            && let Some(progress) = monitor.take_progress()
+        {
+            self.document.save_progress = Some(progress);
+        }
         let Some(job) = &self.document.saving else {
             return;
         };
@@ -1211,18 +1338,28 @@ impl Studio {
                 let save_for_exit = self.save_in_flight;
                 self.save_in_flight = false;
                 self.document.save_cancel = None;
+                self.document.save_monitor = None;
                 self.document.failure = None;
+                self.document.save_progress = Some(SaveProgress {
+                    phase: SavePhase::Published,
+                    completed_units: 1,
+                    total_units: 1,
+                });
                 if result.serial == self.document.save_serial {
                     self.document.mounted = Some(result.mounted);
                     self.document.committed_generation = Some(result.generation);
                 }
-                if result.serial == self.document.save_serial && self.viewer_scene() == result.scene
-                {
-                    self.document.saved = Some(result.scene);
+                let scene_matches = self.viewer_scene() == result.scene;
+                if result.serial == self.document.save_serial && scene_matches {
+                    self.document.saved = Some(result.scene.clone());
                 }
                 self.document.untitled = false;
                 self.input.as_mut().unwrap().context.read_only = false;
-                if save_for_exit && let Some(pending) = self.exit_guard.take() {
+                if save_for_exit
+                    && result.serial == self.document.save_serial
+                    && scene_matches
+                    && let Some(pending) = self.exit_guard.take()
+                {
                     self.perform_pending_exit(pending, ctx);
                 }
             }
@@ -1230,6 +1367,8 @@ impl Studio {
                 let save_for_exit = self.save_in_flight;
                 self.save_in_flight = false;
                 self.document.save_cancel = None;
+                self.document.save_monitor = None;
+                self.document.save_progress = None;
                 self.recent_relocation = None;
                 if let Some(m) = &mut self.document.mounted
                     && m.lease.is_none()
@@ -1375,6 +1514,7 @@ pub(crate) struct Studio {
     pub(crate) test_picker: Option<(pensieve_studio::dialogs::Outcome, Vec<String>)>,
     dialog_active: bool,
     dialog_card: Option<pensieve_ui::WelcomeCard>,
+    project_picker: Option<bool>,
     drop_preview: Option<self::intent::DropPreview>,
     fit_after_load: bool,
     welcome_action: Option<pensieve_ui::WelcomeAction>,
@@ -1565,6 +1705,7 @@ impl Studio {
             test_picker: None,
             dialog_active: false,
             dialog_card: None,
+            project_picker: None,
             drop_preview: None,
             fit_after_load: false,
             welcome_action: None,
@@ -2639,6 +2780,31 @@ impl Studio {
 
     #[cfg(test)]
     #[allow(dead_code)]
+    pub(crate) fn test_project_progress(&self) -> Option<(&'static str, usize, usize)> {
+        self.document.save_progress.map(|progress| {
+            let phase = match progress.phase {
+                SavePhase::Staging => "staging",
+                SavePhase::Committing => "committing",
+                SavePhase::Published => "published",
+            };
+            (phase, progress.completed_units, progress.total_units)
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_set_picker(&mut self, outcome: pensieve_studio::dialogs::Outcome) {
+        self.test_picker = Some((outcome, Vec::new()));
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_picker_extensions(&self) -> Option<&[String]> {
+        self.test_picker.as_ref().map(|(_, seen)| seen.as_slice())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn test_project_ledger(&self) -> [u64; 4] {
         let host = self.assets.cpu_ledger().snapshot();
         let gpu = self.viewer.gpu().ledger().snapshot();
@@ -3607,7 +3773,122 @@ impl Studio {
         }
     }
 
+    pub(crate) fn begin_project_picker(
+        &mut self,
+        open: bool,
+        frame: &eframe::Frame,
+        ctx: &egui::Context,
+    ) {
+        use pensieve_studio::dialogs::{Native, SaveAs};
+        let filter = Some((self.tr("picker.project"), &["pensieve", "json"][..]));
+        let mut native = Native {
+            frame,
+            context: ctx,
+            filter,
+        };
+        self.project_picker = Some(open);
+        self.dialog_active = true;
+        #[allow(unused_mut)]
+        let mut port: &mut dyn pensieve_studio::dialogs::DialogPort = if open {
+            &mut native
+        } else {
+            // Keep the native async boundary in one place for Save As too.
+            let mut save = SaveAs {
+                native,
+                file_name: "project.pensieve",
+            };
+            #[cfg(test)]
+            if let Some((outcome, seen)) = self.test_picker.as_mut() {
+                struct Picker(pensieve_studio::dialogs::Outcome);
+                impl pensieve_studio::dialogs::DialogPort for Picker {
+                    fn start(
+                        &mut self,
+                        _: pensieve_studio::dialogs::Operation,
+                        completion: pensieve_studio::dialogs::Completion,
+                    ) {
+                        completion.deliver(self.0.clone());
+                    }
+                }
+                seen.clear();
+                seen.push("pensieve".into());
+                let mut mock = Picker(outcome.clone());
+                self.dialogs.save_file(&mut mock);
+                return;
+            }
+            let request = self.dialogs.save_file(&mut save);
+            if request.is_none() {
+                self.project_picker = None;
+                self.dialog_active = false;
+            }
+            return;
+        };
+        #[cfg(test)]
+        if let Some((outcome, seen)) = self.test_picker.as_mut() {
+            struct Picker(pensieve_studio::dialogs::Outcome);
+            impl pensieve_studio::dialogs::DialogPort for Picker {
+                fn start(
+                    &mut self,
+                    _: pensieve_studio::dialogs::Operation,
+                    completion: pensieve_studio::dialogs::Completion,
+                ) {
+                    completion.deliver(self.0.clone());
+                }
+            }
+            seen.clear();
+            seen.extend(["pensieve".into(), "json".into()]);
+            let mut mock = Picker(outcome.clone());
+            self.dialogs.pick_file(&mut mock);
+            return;
+        }
+        if self.dialogs.pick_file(port).is_none() {
+            self.project_picker = None;
+            self.dialog_active = false;
+        }
+    }
+
     fn poll_welcome_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(open) = self.project_picker {
+            let Some((_, outcome)) = self.dialogs.take() else {
+                return;
+            };
+            self.project_picker = None;
+            self.dialog_active = false;
+            match outcome {
+                pensieve_studio::dialogs::Outcome::Selected(path) => {
+                    if open {
+                        let project_path = if path
+                            .file_name()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("project.json"))
+                        {
+                            path.parent().unwrap_or(&path).to_owned()
+                        } else {
+                            path
+                        };
+                        self.open_document(project_path, ctx);
+                    } else if let Ok(path) = std::path::absolute(path) {
+                        if path.exists() {
+                            self.save_as_confirmation = Some(path);
+                        } else {
+                            self.begin_save(Some(path), false);
+                        }
+                    } else {
+                        self.document.failure = Some("project.save_failed");
+                    }
+                    ctx.request_repaint();
+                }
+                pensieve_studio::dialogs::Outcome::Cancelled
+                | pensieve_studio::dialogs::Outcome::CancelledOrUnavailable => {}
+                pensieve_studio::dialogs::Outcome::BackendUnavailable => {
+                    self.notice = Some(self.tr("picker.unavailable").into());
+                    ctx.request_repaint();
+                }
+                pensieve_studio::dialogs::Outcome::PermissionDenied => {
+                    self.notice = Some(self.tr("picker.denied").into());
+                    ctx.request_repaint();
+                }
+            }
+            return;
+        }
         if let Some((_, outcome)) = self.dialogs.take() {
             self.dialog_active = false;
             let card = self.dialog_card.take();

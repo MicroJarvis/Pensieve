@@ -1410,6 +1410,8 @@ impl Studio {
         self.editor_document = None;
         self.editor_escape = false;
         self.evaluated_instances.clear();
+        self.project_picker = None;
+        self.dialog_active = false;
         self.load = None;
         self.path = None;
         self.toast = None;
@@ -1468,8 +1470,19 @@ impl Studio {
                             let recent_path = mounted.path.clone();
                             let relocation = self.recent_relocation.clone();
                             self.document.mounted = Some(mounted);
-                            self.document.saved = Some(self.viewer_scene());
                             self.editor_document = editor_document;
+                            let nodes = self
+                                .viewer
+                                .rows()
+                                .into_iter()
+                                .map(|row| row.id)
+                                .collect::<Vec<_>>();
+                            if let Err(error) = self.refresh_evaluated_instances(nodes) {
+                                self.recent_relocation = None;
+                                self.notice = Some(error);
+                                return;
+                            }
+                            self.document.saved = Some(self.viewer_scene());
                             self.targets.adopt_viewer_selection(&self.viewer);
                             let opened_at = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -1820,6 +1833,24 @@ impl Studio {
             }
             if let Some(reason) = self.document.failure {
                 ui.colored_label(ProjectStatus::Failed.color(), self.tr(reason));
+            }
+            if let Some(progress) = self.document.save_progress {
+                let key = match progress.phase {
+                    super::SavePhase::Staging => "project.save_staging",
+                    super::SavePhase::Committing => "project.save_committing",
+                    super::SavePhase::Published => "project.save_published",
+                };
+                ui.label(
+                    i18n::format(
+                        key,
+                        self.preferences.language,
+                        &[
+                            ("completed", &progress.completed_units.to_string()),
+                            ("total", &progress.total_units.to_string()),
+                        ],
+                    )
+                    .unwrap(),
+                );
             }
             if self.document.saving.is_some() && ui.button(self.tr("project.cancel_save")).clicked()
             {
@@ -3002,6 +3033,10 @@ impl Studio {
                             .id(egui::Id::new("studio.project.path"))
                             .desired_width(380.),
                     );
+                    if ui.button(self.tr("project.browse")).clicked() {
+                        self.begin_project_picker(open, frame, ui.ctx());
+                        ui.close();
+                    }
                     if ui
                         .add_enabled(
                             !self.shell.path.trim().is_empty(),

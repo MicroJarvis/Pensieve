@@ -197,7 +197,10 @@ impl Project {
     /// Restore a complete backup under a fresh path, retaining its original version.
     pub fn restore(backup: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<Self> {
         let root = storage::destination(destination.as_ref())?;
-        let source = Self::open(backup)?;
+        // A live Studio writer may still hold the source project lease while a
+        // Save As copy is being assembled.  The copy only reads and validates
+        // the source tree, so a read-only pin is the correct lock boundary.
+        let source = Self::open_read_only(backup)?;
         let stage = storage::stage(&root)?;
         storage::copy_tree(&source.root, stage.path())?;
         source.revalidate()?;

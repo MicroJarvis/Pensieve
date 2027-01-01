@@ -3,6 +3,7 @@
 use pensieve_core::Cancellation;
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone)]
 pub struct SaveMonitor<P> {
     latest: Arc<Mutex<Option<P>>>,
     cancellation: Cancellation,
@@ -25,6 +26,13 @@ impl<P: Send + 'static> SaveMonitor<P> {
 
     pub fn take_progress(&self) -> Option<P> {
         self.latest.lock().unwrap().take()
+    }
+
+    /// Publish a UI-visible progress sample without waiting for the writer
+    /// callback.  This is used for the commit and published boundaries, which
+    /// occur after the staging worker has stopped reporting batches.
+    pub fn report(&self, progress: P) {
+        *self.latest.lock().unwrap() = Some(progress);
     }
     pub fn cancel(&self) {
         self.cancellation.cancel();

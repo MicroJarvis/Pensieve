@@ -207,6 +207,7 @@ entries![
         "请输入新的 .pensieve 目录路径，已有目录不会被替换。",
         "Enter a new .pensieve directory path. Existing directories will be preserved."
     ),
+    ("project.browse", "浏览…", "Browse…"),
     (
         "project.open_failed",
         "无法打开此工程，请核对路径或使用工程恢复。",
@@ -228,6 +229,21 @@ entries![
         "Save cancelled. The current document remains unsaved."
     ),
     ("project.cancel_save", "取消保存", "Cancel save"),
+    (
+        "project.save_staging",
+        "暂存中 {completed}/{total}",
+        "Staging {completed}/{total}"
+    ),
+    (
+        "project.save_committing",
+        "提交中 {completed}/{total}",
+        "Committing {completed}/{total}"
+    ),
+    (
+        "project.save_published",
+        "已发布 {completed}/{total}",
+        "Published {completed}/{total}"
+    ),
     (
         "project.durability_unknown",
         "磁盘同步状态未知，工程仍保持打开。请重试、另存为或检查磁盘。",

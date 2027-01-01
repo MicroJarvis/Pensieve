@@ -153,6 +153,17 @@ fn release_save_staging_budget_failure_preserves_published_project() {
     drop(restored);
     drop(reopened_store);
 
+    let host = Gpu::global_cpu_ledger().unwrap().snapshot();
+    let device = Gpu::global_ledger().unwrap().snapshot();
+    println!(
+        "host.active={} host.reserved={} gpu.active={} gpu.reserved={}",
+        host.active, host.reserved, device.active, device.reserved
+    );
+    assert_eq!(
+        (host.active, host.reserved, device.active, device.reserved),
+        (0, 0, 0, 0)
+    );
+
     println!(
         "REAL-SAVESTAGING release=budget-failure published=unchanged retry=step-2 project=Project::open"
     );

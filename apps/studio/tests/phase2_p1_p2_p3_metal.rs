@@ -178,6 +178,13 @@ fn phase2_p1_p2_p3_real_metal_frames() {
     h.frame();
     assert_eq!(h.studio.viewer.rows().len(), 2);
     assert_eq!(h.studio.viewer.versions().len(), 1);
+    assert!(
+        h.studio
+            .viewer
+            .rows()
+            .iter()
+            .any(|row| row.name == "fixture")
+    );
     let before = h.studio.viewer.scene_state();
     let before_ledger = h.studio.test_project_ledger();
     h.studio.test_open_project(broken);
@@ -196,6 +203,10 @@ fn phase2_p1_p2_p3_real_metal_frames() {
     assert_eq!(h.studio.test_project_failure(), Some("project.save_busy"));
     h.studio.viewer.add_group().unwrap();
     h.settle_save();
+    assert_eq!(
+        h.studio.test_project_progress().map(|p| p.0),
+        Some("published")
+    );
     assert_eq!(
         h.studio.test_project_status(),
         pensieve_ui::chrome::ProjectStatus::Dirty
