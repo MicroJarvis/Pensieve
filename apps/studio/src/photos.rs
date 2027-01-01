@@ -530,15 +530,10 @@ impl Workspace {
             }
             ui.heading("Train from photos / video");
             let language = studio.preferences.language;
-            ui.label(
-                pensieve_ui::i18n::text("photos.drop_hint", language)
-                    .unwrap_or("Drop a photo folder, video, or job.json"),
-            );
+            ui.label(pensieve_ui::i18n::text("photos.drop_hint", language).unwrap());
             let mut photos_changed = false;
             ui.horizontal(|ui| {
-                ui.label(
-                    pensieve_ui::i18n::text("photos.input", language).unwrap_or("Photos / Video"),
-                );
+                ui.label(pensieve_ui::i18n::text("photos.input", language).unwrap());
                 photos_changed = ui
                     .add(egui::TextEdit::singleline(&mut self.photos).desired_width(f32::INFINITY))
                     .changed();
@@ -553,16 +548,15 @@ impl Workspace {
             }
             for (label, field) in [
                 (
-                    pensieve_ui::i18n::text("photos.output_folder", language)
-                        .unwrap_or("Output folder"),
+                    pensieve_ui::i18n::text("photos.output_folder", language).unwrap(),
                     &mut self.output,
                 ),
                 (
-                    pensieve_ui::i18n::text("photos.ply_path", language).unwrap_or("PLY path"),
+                    pensieve_ui::i18n::text("photos.ply_path", language).unwrap(),
                     &mut self.export,
                 ),
                 (
-                    pensieve_ui::i18n::text("photos.sog_path", language).unwrap_or("SOG path"),
+                    pensieve_ui::i18n::text("photos.sog_path", language).unwrap(),
                     &mut self.sog_export,
                 ),
             ] {
@@ -573,10 +567,7 @@ impl Workspace {
             }
             if self.is_video_input() || self.max_frames_override.is_some() {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        pensieve_ui::i18n::text("photos.max_frames", language)
-                            .unwrap_or("Max video frames (3-64)"),
-                    );
+                    ui.label(pensieve_ui::i18n::text("photos.max_frames", language).unwrap());
                     let current = clamp_max_frames(self.max_frames);
                     let mut draft = current;
                     let response = ui
@@ -589,22 +580,20 @@ impl Workspace {
                                 })
                                 .speed(0.5),
                         )
-                        .on_hover_text(pensieve_ui::i18n::text("photos.max_frames_hint", language)
-                            .unwrap_or("Uniformly sample 3 to 64 frames across the full video duration (default 32)."));
+                        .on_hover_text(
+                            pensieve_ui::i18n::text("photos.max_frames_hint", language).unwrap(),
+                        );
                     if response.changed() {
                         self.apply_max_frames(draft);
                     }
                 });
             }
             ui.horizontal(|ui| {
-                ui.label(pensieve_ui::i18n::text("photos.steps", language).unwrap_or("Steps"));
+                ui.label(pensieve_ui::i18n::text("photos.steps", language).unwrap());
                 ui.add(egui::DragValue::new(&mut self.steps));
             });
             ui.horizontal(|ui| {
-                ui.label(
-                    pensieve_ui::i18n::text("photos.steps_presets", language)
-                        .unwrap_or("Step presets"),
-                );
+                ui.label(pensieve_ui::i18n::text("photos.steps_presets", language).unwrap());
                 for steps in [1_000, 10_000, 30_000] {
                     if ui.button(steps.to_string()).clicked() {
                         self.steps = steps;
@@ -620,11 +609,7 @@ impl Workspace {
                 }
                 ui.add(version);
             });
-            ui.label(
-                pensieve_ui::i18n::text("photos.path_hint", language).unwrap_or(
-                    "Relative export paths use the output folder. Existing files are preserved.",
-                ),
-            );
+            ui.label(pensieve_ui::i18n::text("photos.path_hint", language).unwrap());
             if let Some(path) = &self.cancel_file {
                 ui.label(format!("Cancel file {}", path.display()));
             }
@@ -635,8 +620,7 @@ impl Workspace {
                     .add_enabled(
                         preflight.is_none(),
                         egui::Button::new(
-                            pensieve_ui::i18n::text("photos.solve", language)
-                                .unwrap_or("Solve and train"),
+                            pensieve_ui::i18n::text("photos.solve", language).unwrap(),
                         ),
                     )
                     .on_disabled_hover_text(preflight.as_deref().unwrap_or(""));
@@ -650,7 +634,7 @@ impl Workspace {
                     ui.ctx().request_repaint();
                 }
                 close = ui
-                    .button(pensieve_ui::i18n::text("photos.close", language).unwrap_or("Close"))
+                    .button(pensieve_ui::i18n::text("photos.close", language).unwrap())
                     .clicked();
             });
             if let Some(e) = &self.error {
@@ -708,21 +692,36 @@ impl Workspace {
             ));
             return true;
         }
-        let budget_recovery =
-            worker.shared.lock().unwrap().photo_budget_recovery && !self.photo_budget_dialog;
+        let mut mailbox = worker.shared.lock().unwrap();
+        let recovery_closed = self.photo_budget_dialog
+            && studio
+                .budget_recovery
+                .as_ref()
+                .is_none_or(|recovery| !recovery.visible);
+        if recovery_closed {
+            self.photo_budget_dialog = false;
+            mailbox.photo_budget_recovery = false;
+            if mailbox.control == Control::Pause {
+                // DLG-07 Retry and Dismiss both return the original paused
+                // session. With no locked snapshot, Pipeline resumes it
+                // directly and never retries snapshot admission in a loop.
+                mailbox.control = Control::Run;
+            }
+            if let Some(thread) = &worker.thread {
+                thread.thread().unpark();
+            }
+        }
+        let budget_recovery = mailbox.photo_budget_recovery && !self.photo_budget_dialog;
         if budget_recovery {
             self.photo_budget_dialog = true;
+            mailbox.photo_budget_recovery = false;
             studio.photo_budget_recovery();
         }
-        let mut mailbox = worker.shared.lock().unwrap();
         let mut stop_and_close = false;
         let language = studio.preferences.language;
         if let Some(summary) = &mailbox.inspection {
             ui.separator();
-            ui.label(
-                pensieve_ui::i18n::text("photos.inspection_ready", language)
-                    .unwrap_or("Reconstruction is ready for review."),
-            );
+            ui.label(pensieve_ui::i18n::text("photos.inspection_ready", language).unwrap());
             ui.label(format!(
                 "{}/{} views · {:.0}%",
                 summary.registered_views,
@@ -736,8 +735,7 @@ impl Workspace {
                 .add_enabled(
                     !worker.cancel.is_cancelled(),
                     egui::Button::new(
-                        pensieve_ui::i18n::text("photos.confirm_inspection", language)
-                            .unwrap_or("Confirm reconstruction and train"),
+                        pensieve_ui::i18n::text("photos.confirm_inspection", language).unwrap(),
                     ),
                 )
                 .on_disabled_hover_text(
@@ -754,10 +752,7 @@ impl Workspace {
         ui.horizontal_wrapped(|ui| {
             ui.heading(stage_label(mailbox.stage, language));
             if mailbox.photo_edit_ready {
-                ui.label(
-                    pensieve_ui::i18n::text("photos.locked_edit_ready", language)
-                        .unwrap_or("Snapshot locked · read-only edit view ready"),
-                );
+                ui.label(pensieve_ui::i18n::text("photos.locked_edit_ready", language).unwrap());
             }
             if matches!(mailbox.stage, Stage::Training | Stage::Paused)
                 && mailbox.control != Control::Stop
@@ -800,6 +795,41 @@ impl Workspace {
                 ui.label(pensieve_ui::i18n::text("photos.cancelling", language).unwrap());
             }
         });
+        let locked_edit = mailbox.photo_edit.as_mut().and_then(|view| {
+            let frame = view.preview().ok()?;
+            let points = view.points().ok()?.parameters().len();
+            Some((frame, points))
+        });
+        if let Some((frame, points)) = locked_edit {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    pensieve_ui::i18n::format(
+                        "photos.locked_edit_step",
+                        language,
+                        &[("step", &frame.snapshot.training_step.to_string())],
+                    )
+                    .unwrap(),
+                );
+                ui.label(
+                    pensieve_ui::i18n::format(
+                        "photos.locked_edit_points",
+                        language,
+                        &[("count", &points.to_string())],
+                    )
+                    .unwrap(),
+                );
+                ui.add_enabled(
+                    false,
+                    egui::Button::new(
+                        pensieve_ui::i18n::text("photos.locked_edit_inspect", language).unwrap(),
+                    ),
+                )
+                .on_disabled_hover_text(
+                    pensieve_ui::i18n::text("photos.locked_edit_inspect_disabled", language)
+                        .unwrap(),
+                );
+            });
+        }
         ui.horizontal(|ui| {
             if ui
                 .button(pensieve_ui::i18n::text("photos.browse", language).unwrap())
@@ -831,24 +861,21 @@ impl Workspace {
             ui.horizontal_wrapped(|ui| {
                 ui.monospace(format!(
                     "{} {}",
-                    pensieve_ui::i18n::text("training.step", language).unwrap_or("Step"),
+                    pensieve_ui::i18n::text("training.step", language).unwrap(),
                     sample.step
                 ));
                 if let Some(loss) = sample.loss {
                     ui.monospace(format!(
                         "{} {:.6}",
-                        pensieve_ui::i18n::text("training.loss", language).unwrap_or("Loss"),
+                        pensieve_ui::i18n::text("training.loss", language).unwrap(),
                         loss
                     ));
                 } else {
-                    ui.weak(
-                        pensieve_ui::i18n::text("training.loss_missing", language)
-                            .unwrap_or("Loss missing / N/A"),
-                    );
+                    ui.weak(pensieve_ui::i18n::text("training.loss_missing", language).unwrap());
                 }
                 ui.monospace(format!(
                     "{} {:.2} s",
-                    pensieve_ui::i18n::text("training.elapsed", language).unwrap_or("Elapsed"),
+                    pensieve_ui::i18n::text("training.elapsed", language).unwrap(),
                     sample.elapsed.as_secs_f64()
                 ));
             });

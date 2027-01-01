@@ -289,7 +289,12 @@ impl AssetPanel {
                                     Button::new(tr("asset.lineage")),
                                 );
                                 if !card.sources.is_empty() {
-                                    if lineage.clicked() {
+                                    let keyboard_activate = lineage.has_focus()
+                                        && ui.input(|input| {
+                                            input.key_pressed(egui::Key::Enter)
+                                                || input.key_pressed(egui::Key::Space)
+                                        });
+                                    if lineage.clicked() || keyboard_activate {
                                         self.browsing = Some(version);
                                     }
                                 } else {

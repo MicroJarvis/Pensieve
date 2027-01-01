@@ -476,28 +476,21 @@ fn train(
                             locked_snapshot = None;
                             job.observer.photo_snapshot_budget_recovery();
                         }
+                        Err(Rejection::NotReady) => {
+                            // A pause can arrive before the first committed
+                            // optimizer step. Keep the session paused and
+                            // resume the original trainer when requested.
+                            locked_snapshot = None;
+                        }
                         Err(error) => return Err(format!("photo lock snapshot: {error:?}").into()),
                     }
                 }
                 (Control::Run, RunState::Paused) => {
-                    if locked_snapshot.is_none() {
-                        match boundary.lock_snapshot() {
-                            Ok(snapshot) => {
-                                job.observer.photo_snapshot_locked(config, &snapshot)?;
-                                locked_snapshot = Some(snapshot);
-                            }
-                            Err(Rejection::Budget) => {
-                                job.observer.photo_snapshot_budget_recovery();
-                                continue;
-                            }
-                            Err(error) => {
-                                return Err(format!("photo lock snapshot: {error:?}").into());
-                            }
-                        }
+                    if let Some(snapshot) = locked_snapshot.as_ref() {
+                        boundary
+                            .verify_snapshot(snapshot)
+                            .map_err(|error| format!("photo verify snapshot: {error:?}"))?;
                     }
-                    boundary
-                        .verify_snapshot(locked_snapshot.as_ref().expect("locked snapshot"))
-                        .map_err(|error| format!("photo verify snapshot: {error:?}"))?;
                     job.observer.photo_snapshot_resumed();
                     queue.session_mut().resume()?;
                     locked_snapshot = None;

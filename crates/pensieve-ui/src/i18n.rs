@@ -298,6 +298,31 @@ entries![
     ("photos.stop", "停止", "Stop"),
     ("photos.cancel", "取消", "Cancel"),
     ("photos.cancelling", "正在取消…", "Cancelling…"),
+    (
+        "photos.locked_edit_ready",
+        "快照已锁定 · 只读编辑视图已就绪",
+        "Snapshot locked · read-only edit view ready"
+    ),
+    (
+        "photos.locked_edit_inspect",
+        "只读检查框选",
+        "Inspect selection read-only"
+    ),
+    (
+        "photos.locked_edit_inspect_disabled",
+        "锁定照片快照仅支持只读检查",
+        "Locked photo snapshots only support read-only inspection"
+    ),
+    (
+        "photos.locked_edit_step",
+        "有效步 {step}",
+        "Effective step {step}"
+    ),
+    (
+        "photos.locked_edit_points",
+        "点数 {count}",
+        "Points {count}"
+    ),
     ("photos.stage.config", "配置", "Config"),
     ("photos.stage.extracting", "抽取帧", "Extracting frames"),
     ("photos.stage.preparing", "准备中", "Preparing"),

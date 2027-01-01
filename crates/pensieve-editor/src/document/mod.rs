@@ -170,7 +170,30 @@ impl SceneChange {
             if left.visible != right.visible {
                 visibility_changes += 1;
             }
-            if left.kind != right.kind || left.local != right.local || left.locked != right.locked {
+            if left.local != right.local || left.locked != right.locked {
+                return false;
+            }
+            if matches!(self.operation, SceneOperation::Replace) {
+                match (&left.kind, &right.kind) {
+                    (Kind::Instance(left), Kind::Instance(right)) => {
+                        if left.version == right.version && left != right {
+                            return false;
+                        }
+                        if left.version != right.version
+                            && (!right.selected.is_empty()
+                                || !right.selections.is_empty()
+                                || right
+                                    .modifiers
+                                    .iter()
+                                    .any(|modifier| !matches!(modifier.scope, ModifierScope::All)))
+                        {
+                            return false;
+                        }
+                    }
+                    (left, right) if left != right => return false,
+                    _ => {}
+                }
+            } else if left.kind != right.kind {
                 return false;
             }
         }
@@ -201,6 +224,20 @@ impl SceneChange {
                     && parent_changes <= 1
                     && name_changes == 0
                     && visibility_changes == 0
+            }
+            SceneOperation::Replace => {
+                let changed = before
+                    .iter()
+                    .filter(|(id, left)| {
+                        matches!((&left.kind, &after[id].kind),
+                            (Kind::Instance(left), Kind::Instance(right))
+                                if left.version != right.version)
+                    })
+                    .count();
+                changed > 0
+                    && name_changes == 0
+                    && visibility_changes == 0
+                    && structure_changes == 0
             }
         }
     }
@@ -438,9 +475,10 @@ impl Document {
         let scene = scene
             .canonicalize()
             .map_err(|_| "node identity or parent")?;
+        let mut assets = self.assets.clone();
         for points in points {
-            if !self.assets.0.contains_key(&points.version()) {
-                self.assets.insert(points)?;
+            if !assets.0.contains_key(&points.version()) {
+                assets.insert(points)?;
             }
         }
         if sync_scene_equal(&self.live.scene, &scene) {
@@ -462,7 +500,7 @@ impl Document {
             }
             report.replaced_nodes += 1;
             let previous_editor = old.editor(node.id).ok();
-            let points = self.assets.points(instance.version)?;
+            let points = assets.points(instance.version)?;
             let snapshot = points
                 .snapshot_at(instance.version)
                 .map_err(|_| "missing replacement snapshot")?;
@@ -494,7 +532,7 @@ impl Document {
             instance.enabled =
                 previous_editor.is_none_or(|editor| editor.modifiers.stack_enabled());
         }
-        let mut next = LiveScene::build(scene, &self.assets)?;
+        let mut next = LiveScene::build(scene.clone(), &assets)?;
         let preserved = next
             .scene
             .nodes
@@ -520,6 +558,42 @@ impl Document {
             next.sync(id)?;
         }
         next.maps = old.maps;
+        let before_nodes = old
+            .scene
+            .nodes
+            .iter()
+            .map(|node| (node.id, node))
+            .collect::<BTreeMap<_, _>>();
+        let after_nodes = scene
+            .nodes
+            .iter()
+            .map(|node| (node.id, node))
+            .collect::<BTreeMap<_, _>>();
+        let operation = before_nodes
+            .iter()
+            .any(|(id, before)| {
+                let Some(after) = after_nodes.get(id) else {
+                    return false;
+                };
+                {
+                    matches!((&before.kind, &after.kind),
+                    (Kind::Instance(before), Kind::Instance(after))
+                        if before.version != after.version)
+                }
+            })
+            .then_some(SceneOperation::Replace);
+        if let Some(operation) = operation {
+            let change = SceneChange {
+                operation,
+                before: old.scene.clone(),
+                after: scene,
+            };
+            if !change.valid() {
+                return Err("scene replacement delta");
+            }
+            self.history.append(Change::Scene(change));
+        }
+        self.assets = assets;
         self.live = next;
         Ok(report)
     }

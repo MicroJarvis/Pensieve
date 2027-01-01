@@ -1467,16 +1467,69 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
     d.draw(vec![]);
     println!("P1-2 read-only rejects five writes + import, allows Focus, Export and folds");
     d.native.app.input.as_mut().unwrap().context.read_only = false;
+    d.native.app.viewer.set_node_visible(model, true).unwrap();
+    d.draw(vec![]);
+    let before_merge = d.native.app.viewer.project().unwrap().clone();
     d.click(d.label(&model_label));
     d.click_with(d.label(&other_label), Modifiers::COMMAND);
+    assert_eq!(d.native.app.targets.selected().len(), 2);
+    assert!(d.native.app.targets.selected().contains(&model));
+    assert!(d.native.app.targets.selected().contains(&other));
     d.open_menu(d.label(&model_label));
     d.choose("Merge selected");
-    assert_eq!(
-        d.native.app.notice.as_deref(),
-        pensieve_ui::i18n::text("scene.action_unavailable", pensieve_ui::i18n::Language::En)
+    let merged_node = d.native.app.viewer.selected().unwrap();
+    assert!(d.native.app.notice.is_none());
+    assert!(d.native.app.error.is_none());
+    assert_ne!(d.native.app.viewer.project(), Some(&before_merge));
+    assert!(
+        !d.native
+            .app
+            .viewer
+            .project()
+            .unwrap()
+            .nodes()
+            .contains_key(&model)
     );
-    assert_eq!(d.native.app.viewer.project(), Some(&before));
-    println!("P1-1 two model instances enable Merge, explicit unavailable notice, graph untouched");
+    assert!(
+        !d.native
+            .app
+            .viewer
+            .project()
+            .unwrap()
+            .nodes()
+            .contains_key(&other)
+    );
+    d.press(Key::Z, true);
+    assert!(d.native.app.error.is_none());
+    assert_eq!(d.native.app.viewer.project(), Some(&before_merge));
+    assert!(
+        d.native
+            .app
+            .viewer
+            .project()
+            .unwrap()
+            .nodes()
+            .contains_key(&model)
+    );
+    assert!(
+        d.native
+            .app
+            .viewer
+            .project()
+            .unwrap()
+            .nodes()
+            .contains_key(&other)
+    );
+    assert!(
+        !d.native
+            .app
+            .viewer
+            .project()
+            .unwrap()
+            .nodes()
+            .contains_key(&merged_node)
+    );
+    println!("P1-1 two model instances execute MergeSelected and Cmd+Z restores both nodes");
     d.click(d.label(&first_group_label));
     d.click_with(d.label(&second_group_label), shift);
     d.open_menu(d.label(&first_group_label));

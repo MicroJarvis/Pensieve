@@ -336,6 +336,15 @@ impl Mounted {
                     }
                 };
                 let p = points.parameters();
+                let sources = if lineage.sources.is_empty() {
+                    lineage.parent_version.into_iter().collect()
+                } else {
+                    lineage
+                        .sources
+                        .into_iter()
+                        .map(|source| source.version)
+                        .collect()
+                };
                 Ok(AssetCard {
                     version,
                     name,
@@ -345,11 +354,7 @@ impl Mounted {
                     bytes: (p.len() * (11 + 3 * p.sh_count()) * 4) as u64,
                     state: AssetState::Metadata,
                     parent: lineage.parent_version,
-                    sources: lineage
-                        .sources
-                        .into_iter()
-                        .map(|source| source.version)
-                        .collect(),
+                    sources,
                     source: None,
                 })
             })
@@ -1656,10 +1661,16 @@ impl Studio {
             .editor_document
             .as_mut()
             .ok_or("Studio document is unavailable")?;
-        document
-            .document
-            .record_merge(&self.viewer)
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = document.document.record_merge(&self.viewer) {
+            let rollback = self
+                .merge_history
+                .undo(&mut self.viewer)
+                .map_err(|rollback| format!("{error}; merge rollback failed: {rollback}"))?;
+            if !rollback {
+                return Err(format!("{error}; merge rollback made no change"));
+            }
+            return Err(error.to_string());
+        }
         document.refresh_history_bytes();
         self.evaluated_instances.clear();
         self.targets.adopt_viewer_selection(&self.viewer);
@@ -1986,6 +1997,52 @@ impl Studio {
 
     #[cfg(test)]
     #[allow(dead_code)]
+    pub(crate) fn test_error_is_none(&self) -> bool {
+        self.error.is_none()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_editor_viewer_nodes_match(&self) -> bool {
+        let Some(document) = &self.editor_document else {
+            return false;
+        };
+        let left = &document.document.live().scene().nodes;
+        let right = &self.viewer_scene().nodes;
+        left.len() == right.len()
+            && left.iter().all(|node| {
+                right
+                    .iter()
+                    .find(|candidate| candidate.id == node.id)
+                    .is_some_and(|candidate| {
+                        let kind_matches = match (&node.kind, &candidate.kind) {
+                            (Kind::Group, Kind::Group) | (Kind::CropVolume, Kind::CropVolume) => {
+                                true
+                            }
+                            (Kind::Camera(left), Kind::Camera(right)) => left == right,
+                            (Kind::Instance(left), Kind::Instance(right)) => {
+                                left.version == right.version
+                                    && left.tint == right.tint
+                                    && left.opacity == right.opacity
+                                    && left.enabled == right.enabled
+                                    && left.stack_version == right.stack_version
+                                    && left.modifiers == right.modifiers
+                                    && left.mode == right.mode
+                            }
+                            _ => false,
+                        };
+                        node.parent == candidate.parent
+                            && node.name == candidate.name
+                            && kind_matches
+                            && node.local == candidate.local
+                            && node.visible == candidate.visible
+                            && node.locked == candidate.locked
+                    })
+            })
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn test_confirm_replace(
         &mut self,
         target: Target,
@@ -1997,7 +2054,9 @@ impl Studio {
             AssetAction::Replace(target, version),
             &egui::Context::default(),
         );
-        let _ = self.error.take();
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
         if let Some(warning) = self.shell.warning {
             return Err(warning.to_owned());
         }
@@ -2050,6 +2109,12 @@ impl Studio {
         self.editor_document = None;
         self.evaluated_instances.clear();
         self.targets = Default::default();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_reset_merge_history(&mut self) {
+        self.merge_history = pensieve_application::viewer::MergeHistory::new(&self.viewer);
     }
 
     fn imports(&mut self, ui: &mut egui::Ui) -> (bool, Option<(String, egui::RichText)>) {

@@ -206,7 +206,7 @@ impl<'a> StepBoundary<'a> {
         if t.model.min_scale.is_some() || t.model.render_mip {
             return Err(Rejection::Filter);
         }
-        if t.adam.updates != step {
+        if t.adam.updates != step || self.report.map_or(0, |r| r.step) != step {
             return Err(Rejection::OutOfSync);
         }
         if let Source::Fixed(f, stream) = &self.source {
@@ -220,7 +220,6 @@ impl<'a> StepBoundary<'a> {
         }
         if let Some(r) = self.report
             && (step == 0
-                || r.step != step
                 || r.sample != self.sample_at(step - 1)
                 || self.contract.schedule.rates(step - 1) != Ok(r.rates))
         {

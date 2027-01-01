@@ -13,6 +13,7 @@ pub enum SceneOperation {
     Reparent,
     Reorder,
     ReparentWithIndex,
+    Replace,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

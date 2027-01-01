@@ -97,8 +97,14 @@ impl StudioHarness {
     }
 
     fn finish(self) {
-        drop(self.studio);
-        self.owner.wait(None).unwrap();
+        let Self {
+            owner,
+            studio,
+            frame,
+        } = self;
+        drop(studio);
+        drop(frame);
+        owner.wait(None).unwrap();
         let host = pensieve_gpu::Gpu::global_cpu_ledger().unwrap().snapshot();
         let gpu = pensieve_gpu::Gpu::global_ledger().unwrap().snapshot();
         println!(
@@ -135,15 +141,33 @@ fn g6_merge_case(studio: &mut Studio, base: u64, points: usize) {
     studio
         .test_confirm_replace(target, replacement_version)
         .unwrap();
+    assert!(studio.test_error_is_none());
     assert_eq!(
         studio.viewer.target(right).unwrap().expected,
         replacement_version
     );
     assert_eq!(studio.test_editor_replace_state(right), (1, 0));
     assert!(studio.test_notice().is_some());
+    assert!(studio.test_editor_viewer_nodes_match());
+    studio.test_shell_undo();
+    assert!(studio.test_error_is_none());
+    assert_eq!(
+        studio.viewer.target(right).unwrap().expected,
+        right_original
+    );
+    assert!(studio.test_editor_viewer_nodes_match());
+    studio.test_shell_redo();
+    assert!(studio.test_error_is_none());
+    assert_eq!(
+        studio.viewer.target(right).unwrap().expected,
+        replacement_version
+    );
+    assert!(studio.test_editor_viewer_nodes_match());
     let right_version = replacement_version;
     studio.test_select_nodes(&[left, right]);
     let merged_version = studio.test_merge_selected().unwrap();
+    assert!(studio.test_error_is_none());
+    assert!(studio.test_editor_viewer_nodes_match());
     let merged_node = studio.viewer.selected().unwrap();
     assert_eq!(
         studio.viewer.asset_lineage(merged_version).unwrap(),
@@ -159,6 +183,8 @@ fn g6_merge_case(studio: &mut Studio, base: u64, points: usize) {
     assert!(panel_text.iter().any(|text| text.contains(&lineage)));
 
     studio.test_shell_undo();
+    assert!(studio.test_error_is_none());
+    assert!(studio.test_editor_viewer_nodes_match());
     assert!(studio.viewer.project().unwrap().nodes().contains_key(&left));
     assert!(
         studio
@@ -177,6 +203,8 @@ fn g6_merge_case(studio: &mut Studio, base: u64, points: usize) {
             .contains_key(&merged_node)
     );
     studio.test_shell_redo();
+    assert!(studio.test_error_is_none());
+    assert!(studio.test_editor_viewer_nodes_match());
     assert_eq!(
         studio.viewer.target(merged_node).unwrap().expected,
         merged_version
@@ -206,6 +234,7 @@ fn g6_merge_case(studio: &mut Studio, base: u64, points: usize) {
 
     studio.test_shell_undo();
     studio.test_remove_nodes(&[left, right, replacement_node, merged_node]);
+    studio.test_reset_merge_history();
     studio.viewer.collect().unwrap();
 }
 
@@ -369,12 +398,18 @@ fn phase2_g6_t11_metal_real_transactions_and_photo_lock() {
         studio.viewer.gpu().handles().adapter().get_info().backend,
         wgpu::Backend::Metal
     );
+    let baseline = ledger(studio.viewer.gpu());
     for (base, points) in [(800, 2), (810, 3), (820, 4), (830, 5)] {
         g6_merge_case(studio, base, points);
+        let drained = ledger(studio.viewer.gpu());
+        assert_eq!(drained, baseline);
+        println!(
+            "G6 replacement case drained host.active={} host.reserved={} gpu.active={} gpu.reserved={} baseline={baseline:?}",
+            drained[0], drained[1], drained[2], drained[3]
+        );
     }
     replacement_report_case();
     t11_photo_case(studio.viewer.gpu(), studio.test_brush());
-    harness.draw();
     harness.finish();
     println!(
         "PASS phase2_g6_t11_metal replacement_cases=4 host.active=0 host.reserved=0 gpu.active=0 gpu.reserved=0"
