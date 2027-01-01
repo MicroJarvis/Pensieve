@@ -383,6 +383,54 @@ entries![
     ("dock.history_empty", "暂无历史记录", "No history yet"),
     ("dock.add_group", "添加组", "Add group"),
     ("dock.project_history", "工程历史", "Project history"),
+    ("dock.document_history", "文档历史", "Document history"),
+    (
+        "dock.history_read_only",
+        "历史为只读，请先锁定快照。",
+        "History is read-only until a snapshot is locked."
+    ),
+    (
+        "dock.history_summary",
+        "LEFT-{undo} · 游标 {cursor} · 分支 {branch} · {bytes} B · {records} 条 · 重做 {redo}",
+        "LEFT-{undo} · cursor {cursor} · branch {branch} · {bytes} B · {records} records · redo {redo}"
+    ),
+    (
+        "dock.history_record",
+        "v{version} · {bytes} B",
+        "v{version} · {bytes} B"
+    ),
+    (
+        "edit.history_title",
+        "历史 · 游标 {cursor} · {bytes} 字节 · 分支 {undo} / {redo}",
+        "History · cursor {cursor} · {bytes} bytes · branch {undo} / {redo}"
+    ),
+    (
+        "edit.history_left",
+        "LEFT-{undo} · 当前 {current} · 代数 {generation}",
+        "LEFT-{undo} · current {current} · generation {generation}"
+    ),
+    (
+        "edit.history_initial",
+        "v0 · 初始状态 · 0 B",
+        "v0 · initial state · 0 B"
+    ),
+    (
+        "edit.history_command",
+        "v{version} · {label} · {bytes} B",
+        "v{version} · {label} · {bytes} B"
+    ),
+    (
+        "edit.history_read_only",
+        "历史为只读，请先锁定快照。",
+        "History is read-only until a snapshot is locked."
+    ),
+    ("editor.waiting_gpu", "等待 GPU…", "Waiting for GPU…"),
+    ("editor.working", "处理中…", "Working…"),
+    (
+        "editor.worker",
+        "Metal 编辑命令正在工作线程运行。",
+        "The Metal edit command is running on the worker thread."
+    ),
     ("dock.edit_run", "编辑运行", "Edit Run"),
     ("inspector.title", "检查器", "Inspector"),
     ("scene.overview", "场景概览", "Scene overview"),

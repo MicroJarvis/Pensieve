@@ -198,9 +198,6 @@ impl Action {
 
 pub struct Center {
     pub pixel: [f32; 2],
-    /// Original point-table row. This remains stable when projected centers
-    /// are depth sorted for presentation and selection highlighting.
-    pub index: usize,
     pub selected: bool,
     pub rgba: [u8; 4],
 }
@@ -359,7 +356,6 @@ impl Session<'_> {
                 let alpha = 1. / (1. + (-model.opacity_logits()[p.row]).exp());
                 Ok(Center {
                     pixel: p.pixel,
-                    index: p.row,
                     selected: self
                         .history
                         .as_ref()

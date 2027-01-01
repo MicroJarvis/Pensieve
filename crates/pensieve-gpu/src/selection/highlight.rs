@@ -2,6 +2,14 @@ use super::{Bitmap, Failure, buffer};
 use crate::{Gpu, VIEWPORT_FORMAT};
 use wgpu::*;
 
+fn effective_opacity(opacity: f32) -> f32 {
+    if opacity <= 0.0 {
+        0.0
+    } else {
+        opacity.clamp(0.2, 1.0)
+    }
+}
+
 /// Projected point centers in original row order. Outside NDC means culled.
 pub struct Layer<'a> {
     pub bitmap: &'a Bitmap,
@@ -43,7 +51,11 @@ pub fn render(
                 module: &shader,
                 entry_point: None,
                 compilation_options: Default::default(),
-                targets: &[Some(VIEWPORT_FORMAT.into())],
+                targets: &[Some(ColorTargetState {
+                    format: VIEWPORT_FORMAT,
+                    blend: Some(BlendState::ALPHA_BLENDING),
+                    write_mask: ColorWrites::ALL,
+                })],
             }),
             primitive: Default::default(),
             depth_stencil: None,
@@ -75,7 +87,7 @@ pub fn render(
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
             false,
         )?;
-        let opacity = layer.opacity.clamp(0.2, 1.0);
+        let opacity = effective_opacity(layer.opacity);
         let mut data = Vec::with_capacity((rows as usize + 1) * 4);
         data.extend_from_slice(&[2. / size.width as f32, 2. / size.height as f32, opacity, 0.]);
         for center in &layer.centers {
@@ -133,4 +145,18 @@ pub fn render(
     let command = encoder.finish();
     command.on_submitted_work_done(move || drop(hold));
     Ok(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_opacity;
+
+    #[test]
+    fn opacity_keeps_zero_hidden_and_clamps_visible_markers() {
+        assert_eq!(effective_opacity(0.0), 0.0);
+        assert_eq!(effective_opacity(-1.0), 0.0);
+        assert_eq!(effective_opacity(0.1), 0.2);
+        assert_eq!(effective_opacity(0.6), 0.6);
+        assert_eq!(effective_opacity(1.2), 1.0);
+    }
 }

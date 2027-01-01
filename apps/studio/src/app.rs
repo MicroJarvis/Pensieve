@@ -892,6 +892,15 @@ impl StudioDocument {
             .sync_scene(scene, points)
             .map_err(|error| error.to_string())
     }
+
+    fn history_bytes(&self) -> usize {
+        self.document
+            .history()
+            .entries
+            .iter()
+            .map(|entry| serde_json::to_vec(entry).map_or(0, |bytes| bytes.len()))
+            .sum()
+    }
 }
 
 impl Studio {
@@ -3007,7 +3016,12 @@ impl eframe::App for Studio {
                 .default_height(640.)
                 .resizable(true)
                 .show(ui.ctx(), |panel| {
-                    keep = editor.show(panel, self.viewer.share_gpu(), &self.brush);
+                    keep = editor.show(
+                        panel,
+                        self.viewer.share_gpu(),
+                        &self.brush,
+                        self.preferences.language,
+                    );
                 });
             if keep {
                 self.editor = Some(editor);

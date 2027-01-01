@@ -1,5 +1,6 @@
 //! Checkpoint controls. Each widget edits a bounded draft. Project state is
 //! published by the command channel, never by egui during text entry.
+use crate::i18n::{self, Language};
 use egui::{Color32, DragValue, Ui};
 use pensieve_editor::{
     ColorCorrection, CropKeep, CropVolume, Modifier, ModifierNode, OpacityAdjustment, OutlierQuery,
@@ -169,6 +170,7 @@ pub struct Panel {
     run: u64,
     steps: u64,
     format: usize,
+    language: Language,
 }
 impl Panel {
     pub fn new(size: [u32; 2]) -> Self {
@@ -200,7 +202,11 @@ impl Panel {
             run: 2,
             steps: 100,
             format: 0,
+            language: Language::En,
         }
+    }
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
     }
     fn parameters(&mut self, ui: &mut Ui, action: &mut Option<Action>) {
         choices(ui, &TOOLS, &mut self.tool);
@@ -636,22 +642,37 @@ impl Panel {
         ));
         if let Some(history) = state.get("history") {
             ui.collapsing(
-                format!(
-                    "History · cursor {} · {} bytes · branch {} / {}",
-                    history["cursor"],
-                    history["bytes"],
-                    history["branch"]["undo"],
-                    history["branch"]["redo"]
-                ),
+                i18n::format(
+                    "edit.history_title",
+                    self.language,
+                    &[
+                        ("cursor", &history["cursor"].to_string()),
+                        ("bytes", &history["bytes"].to_string()),
+                        ("undo", &history["branch"]["undo"].to_string()),
+                        ("redo", &history["branch"]["redo"].to_string()),
+                    ],
+                )
+                .unwrap(),
                 |ui| {
-                    ui.label(format!(
-                        "LEFT-{} · current {} · generation {}",
-                        history["branch"]["undo"], history["current"], history["generation"]
-                    ));
+                    ui.label(
+                        i18n::format(
+                            "edit.history_left",
+                            self.language,
+                            &[
+                                ("undo", &history["branch"]["undo"].to_string()),
+                                ("current", &history["current"].to_string()),
+                                ("generation", &history["generation"].to_string()),
+                            ],
+                        )
+                        .unwrap(),
+                    );
                     let initial_selected = history["current"].as_u64() == Some(0);
                     let initial = ui.add_enabled(
                         locked,
-                        egui::Button::selectable(initial_selected, "v0 · initial state · 0 B"),
+                        egui::Button::selectable(
+                            initial_selected,
+                            i18n::text("edit.history_initial", self.language).unwrap(),
+                        ),
                     );
                     if initial.clicked() {
                         self.version = 0;
@@ -659,16 +680,24 @@ impl Panel {
                     }
                     if !locked {
                         initial.on_disabled_hover_text(
-                            "History is read-only until a snapshot is locked.",
+                            i18n::text("edit.history_read_only", self.language).unwrap(),
                         );
                     }
                     if let Some(records) = history["records"].as_array() {
                         for record in records {
                             let version = record["version"].as_u64().unwrap_or_default();
-                            let label = record["label"].as_str().unwrap_or("command");
+                            let label = record["label"].as_str().unwrap_or("");
                             let selected = history["current"].as_u64() == Some(version);
-                            let label =
-                                format!("v{version} · {label} · {} B", record["payload_bytes"]);
+                            let label = i18n::format(
+                                "edit.history_command",
+                                self.language,
+                                &[
+                                    ("version", &version.to_string()),
+                                    ("label", label),
+                                    ("bytes", &record["payload_bytes"].to_string()),
+                                ],
+                            )
+                            .unwrap();
                             let response =
                                 ui.add_enabled(locked, egui::Button::selectable(selected, label));
                             if response.clicked() {
@@ -677,7 +706,7 @@ impl Panel {
                             }
                             if !locked {
                                 response.on_disabled_hover_text(
-                                    "History is read-only until a snapshot is locked.",
+                                    i18n::text("edit.history_read_only", self.language).unwrap(),
                                 );
                             }
                         }

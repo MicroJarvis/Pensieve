@@ -20,7 +20,7 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
     seed(root.path(), &gpu, &brush);
     let mut config: Value = serde_json::from_slice(SCRIPT).unwrap();
     config["commands"] = json!([]);
-    let mut desktop = pensieve_studio::editor::Desktop::open(
+    let mut desktop = pensieve_studio::editor::Desktop::open_sync(
         gpu.clone(),
         brush.clone(),
         root.path(),

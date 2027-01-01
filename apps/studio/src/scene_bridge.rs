@@ -118,6 +118,17 @@ impl SceneBridge {
         self.history.iter().map(|transaction| transaction.label)
     }
 
+    pub fn history_bytes(&self) -> usize {
+        self.history
+            .iter()
+            .map(|transaction| {
+                std::mem::size_of_val(transaction)
+                    + std::mem::size_of_val(&transaction.before)
+                    + std::mem::size_of_val(&transaction.after)
+            })
+            .sum()
+    }
+
     fn current(viewer: &Viewer) -> Result<SceneState, SceneBridgeError> {
         viewer.scene_state().ok_or(SceneBridgeError::NoScene)
     }

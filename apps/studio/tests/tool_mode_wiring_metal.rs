@@ -81,7 +81,7 @@ fn tool_mode_wiring_metal() {
     config["commands"] = json!([]);
     let ctx = egui::Context::default();
     {
-        let mut desktop = Desktop::open(
+        let mut desktop = Desktop::open_sync(
             gpu.clone(),
             brush.clone(),
             root,

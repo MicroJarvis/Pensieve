@@ -8,8 +8,10 @@ use pensieve_editor::{
 };
 use pensieve_gpu::Gpu;
 use pensieve_ui::editing::Panel;
+use pensieve_ui::i18n::Language;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{Arc, mpsc},
     thread,
@@ -59,17 +61,14 @@ impl Connection {
         }
     }
     fn submit(&self, action: Action, epoch: u64) -> Response {
-        let _ = self.tx.as_ref().unwrap().send((action, epoch));
-        // Synchronous callers such as CLI replay are allowed to wait for the
-        // ordered answer. The native interaction path uses send/try_response
-        // below and never enters this loop.
-        loop {
-            match self.rx.try_recv() {
-                Ok(reply) => return reply,
-                Err(mpsc::TryRecvError::Empty) => thread::yield_now(),
-                Err(mpsc::TryRecvError::Disconnected) => return Err("editor worker stopped".into()),
-            }
-        }
+        self.tx
+            .as_ref()
+            .ok_or_else(|| "editor worker stopped".to_owned())?
+            .send((action, epoch))
+            .map_err(|_| "editor worker stopped".to_owned())?;
+        self.rx
+            .recv()
+            .map_err(|_| "editor worker stopped".to_owned())?
     }
     fn send(&self, action: Action, epoch: u64) -> Result<(), String> {
         self.tx
@@ -95,10 +94,40 @@ pub struct Desktop {
     message: String,
     commands: Vec<Action>,
     pending_since: Option<Instant>,
-    replay_queue: Vec<Action>,
+    replay_queue: VecDeque<Action>,
+    language: Language,
 }
 impl Desktop {
-    pub fn open(
+    /// Start the Studio editor without asking the interaction thread to wait
+    /// for the first GPU-backed state. The initial state arrives through the
+    /// same poll path as every later command.
+    pub fn start(
+        gpu: Arc<Gpu>,
+        brush: BrushViewer,
+        root: &Path,
+        bytes: &[u8],
+    ) -> Result<Self, Error> {
+        let script = Script::parse(bytes)?;
+        let panel = Panel::new(script.view.size);
+        let commands = script.commands.clone();
+        let connection = Connection::start(gpu, brush, root, script);
+        connection.send(Action::State, 0).map_err(Error::from)?;
+        Ok(Self {
+            panel,
+            connection,
+            state: json!({}),
+            centers: Vec::new(),
+            message: String::new(),
+            commands,
+            pending_since: Some(Instant::now()),
+            replay_queue: VecDeque::new(),
+            language: Language::En,
+        })
+    }
+
+    /// Synchronous facade retained for headless replay and existing fixtures.
+    /// Studio uses `start` so native interaction never waits for worker state.
+    pub fn open_sync(
         gpu: Arc<Gpu>,
         brush: BrushViewer,
         root: &Path,
@@ -117,11 +146,16 @@ impl Desktop {
             message: String::new(),
             commands,
             pending_since: None,
-            replay_queue: Vec::new(),
+            replay_queue: VecDeque::new(),
+            language: Language::En,
         })
     }
     pub fn state(&self) -> &Value {
         &self.state
+    }
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
+        self.panel.set_language(language);
     }
     pub fn submit(&mut self, action: Action) -> Result<(), String> {
         let epoch = self.state["epoch"].as_u64().unwrap();
@@ -188,8 +222,6 @@ impl Desktop {
         }
     }
     /// Synchronous facade retained for headless egui and replay fixtures.
-    /// Studio itself uses `show_nonblocking`, so native interaction never
-    /// waits for the worker response.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         if !self.commands.is_empty() && ui.button("Replay script").clicked() {
             for action in self.commands.clone() {
@@ -212,6 +244,7 @@ impl Desktop {
     /// responsive while a GPU edit or checkpoint replay is in flight.
     pub fn show_nonblocking(&mut self, ui: &mut egui::Ui) {
         let busy = self.poll().unwrap_or_else(|error| {
+            self.replay_queue.clear();
             self.message = error;
             false
         });
@@ -221,23 +254,23 @@ impl Desktop {
                 .map(|start| start.elapsed())
                 .unwrap_or_default();
             ui.heading(if elapsed >= Duration::from_millis(100) {
-                "Waiting for GPU…"
+                pensieve_ui::i18n::text("editor.waiting_gpu", self.language).unwrap()
             } else {
-                "Working…"
+                pensieve_ui::i18n::text("editor.working", self.language).unwrap()
             });
-            ui.label("The Metal edit command is running on the worker thread.");
+            ui.label(pensieve_ui::i18n::text("editor.worker", self.language).unwrap());
             ui.ctx().request_repaint_after(Duration::from_millis(16));
             return;
         }
         if !self.commands.is_empty() && ui.button("Replay script").clicked() {
-            self.replay_queue = self.commands.clone();
+            self.replay_queue = self.commands.iter().cloned().collect();
         }
         if self.pending_since.is_none()
-            && let Some(action) = self.replay_queue.first().cloned()
+            && let Some(action) = self.replay_queue.pop_front()
         {
-            self.replay_queue.remove(0);
-            if self.begin(action).is_err() {
+            if let Err(error) = self.begin(action) {
                 self.replay_queue.clear();
+                self.message = error;
             }
             ui.ctx().request_repaint();
             return;
@@ -246,7 +279,9 @@ impl Desktop {
             ui.label(&self.message);
         }
         if let Some(action) = self.panel.show(ui, &self.state, &self.centers) {
-            let _ = self.begin(action);
+            if let Err(error) = self.begin(action) {
+                self.message = error;
+            }
             ui.ctx().request_repaint();
         }
     }
@@ -258,7 +293,7 @@ pub fn replay(
     root: &Path,
     bytes: &[u8],
 ) -> Result<Value, Error> {
-    let mut desktop = Desktop::open(gpu, brush, root, bytes)?;
+    let mut desktop = Desktop::open_sync(gpu, brush, root, bytes)?;
     let mut report =
         json!({"schema":1,"command":"edit","initial":desktop.state(),"status":"ok","exit_code":0});
     let mut steps = Vec::new();
@@ -288,9 +323,20 @@ pub struct Workspace {
     form: pensieve_ui::editing::CheckpointForm,
     error: String,
     desktop: Option<Desktop>,
+    language: Language,
 }
 impl Workspace {
-    pub fn show(&mut self, ui: &mut egui::Ui, gpu: Arc<Gpu>, brush: &BrushViewer) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        gpu: Arc<Gpu>,
+        brush: &BrushViewer,
+        language: Language,
+    ) -> bool {
+        self.language = language;
+        if let Some(desktop) = &mut self.desktop {
+            desktop.set_language(language);
+        }
         if ui.button("Back to viewer").clicked() {
             return false;
         }
@@ -307,7 +353,7 @@ impl Workspace {
             }
             if ui.button("Open checkpoint").clicked() {
                 let open = || {
-                    Desktop::open(
+                    Desktop::start(
                         gpu,
                         brush.clone(),
                         Path::new(&self.root),

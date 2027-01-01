@@ -743,6 +743,11 @@ impl Studio {
                         grid: !self.preferences.overlays.grid,
                         ..self.preferences.overlays
                     }),
+                    Centers => self.update_overlays(pensieve_ui::hud::Overlays {
+                        centers: !self.preferences.overlays.centers,
+                        ..self.preferences.overlays
+                    }),
+                    Overlays => self.hud.toggle_overlays(),
                     _ => {}
                 }
                 return;
@@ -1765,6 +1770,106 @@ impl Studio {
                 }
                 Page::History => {
                     let mut found = false;
+                    let (cursor, branch, length, bytes, undo, redo) = self
+                        .editor_document
+                        .as_ref()
+                        .map(|document| {
+                            let history = document.document.history();
+                            (
+                                history.cursor,
+                                history.branch,
+                                history.entries.len(),
+                                document.history_bytes(),
+                                history.cursor,
+                                history
+                                    .tips
+                                    .get(history.branch)
+                                    .copied()
+                                    .unwrap_or(history.cursor)
+                                    .saturating_sub(history.cursor),
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                self.scene_bridge.cursor(),
+                                0,
+                                self.scene_bridge.cursor() + self.scene_bridge.redo_len(),
+                                self.scene_bridge.history_bytes(),
+                                self.scene_bridge.cursor(),
+                                self.scene_bridge.redo_len(),
+                            )
+                        });
+                    ui.horizontal(|ui| {
+                        ui.strong(
+                            i18n::format(
+                                "dock.history_summary",
+                                language,
+                                &[
+                                    ("undo", &undo.to_string()),
+                                    ("cursor", &cursor.to_string()),
+                                    ("branch", &branch.to_string()),
+                                    ("bytes", &bytes.to_string()),
+                                    ("records", &length.to_string()),
+                                    ("redo", &redo.to_string()),
+                                ],
+                            )
+                            .unwrap(),
+                        );
+                    });
+                    if let Some(document) = self.editor_document.as_ref() {
+                        let records = document
+                            .document
+                            .history()
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .map(|(index, entry)| {
+                                (
+                                    index + 1,
+                                    serde_json::to_vec(entry).map_or(0, |bytes| bytes.len()),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        ui.label(self.tr("dock.document_history"));
+                        for (version, payload_bytes) in records {
+                            let selected = cursor == version;
+                            let response = ui.add_enabled(
+                                !self.scene_read_only(),
+                                Button::selectable(
+                                    selected,
+                                    i18n::format(
+                                        "dock.history_record",
+                                        language,
+                                        &[
+                                            ("version", &version.to_string()),
+                                            ("bytes", &payload_bytes.to_string()),
+                                        ],
+                                    )
+                                    .unwrap(),
+                                ),
+                            );
+                            if response.clicked()
+                                && let Some(document) = &mut self.editor_document
+                                && let Err(error) = document.document.checkout(branch, version)
+                            {
+                                self.error = Some(error.to_owned());
+                            }
+                            if self.scene_read_only() {
+                                response.on_disabled_hover_text(self.tr("dock.history_read_only"));
+                            }
+                        }
+                    } else if ui
+                        .add_enabled(
+                            !self.scene_read_only() && undo > 0,
+                            Button::new(self.tr("edit.undo")),
+                        )
+                        .clicked()
+                    {
+                        self.execute_shell(Command::Undo);
+                    }
+                    if self.scene_read_only() {
+                        ui.label(self.tr("dock.history_read_only"));
+                    }
                     if let Some(report) = self.project.as_ref().and_then(|project| project.report())
                     {
                         for candidate in &report.candidates {
