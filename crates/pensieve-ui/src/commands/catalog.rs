@@ -38,7 +38,7 @@ commands! {
     Train, "mode.train", "Train", View, Global, [bare(Num4)];
     Animate, "mode.animate", "Animate", View, Global, [bare(Num5)];
     Escape, "view.escape", "Cancel top interaction", View, Global, [bare(Escape)];
-    Visibility, "tree.visibility", "Toggle visibility", View, Tree, [bare(V)];
+    Visibility, "tree.visibility", "Toggle visibility", View, Global, [bare(V)];
     Fit, "camera.focus", "Focus", Camera, Global, [bare(F)];
     Home, "camera.reset", "Reset camera", Camera, Global, [bare(Home)];
     Projection, "camera.projection", "Toggle projection", Camera, Global, [Shortcut { numpad: true, ..bare(Num5) }];

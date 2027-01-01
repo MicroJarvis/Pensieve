@@ -537,8 +537,10 @@ fn c4_native_scene_transactions() {
         println!("R2 inspector Visible uses view visibility without history and Cmd+Z still runs");
         let cursor = d.native.app.scene_bridge.cursor();
         let dirty = d.native.app.exit_dirty();
-        d.press(Key::V, true);
+        assert_eq!(d.native.app.viewer.visible(), Some(true));
+        d.press(Key::V, false);
         d.draw(vec![]);
+        assert_eq!(d.native.app.viewer.visible(), Some(false));
         assert_eq!(d.native.app.scene_bridge.cursor(), cursor);
         assert_eq!(d.native.app.exit_dirty(), dirty);
         d.native.app.input.as_mut().unwrap().context.read_only = true;
