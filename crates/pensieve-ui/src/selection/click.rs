@@ -9,9 +9,12 @@ use pensieve_application::{
     scheduling::{ScheduledWork, Work},
 };
 use pensieve_brush::BrushViewer;
-use pensieve_editor::outlier::OutlierQuery;
+use pensieve_editor::outlier::{OutlierQuery, OutlierSelection, select_cpu_cancellable};
 use pensieve_gpu::{BoxSelectQuery, Gpu, HostPoints, SphereSelectQuery};
-use pensieve_gpu::{color_select::ColorSelectQuery, opacity_select::OpacitySelectQuery};
+use pensieve_gpu::{
+    color_select::ColorSelectQuery,
+    opacity_select::{OpacitySelectQuery, OpacitySelection},
+};
 use pensieve_scene::Mask;
 use pensieve_scene::{DVec2, DVec3};
 use pensieve_scene::{InstanceState, SceneNodeId, camera::Camera};
@@ -21,7 +24,13 @@ use pensieve_viewport::{
 };
 use std::{
     collections::BTreeSet,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +128,17 @@ struct Display {
     image: Arc<ReadFrame>,
 }
 
+struct OutlierJob {
+    cancel: Arc<AtomicBool>,
+    receiver: Receiver<Result<OutlierSelection, String>>,
+    query: OutlierQuery,
+    operation: Operation,
+    node: SceneNodeId,
+    frame: EditFrame,
+    camera: Camera,
+    viewport: PixelViewport,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum WorldDrag {
     SphereCenter {
@@ -161,6 +181,7 @@ pub struct ClickViewport {
     hover: Option<Pos2>,
     skip_pointer: bool,
     locked: bool,
+    isolated: bool,
     pressed: Option<Pos2>,
     press_modifiers: Option<egui::Modifiers>,
     dragged: bool,
@@ -177,6 +198,12 @@ pub struct ClickViewport {
     candidate_ids: BTreeSet<pensieve_scene::StablePointId>,
     candidate_points: Vec<Pos2>,
     candidate_cache: Option<CandidateCacheKey>,
+    opacity_preview: Option<OpacitySelection>,
+    opacity_preview_generation: u64,
+    opacity_preview_due: Option<Instant>,
+    outlier_job: Option<OutlierJob>,
+    outlier_preview: Option<OutlierSelection>,
+    outlier_reason: Option<String>,
     color_preview: Option<ColorPreview>,
     last_sample_pixel: Option<[u32; 2]>,
     sample_pipeline: OnceLock<eframe::wgpu::ComputePipeline>,
@@ -334,6 +361,7 @@ struct CandidateCacheKey {
     sphere: SphereSelectQuery,
     box_corners: BoxSelectQuery,
     color: Option<ColorSelectQuery>,
+    opacity: Option<OpacitySelectQuery>,
 }
 
 fn sample_rgba8(
@@ -502,6 +530,7 @@ impl ClickViewport {
             hover: None,
             skip_pointer: false,
             locked: false,
+            isolated: false,
             pressed: None,
             press_modifiers: None,
             dragged: false,
@@ -518,6 +547,12 @@ impl ClickViewport {
             candidate_ids: BTreeSet::new(),
             candidate_points: Vec::new(),
             candidate_cache: None,
+            opacity_preview: None,
+            opacity_preview_generation: 0,
+            opacity_preview_due: None,
+            outlier_job: None,
+            outlier_preview: None,
+            outlier_reason: None,
             color_preview: None,
             last_sample_pixel: None,
             sample_pipeline: OnceLock::new(),
@@ -544,6 +579,10 @@ impl ClickViewport {
         if let Some(lease) = self.lease.take() {
             self.run.release(lease).expect("exclusive selection lease");
         }
+        if let Some(job) = self.outlier_job.take() {
+            job.cancel.store(true, Ordering::Release);
+        }
+        self.outlier_preview = None;
         if let Some(pending) = self.pending.take() {
             let _ = self.run.complete_preview_or_io(&pending.work, false);
         }
@@ -566,6 +605,14 @@ impl ClickViewport {
 
     pub fn set_tool(&mut self, tool: SelectionTool) {
         self.cancel_gesture();
+        if let Some(job) = self.outlier_job.take() {
+            job.cancel.store(true, Ordering::Release);
+        }
+        self.outlier_reason = None;
+        self.outlier_preview = None;
+        self.opacity_preview = None;
+        self.opacity_preview_due = None;
+        self.candidate_cache = None;
         if tool != self.panel.tool {
             self.world_drag = None;
             self.world_error = None;
@@ -602,6 +649,15 @@ impl ClickViewport {
         self.panel.adjust_radius(delta);
     }
 
+    pub fn set_opacity_range(&mut self, min: f32, max: f32) {
+        self.panel.set_opacity_range(min, max);
+        self.candidate_cache = None;
+    }
+
+    pub fn set_outlier_query(&mut self, radius: f32, neighbors: u32) {
+        self.panel.set_outlier_query(radius, neighbors);
+    }
+
     pub fn radius(&self) -> f32 {
         self.panel.radius()
     }
@@ -624,6 +680,47 @@ impl ClickViewport {
 
     pub fn selected_ids(&self, node: SceneNodeId) -> BTreeSet<pensieve_scene::StablePointId> {
         self.selection.selected_ids(node).unwrap_or_default()
+    }
+
+    pub fn isolated(&self) -> bool {
+        self.isolated
+    }
+
+    pub fn toggle_isolate(&mut self) {
+        self.isolated = !self.isolated;
+    }
+
+    pub fn invert_selection(&mut self, gpu: &Gpu, node: SceneNodeId) -> Result<bool, Failure> {
+        if self.locked {
+            return Ok(false);
+        }
+        let display = self.shown.as_ref().ok_or(EditError::StaleFrame)?;
+        let lease = self.lease.ok_or(EditError::StaleLease)?;
+        let active = self.run.pick_instance(lease, &display.frame, node)?;
+        let active = match display.request.evaluated() {
+            Some(scene) => active.with_evaluated(scene.clone())?,
+            None => active,
+        };
+        let input = active.input();
+        let parameters = active
+            .evaluated()
+            .map_or_else(|| input.points.parameters(), |scene| scene.parameters());
+        let points = (0..parameters.len())
+            .filter_map(|row| {
+                let visible = input.points.masks().get(Mask::Visibility, row) == Ok(true)
+                    && active.evaluated().is_none_or(|scene| scene.is_visible(row));
+                visible
+                    .then(|| input.points.point_at(input.version, row).ok())
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        let before = self.selected_ids(node);
+        self.selection
+            .apply(gpu, &active, Operation::Toggle, &points)?;
+        let after = self.selected_ids(node);
+        self.dirty = true;
+        self.record_selection(before, after);
+        Ok(true)
     }
 
     pub fn source_version(&self) -> Option<pensieve_scene::PointVersion> {
@@ -1254,6 +1351,9 @@ impl ClickViewport {
         if let Some(error) = &self.world_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
+        if let Some(reason) = &self.outlier_reason {
+            ui.colored_label(ui.visuals().error_fg_color, reason);
+        }
         if let Some(error) = self.panel.sample_error {
             let key = match error {
                 super::ColorSampleError::Transparent => "selection.transparent_sample",
@@ -1342,6 +1442,18 @@ impl ClickViewport {
         } else {
             None
         };
+        let opacity_query =
+            (self.panel.tool == SelectionTool::Opacity).then(|| self.panel.opacity_query());
+        if self.panel.tool == SelectionTool::Opacity
+            && self.opacity_preview_generation != self.panel.opacity_generation()
+        {
+            self.opacity_preview_generation = self.panel.opacity_generation();
+            self.opacity_preview_due = Some(Instant::now() + Duration::from_millis(80));
+            self.opacity_preview = None;
+            self.candidate_ids.clear();
+            self.candidate_points.clear();
+            self.candidate_cache = None;
+        }
         let key = CandidateCacheKey {
             tool: self.panel.tool,
             camera: display.camera,
@@ -1351,10 +1463,24 @@ impl ClickViewport {
             sphere: self.sphere,
             box_corners: self.box_corners,
             color: color_query,
+            opacity: opacity_query,
         };
         if self.candidate_cache.as_ref() == Some(&key) {
             return Ok(());
         }
+        if self.panel.tool == SelectionTool::Opacity
+            && self
+                .opacity_preview_due
+                .is_some_and(|due| Instant::now() < due)
+        {
+            return Ok(());
+        }
+        let opacity_selection = match (self.panel.tool, opacity_query) {
+            (SelectionTool::Opacity, Some(query)) => Some(
+                pensieve_gpu::opacity_select::select_gpu(gpu, parameters, &visible, query)?,
+            ),
+            _ => None,
+        };
         let words = match self.panel.tool {
             SelectionTool::Sphere => pensieve_gpu::sphere_select::select_gpu(
                 gpu,
@@ -1384,6 +1510,11 @@ impl ClickViewport {
             )?
             .words()
             .to_vec(),
+            SelectionTool::Opacity => opacity_selection
+                .as_ref()
+                .expect("opacity candidate query")
+                .words()
+                .to_vec(),
             _ => Vec::new(),
         };
         for row in 0..parameters.len() {
@@ -1428,7 +1559,137 @@ impl ClickViewport {
         }
         self.candidate_ids = candidate_ids;
         self.candidate_points = candidate_points;
+        self.opacity_preview = opacity_selection;
+        self.opacity_preview_due = None;
         self.candidate_cache = Some(key);
+        Ok(())
+    }
+
+    fn start_outlier_job(
+        &mut self,
+        display: &Display,
+        node: SceneNodeId,
+        query: OutlierQuery,
+        operation: Operation,
+    ) -> Result<(), Failure> {
+        if let Some(job) = self.outlier_job.take() {
+            job.cancel.store(true, Ordering::Release);
+        }
+        self.outlier_preview = None;
+        self.outlier_reason = None;
+        let lease = self.lease.ok_or(EditError::StaleLease)?;
+        let active = self.run.pick_instance(lease, &display.frame, node)?;
+        let active = match display.request.evaluated() {
+            Some(scene) => active.with_evaluated(scene.clone())?,
+            None => active,
+        };
+        let input = active.input();
+        let parameters = active
+            .evaluated()
+            .map_or_else(|| input.points.parameters(), |scene| scene.parameters())
+            .clone();
+        let visible: Vec<bool> = (0..parameters.len())
+            .map(|row| {
+                input.points.masks().get(Mask::Visibility, row) == Ok(true)
+                    && active.evaluated().is_none_or(|scene| scene.is_visible(row))
+            })
+            .collect();
+        let ids: Vec<_> = (0..parameters.len())
+            .map(|row| {
+                input
+                    .points
+                    .point_at(input.version, row)
+                    .map(|point| point.id)
+            })
+            .collect::<Result<_, _>>()
+            .map_err(EditError::Points)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (sender, receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name("studio-outlier-query".into())
+            .spawn(move || {
+                let result = select_cpu_cancellable(&parameters, &visible, &ids, query, || {
+                    worker_cancel.load(Ordering::Acquire)
+                })
+                .map_err(|error| error.to_string());
+                let _ = sender.send(result);
+            })?;
+        self.outlier_job = Some(OutlierJob {
+            cancel,
+            receiver,
+            query,
+            operation,
+            node,
+            frame: display.frame.clone(),
+            camera: display.camera,
+            viewport: display.viewport,
+        });
+        Ok(())
+    }
+
+    fn poll_outlier_job(
+        &mut self,
+        gpu: &Gpu,
+        brush: &BrushViewer,
+        display: &Display,
+    ) -> Result<(), Failure> {
+        let Some(job) = self.outlier_job.as_ref() else {
+            return Ok(());
+        };
+        if self.panel.tool != SelectionTool::Outlier || self.panel.outlier_query() != job.query {
+            let job = self.outlier_job.take().unwrap();
+            job.cancel.store(true, Ordering::Release);
+            return Ok(());
+        }
+        let result = match job.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                return Ok(());
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.outlier_job = None;
+                return Ok(());
+            }
+        };
+        let job = self.outlier_job.take().unwrap();
+        if let Err(error) = result {
+            if error.contains("Cancelled") {
+                return Ok(());
+            }
+            self.outlier_reason = Some(error);
+            return Ok(());
+        }
+        let selection = result.unwrap();
+        if display.instance != job.node
+            || display.frame != job.frame
+            || display.camera != job.camera
+            || display.viewport != job.viewport
+        {
+            return Ok(());
+        }
+        if selection.count() == 0 {
+            self.outlier_reason = Some(
+                i18n::text("selection.outlier_empty", self.panel.language)
+                    .unwrap_or("No points matched the neighborhood query")
+                    .to_owned(),
+            );
+            self.outlier_preview = None;
+            return Ok(());
+        }
+        self.outlier_reason = None;
+        self.outlier_preview = Some(selection);
+        let record = ClickRecord {
+            action: ClickAction::Outlier {
+                query: job.query,
+                operation: job.operation,
+            },
+            viewport: job.viewport,
+            camera: job.camera,
+            instance: job.node,
+            frame: job.frame,
+        };
+        self.replay(gpu, brush, &record)?;
         Ok(())
     }
 
@@ -1533,12 +1794,33 @@ impl ClickViewport {
                     .apply_color_select(gpu, &active, query, operation)?;
             }
             ClickAction::Opacity { query, operation } => {
-                self.selection
-                    .apply_opacity_select(gpu, &active, query, operation)?;
+                let cached = self.opacity_preview.as_ref().filter(|selection| {
+                    selection.replay().min_bits == query.min.to_bits()
+                        && selection.replay().max_bits == query.max.to_bits()
+                        && selection.rows() as usize == active.input().points.parameters().len()
+                });
+                if let Some(selection) = cached {
+                    self.selection
+                        .apply_opacity_selection(gpu, &active, selection, operation)?;
+                } else {
+                    self.selection
+                        .apply_opacity_select(gpu, &active, query, operation)?;
+                }
             }
             ClickAction::Outlier { query, operation } => {
-                self.selection
-                    .apply_outlier_select(gpu, &active, query, operation)?;
+                let cached = self.outlier_preview.as_ref().filter(|selection| {
+                    selection.replay().radius_bits == query.radius.to_bits()
+                        && selection.replay().min_neighbors_bits == query.min_neighbors.to_bits()
+                        && selection.rows() as usize == active.input().points.parameters().len()
+                });
+                if let Some(selection) = cached {
+                    self.selection
+                        .apply_outlier_selection(gpu, &active, selection, operation)?;
+                } else {
+                    self.selection
+                        .apply_outlier_select(gpu, &active, query, operation)?;
+                }
+                self.outlier_preview = None;
             }
             ClickAction::Clear => self.selection.clear(gpu, &active)?,
             ClickAction::Pick {
@@ -1849,6 +2131,11 @@ impl ClickViewport {
         if request.instance().0.is_some_and(|id| id != node) {
             return Err(EditError::StaleFrame.into());
         }
+        let request = if self.isolated {
+            request.with_isolated_ids(node, self.selected_ids(node))
+        } else {
+            request
+        };
         let world = self.panel.tool.is_world() && !self.locked;
         let request = match self.panel.tool {
             SelectionTool::Box => {
@@ -1901,6 +2188,10 @@ impl ClickViewport {
             ui.ctx().request_repaint();
             return Ok(sample);
         };
+        self.poll_outlier_job(gpu, brush, &display)?;
+        if self.outlier_job.is_some() {
+            ui.ctx().request_repaint();
+        }
         if matches!(
             self.panel.tool,
             SelectionTool::Sphere | SelectionTool::Box | SelectionTool::Color
@@ -2017,10 +2308,15 @@ impl ClickViewport {
                         query: self.panel.opacity_query(),
                         operation,
                     }),
-                    SelectionTool::Outlier => Some(ClickAction::Outlier {
-                        query: self.panel.outlier_query(),
-                        operation,
-                    }),
+                    SelectionTool::Outlier => {
+                        self.start_outlier_job(
+                            &display,
+                            node,
+                            self.panel.outlier_query(),
+                            operation,
+                        )?;
+                        None
+                    }
                     _ => None,
                 }
             } else {

@@ -3799,6 +3799,13 @@ impl Studio {
             } else {
                 request
             };
+            let request = self
+                .selections
+                .iter()
+                .filter(|(_, selection)| selection.isolated())
+                .fold(request, |request, (node, selection)| {
+                    request.with_isolated_ids(*node, selection.selected_ids(*node))
+                });
             let request = request.with_center_overlay(
                 self.preferences.overlays.centers,
                 self.preferences.overlays.centers_opacity(),

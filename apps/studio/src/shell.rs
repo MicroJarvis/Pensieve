@@ -146,6 +146,7 @@ enum Dialog {
     Preferences,
     Open,
     SaveAs,
+    ConfirmDeleteAll,
 }
 
 #[derive(Default)]
@@ -178,6 +179,7 @@ pub(super) struct Shell {
     pub(super) budget_recovery_seen: bool,
     pub(super) vram_released_bytes: Option<u64>,
     pub(super) rename: Option<(pensieve_application::viewer::SceneNodeId, String)>,
+    pending_delete_all: Option<pensieve_ui::commands::PointSet>,
 }
 
 impl Shell {
@@ -329,7 +331,7 @@ impl Studio {
         Ok(())
     }
 
-    fn hide_selected_points_in_edit(&mut self) {
+    fn apply_point_modifier_in_edit(&mut self, modifier: Modifier) {
         let Some(node) = self.targets.active().or(self.viewer.preview()) else {
             self.notice = Some(self.tr("scene.select_instance_before_edit").into());
             return;
@@ -383,24 +385,32 @@ impl Studio {
                 self.error = Some(self.tr("scene.modifier_id_exhausted").into());
                 return;
             };
-            let mut node = ModifierNode::new(ModifierId(next_id), Modifier::Hide);
+            let mut node = ModifierNode::new(ModifierId(next_id), modifier);
             node.scope = ModifierScope::ids(selected);
-            document.document.modify(ModifierAdjustment::Add {
-                target,
-                node,
-                merge_key: None,
-            })
+            document.document.modify_and_select(
+                ModifierAdjustment::Add {
+                    target,
+                    node,
+                    merge_key: None,
+                },
+                BTreeSet::new(),
+            )
         };
         if let Err(error) = result {
             self.error = Some(error.to_string());
             return;
         }
+        self.selections.remove(&node);
         if let Some(document) = &mut self.editor_document {
             document.refresh_history_bytes();
         }
         if let Err(error) = self.refresh_evaluated_instances([node]) {
             self.error = Some(error);
         }
+    }
+
+    fn hide_selected_points_in_edit(&mut self) {
+        self.apply_point_modifier_in_edit(Modifier::Hide);
     }
 
     pub(super) fn open_export(&mut self, scope: Scope) {
@@ -526,8 +536,32 @@ impl Studio {
             !read_only && (self.scene_bridge.undo_len() > 0 || document_undo || selection_undo);
         let can_redo =
             !read_only && (self.scene_bridge.redo_len() > 0 || document_redo || selection_redo);
+        let point_selection = self
+            .active
+            .or_else(|| self.viewer.preview())
+            .and_then(|node| {
+                let selection = self.selections.get(&node)?;
+                let selected = selection.selected_ids(node);
+                let target = self.viewer.target(node).ok()?;
+                let total = self
+                    .viewer
+                    .resolve(target.expected)
+                    .ok()?
+                    .points()
+                    .parameters()
+                    .len();
+                Some((
+                    selected.len(),
+                    pensieve_ui::commands::PointSet {
+                        version: target.expected,
+                        total,
+                    },
+                ))
+            });
         let d = self.input.as_mut().unwrap();
         d.context.mode = self.shell.mode;
+        d.context.selected_points = point_selection.map_or(0, |(selected, _)| selected);
+        d.context.point_set = point_selection.map(|(_, set)| set);
         d.selecting = self.selecting;
         d.context.brush = self.selection_tool == pensieve_ui::selection::SelectionTool::Brush;
         d.context.selection_escape_passthrough = self
@@ -548,6 +582,7 @@ impl Studio {
         }
         let populated = self.populated();
         let mut commands = Vec::new();
+        let mut delete_confirmation = None;
         let mut clear_search = false;
         {
             let d = self.input.as_mut().unwrap();
@@ -559,6 +594,10 @@ impl Studio {
                             // Phase 1 welcome screen is stricter than TOP-06.
                             delivery.action =
                                 Some(Action::Disabled(Command::Train, Disabled::EmptyScene));
+                        } else if intent.command == Command::Delete
+                            && let Some(frozen) = intent.confirm_all
+                        {
+                            delete_confirmation = Some(frozen);
                         } else {
                             commands.push(intent.command);
                         }
@@ -566,6 +605,9 @@ impl Studio {
                     _ => {}
                 }
             }
+        }
+        if let Some(frozen) = delete_confirmation {
+            self.begin_delete_all_confirmation(frozen);
         }
         for c in commands {
             self.execute_shell(c);
@@ -634,6 +676,37 @@ impl Studio {
             self.execute_shell(intent.command);
         }
         self.sync_shell();
+    }
+
+    pub(super) fn begin_delete_all_confirmation(
+        &mut self,
+        frozen: pensieve_ui::commands::PointSet,
+    ) {
+        self.shell.pending_delete_all = Some(frozen);
+        self.shell.dialog = Dialog::ConfirmDeleteAll;
+    }
+
+    fn finish_delete_all_confirmation(&mut self, confirmed: bool) {
+        let Some(frozen) = self.shell.pending_delete_all.take() else {
+            self.shell.dialog = Dialog::None;
+            return;
+        };
+        self.shell.dialog = Dialog::None;
+        if !confirmed {
+            return;
+        }
+        if let Some(dispatch) = &mut self.input {
+            dispatch.sync_scene(&self.viewer, self.selecting, self.shell.busy);
+        }
+        let valid = self
+            .input
+            .as_ref()
+            .is_some_and(|dispatch| dispatch.context.point_set == Some(frozen));
+        if valid {
+            self.execute_shell(Command::Delete);
+        } else {
+            self.shell.warning = Some("selection.confirm_stale");
+        }
     }
 
     pub(super) fn execute_shell(&mut self, command: Command) {
@@ -781,7 +854,42 @@ impl Studio {
             self.shell.begin_rename(id, name);
             return;
         }
+        if command == Invert {
+            if self.shell.mode == Mode::Clean
+                && let Some(node) = self.targets.active().or(self.viewer.preview())
+                && let Some(selection) = self.selections.get_mut(&node)
+                && let Err(error) = selection.invert_selection(self.viewer.gpu(), node)
+            {
+                self.error = Some(error.to_string());
+            }
+            self.sync_shell();
+            return;
+        }
+        if command == Isolate {
+            if let Some(node) = self.targets.active().or(self.viewer.preview())
+                && let Some(selection) = self.selections.get_mut(&node)
+            {
+                selection.toggle_isolate();
+            }
+            return;
+        }
+        if command == Hide {
+            self.apply_point_modifier_in_edit(Modifier::Hide);
+            self.sync_shell();
+            return;
+        }
         if command == Delete {
+            if self
+                .targets
+                .active()
+                .or(self.viewer.preview())
+                .and_then(|node| self.selections.get(&node).map(|s| s.selected_ids(node)))
+                .is_some_and(|ids| !ids.is_empty())
+            {
+                self.apply_point_modifier_in_edit(Modifier::LogicalDelete);
+                self.sync_shell();
+                return;
+            }
             if self.scene_read_only() {
                 return;
             }
@@ -2395,6 +2503,20 @@ impl Studio {
                         }
                         ui.close();
                     }
+                }
+                Dialog::ConfirmDeleteAll => {
+                    ui.heading(self.tr("selection.delete_all_title"));
+                    ui.label(self.tr("selection.delete_all_message"));
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr("selection.delete_all_confirm")).clicked() {
+                            self.finish_delete_all_confirmation(true);
+                            ui.close();
+                        }
+                        if ui.button(self.tr("selection.delete_all_cancel")).clicked() {
+                            self.finish_delete_all_confirmation(false);
+                            ui.close();
+                        }
+                    });
                 }
                 Dialog::Preferences => {
                     ui.heading(self.tr("menu.preferences"));

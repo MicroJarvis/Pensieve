@@ -689,6 +689,29 @@ impl Document {
         })
     }
 
+    /// Commit a visibility modifier and selection clearing as one editor
+    /// history record. Undo therefore restores both the modifier and the
+    /// prior selection atomically.
+    pub fn modify_and_select(
+        &mut self,
+        adjustment: ModifierAdjustment,
+        selected: BTreeSet<StablePointId>,
+    ) -> Result<()> {
+        let id = adjustment.target().instance.0;
+        let version = self.live.instance(id)?.version;
+        let state = self.live.editor(id)?;
+        let (_, mut delta, _) =
+            EditCommandHistory::prepare_modifier(state, self.points(version)?, adjustment)
+                .map_err(|_| "modifier adjustment")?;
+        delta.before_mode = state.application_mode;
+        delta.after_mode = state.application_mode;
+        delta.selection = id_delta(&state.selected, &selected);
+        self.execute(Change::Edit {
+            version,
+            delta: Box::new(delta),
+        })
+    }
+
     pub fn select(&mut self, id: u64, selected: BTreeSet<StablePointId>) -> Result<()> {
         let state = self.live.editor(id)?;
         let version = self.live.instance(id)?.version;

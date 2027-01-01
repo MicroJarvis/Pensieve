@@ -246,6 +246,40 @@ impl SelectionSet {
     /// publish through the existing bitmap operation contract. The closed
     /// bounds include four outward f32 steps. Both source and evaluated
     /// visibility restrict the query domain.
+    /// Publish a previously evaluated opacity operand. The expensive query
+    /// classification can therefore be shared by preview and commit while the
+    /// bitmap operation remains transactional and snapshot-bound.
+    pub fn apply_opacity_selection(
+        &mut self,
+        gpu: &Gpu,
+        source: &LockedInstance<'_>,
+        selection: &OpacitySelection,
+        op: Operation,
+    ) -> Result<(), Failure> {
+        opacity_select::validate(OpacitySelectQuery::new(
+            f32::from_bits(selection.replay().min_bits),
+            f32::from_bits(selection.replay().max_bits),
+        ))?;
+        let entry = self.current(source)?;
+        source.validate_publication(gpu)?;
+        let input = source.input();
+        if selection.rows() as usize != input.points.parameters().len() {
+            return Err(EditError::StaleFrame.into());
+        }
+        let ids = ids_from_words(input, selection.words())?;
+        let ids = combine(&entry.ids, op, ids);
+        let next = stage(
+            gpu,
+            source,
+            Some(&entry.bitmap),
+            op,
+            selection.words().to_vec(),
+            ids,
+        )?;
+        self.instances.insert(input.node, next);
+        Ok(())
+    }
+
     pub fn apply_opacity_select(
         &mut self,
         gpu: &Gpu,
@@ -416,6 +450,42 @@ impl SelectionSet {
     /// visible points within `query.radius`, then publish the result through
     /// the real GPU bitmap and requested set operation. Coordinates are from
     /// the evaluated scene when present, otherwise the source asset.
+    /// Publish a previously completed neighborhood operand without rerunning
+    /// its CPU query. The caller must have fenced the source frame before
+    /// retaining this result.
+    pub fn apply_outlier_selection(
+        &mut self,
+        gpu: &Gpu,
+        source: &LockedInstance<'_>,
+        selection: &OutlierSelection,
+        op: Operation,
+    ) -> Result<(), Failure> {
+        outlier::validate(OutlierQuery::new(
+            f32::from_bits(selection.replay().radius_bits),
+            f32::from_bits(selection.replay().min_neighbors_bits),
+        ))?;
+        let entry = self.current(source)?;
+        source.validate_publication(gpu)?;
+        let input = source.input();
+        if selection.rows() as usize != input.points.parameters().len() {
+            return Err(EditError::StaleFrame.into());
+        }
+        let ids = ids_from_words(input, selection.words())?;
+        let ids_after = combine(&entry.ids, op, ids);
+        let next = stage(
+            gpu,
+            source,
+            Some(&entry.bitmap),
+            op,
+            selection.words().to_vec(),
+            ids_after,
+        )?;
+        let mut next = next;
+        next.outlier = Some(selection.clone());
+        self.instances.insert(input.node, next);
+        Ok(())
+    }
+
     pub fn apply_outlier_select(
         &mut self,
         gpu: &Gpu,
@@ -616,6 +686,26 @@ fn combine(old: &Ids, op: Operation, operand: Ids) -> Ids {
         Operation::Clear => Ids::new(),
         Operation::Toggle => old ^ &operand,
     }
+}
+
+fn ids_from_words(input: PickInstance<'_>, words: &[u32]) -> Result<Ids, Failure> {
+    let rows = input.points.parameters().len();
+    if words.len() != rows.div_ceil(32) {
+        return Err(EditError::StaleFrame.into());
+    }
+    let mut ids = Ids::new();
+    for row in 0..rows {
+        if words[row / 32] & (1 << (row % 32)) != 0 {
+            ids.insert(
+                input
+                    .points
+                    .point_at(input.version, row)
+                    .map_err(EditError::Points)?
+                    .id,
+            );
+        }
+    }
+    Ok(ids)
 }
 
 fn pack(

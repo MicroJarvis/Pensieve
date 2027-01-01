@@ -668,8 +668,30 @@ entries![
         "最少邻居",
         "Minimum neighbors"
     ),
+    (
+        "selection.outlier_empty",
+        "没有命中邻域条件，保留当前选区",
+        "No points matched the neighborhood query. The current selection was kept."
+    ),
     ("selection.apply", "应用选择", "Apply selection"),
     ("selection.clear", "清除", "Clear"),
+    (
+        "selection.delete_all_title",
+        "确认删除全部点",
+        "Confirm deleting all points"
+    ),
+    (
+        "selection.delete_all_message",
+        "这会删除当前实例的全部点，且无法在本次操作前恢复。是否继续？",
+        "This deletes every point in the current instance. Continue?"
+    ),
+    ("selection.delete_all_confirm", "确认删除", "Delete all"),
+    ("selection.delete_all_cancel", "取消", "Cancel"),
+    (
+        "selection.confirm_stale",
+        "选区已变化，删除已取消",
+        "The selection changed, so deletion was cancelled"
+    ),
     (
         "selection.clear_disabled",
         "当前没有选中点",

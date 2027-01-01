@@ -859,7 +859,10 @@ impl Dispatcher {
                 }
                 let capture = match button {
                     Middle => Capture::Pan(Middle),
-                    Primary if self.selecting || self.context.mode == Mode::Clean => {
+                    Primary
+                        if (self.selecting || self.context.mode == Mode::Clean)
+                            && !modifiers.alt =>
+                    {
                         Capture::Stroke
                     }
                     Primary if modifiers.shift => Capture::Pan(Primary),

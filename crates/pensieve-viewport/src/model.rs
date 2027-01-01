@@ -51,6 +51,7 @@ pub struct ModelRequest {
     center_overlay: bool,
     center_opacity: f32,
     selected_ids: Arc<BTreeMap<SceneNodeId, BTreeSet<StablePointId>>>,
+    isolated_ids: Arc<BTreeMap<SceneNodeId, BTreeSet<StablePointId>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,6 +101,7 @@ impl PartialEq for ModelRequest {
             && self.center_overlay == other.center_overlay
             && self.center_opacity == other.center_opacity
             && self.selected_ids == other.selected_ids
+            && self.isolated_ids == other.isolated_ids
             && self.navigation == other.navigation
             && self.projection == other.projection
             && self.camera == other.camera
@@ -140,6 +142,7 @@ impl ModelRequest {
             center_overlay: false,
             center_opacity: 1.0,
             selected_ids: Arc::default(),
+            isolated_ids: Arc::default(),
         })
     }
 
@@ -192,6 +195,7 @@ impl ModelRequest {
             center_overlay: false,
             center_opacity: 1.0,
             selected_ids: Arc::default(),
+            isolated_ids: Arc::default(),
         })
     }
 
@@ -305,6 +309,7 @@ impl ModelRequest {
             center_overlay: false,
             center_opacity: 1.0,
             selected_ids: Arc::default(),
+            isolated_ids: Arc::default(),
         }
     }
     /// Keep the physical extent when an ancestor gates this preview.
@@ -326,6 +331,7 @@ impl ModelRequest {
             center_overlay: false,
             center_opacity: 1.0,
             selected_ids: Arc::default(),
+            isolated_ids: Arc::default(),
         }
     }
 
@@ -506,6 +512,15 @@ impl ModelRequest {
 
     pub fn selected_ids(&self, node: SceneNodeId) -> Option<&BTreeSet<StablePointId>> {
         self.selected_ids.get(&node)
+    }
+
+    pub fn with_isolated_ids(mut self, node: SceneNodeId, ids: BTreeSet<StablePointId>) -> Self {
+        Arc::make_mut(&mut self.isolated_ids).insert(node, ids);
+        self
+    }
+
+    pub fn isolated_ids(&self, node: SceneNodeId) -> Option<&BTreeSet<StablePointId>> {
+        self.isolated_ids.get(&node)
     }
 
     pub fn navigation(&self) -> Navigation {

@@ -24,6 +24,7 @@ pub struct SelectionPanel {
     color: [f32; 3],
     color_threshold: f32,
     opacity: [f32; 2],
+    opacity_generation: u64,
     outlier_radius: f32,
     outlier_neighbors: u32,
     language: Language,
@@ -90,6 +91,7 @@ impl Default for SelectionPanel {
             color: [0.5; 3],
             color_threshold: 0.2,
             opacity: [0., 1.],
+            opacity_generation: 0,
             outlier_radius: 1.,
             outlier_neighbors: 1,
             language: Language::En,
@@ -207,6 +209,27 @@ impl SelectionPanel {
         pensieve_gpu::opacity_select::OpacitySelectQuery::new(self.opacity[0], self.opacity[1])
     }
 
+    pub fn opacity_generation(&self) -> u64 {
+        self.opacity_generation
+    }
+
+    pub fn set_opacity_range(&mut self, min: f32, max: f32) {
+        let min = min.clamp(0., 1.);
+        let max = max.clamp(min, 1.);
+        if self.opacity != [min, max] {
+            self.opacity = [min, max];
+            self.opacity_generation = self.opacity_generation.wrapping_add(1);
+        }
+    }
+
+    pub fn set_outlier_query(&mut self, radius: f32, neighbors: u32) {
+        let radius = radius.max(0.0001);
+        if self.outlier_radius != radius || self.outlier_neighbors != neighbors {
+            self.outlier_radius = radius;
+            self.outlier_neighbors = neighbors;
+        }
+    }
+
     pub fn outlier_query(&self) -> OutlierQuery {
         OutlierQuery::new(self.outlier_radius, self.outlier_neighbors as f32)
     }
@@ -300,11 +323,18 @@ impl SelectionPanel {
                 self.apply_special = ui.button(tr("selection.apply")).clicked();
             } else if self.tool == SelectionTool::Opacity {
                 ui.label(tr("selection.opacity_min"));
-                ui.add(egui::DragValue::new(&mut self.opacity[0]).range(0.0..=1.0));
+                let min_changed = ui
+                    .add(egui::DragValue::new(&mut self.opacity[0]).range(0.0..=1.0))
+                    .changed();
                 ui.label(tr("selection.opacity_max"));
-                ui.add(egui::DragValue::new(&mut self.opacity[1]).range(0.0..=1.0));
+                let max_changed = ui
+                    .add(egui::DragValue::new(&mut self.opacity[1]).range(0.0..=1.0))
+                    .changed();
                 self.opacity[0] = self.opacity[0].clamp(0., 1.);
                 self.opacity[1] = self.opacity[1].clamp(self.opacity[0], 1.);
+                if min_changed || max_changed {
+                    self.opacity_generation = self.opacity_generation.wrapping_add(1);
+                }
                 self.apply_special = ui.button(tr("selection.apply")).clicked();
             } else if self.tool == SelectionTool::Outlier {
                 ui.label(tr("selection.outlier_radius"));

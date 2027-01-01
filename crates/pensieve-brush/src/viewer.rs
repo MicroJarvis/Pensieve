@@ -440,6 +440,10 @@ impl Model {
         let size = UVec2::from(request.size());
         let scene = request.camera(order.min, order.max)?;
         let lines = request.guide_lines(scene);
+        let isolated = request
+            .instance()
+            .0
+            .and_then(|node| request.isolated_ids(node));
         if request.projection() == ProjectionMode::Orthographic {
             let asset = request.asset().ok_or("hidden asset")?;
             let host = gpu.asset_store().get(asset).ok_or("missing asset")?;
@@ -450,7 +454,11 @@ impl Model {
                     request.evaluated().map_or_else(
                         || host.points().masks().get(Mask::Visibility, row as usize) == Ok(true),
                         |evaluated| evaluated.is_visible(row as usize),
-                    ) && scene
+                    ) && isolated.is_none_or(|ids| {
+                        host.points()
+                            .point_at(host.points().version(), row as usize)
+                            .is_ok_and(|point| ids.contains(&point.id))
+                    }) && scene
                         .clip
                         .ndc_depth(depth(&transforms[row as usize]))
                         .is_some()
@@ -529,7 +537,8 @@ impl Model {
             == self.n;
         let all_visible = request
             .evaluated()
-            .map_or(source_all_visible, |evaluated| evaluated.all_visible());
+            .map_or(source_all_visible, |evaluated| evaluated.all_visible())
+            && isolated.is_none();
         let z = axial_depth(scene);
         let transforms = parameters.transforms().as_chunks::<10>().0;
         let centers = if request.draw_centers() {
@@ -538,7 +547,11 @@ impl Model {
                     request.evaluated().map_or_else(
                         || host.points().masks().get(Mask::Visibility, row as usize) == Ok(true),
                         |evaluated| evaluated.is_visible(row as usize),
-                    ) && scene.clip.ndc_depth(z(&transforms[row as usize])).is_some()
+                    ) && isolated.is_none_or(|ids| {
+                        host.points()
+                            .point_at(host.points().version(), row as usize)
+                            .is_ok_and(|point| ids.contains(&point.id))
+                    }) && scene.clip.ndc_depth(z(&transforms[row as usize])).is_some()
                 })
                 .collect::<Vec<_>>();
             rows.sort_unstable_by(|&a, &b| {
@@ -582,7 +595,11 @@ impl Model {
                 request.evaluated().map_or_else(
                     || host.points().masks().get(Mask::Visibility, i as usize) == Ok(true),
                     |evaluated| evaluated.is_visible(i as usize),
-                ) && scene.clip.ndc_depth(depth(i)).is_some()
+                ) && isolated.is_none_or(|ids| {
+                    host.points()
+                        .point_at(host.points().version(), i as usize)
+                        .is_ok_and(|point| ids.contains(&point.id))
+                }) && scene.clip.ndc_depth(depth(i)).is_some()
             }));
             if ids.is_empty() {
                 return Ok((draw(gpu, image, None, &lines)?, scene));
