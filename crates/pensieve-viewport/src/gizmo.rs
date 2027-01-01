@@ -280,16 +280,41 @@ impl<'a> Drag<'a> {
         let current = self.geometry.project(ray)?;
         let mut value = self.initial;
         match self.handle {
-            Handle::Translate(_) | Handle::TranslatePlane(_) => {
+            Handle::Translate(axis) => {
                 let origin = DVec3::from_array(value.translation.map(f64::from));
-                let mut delta = current - self.start;
+                let direction = if self.space == GizmoSpace::Local {
+                    rotation(self.initial) * axis.vector()
+                } else {
+                    axis.vector()
+                };
+                let mut amount = (current - self.start).dot(direction);
                 if self.fine {
-                    delta *= 0.1;
+                    amount *= 0.1;
                 }
                 if let Some(step) = self.snap {
-                    delta = delta.map(|v| (v / step).round() * step);
+                    amount = (amount / step).round() * step;
                 }
-                value.translation = (origin + delta).as_vec3().to_array();
+                value.translation = (origin + direction * amount).as_vec3().to_array();
+            }
+            Handle::TranslatePlane(_) => {
+                let geometry = self
+                    .handle
+                    .geometry_in_space(self.initial, 1., self.space)?;
+                let Geometry::Plane { u, v, .. } = geometry else {
+                    return Err(DragError::InvalidGeometry);
+                };
+                let mut u_amount = (current - self.start).dot(u);
+                let mut v_amount = (current - self.start).dot(v);
+                if self.fine {
+                    u_amount *= 0.1;
+                    v_amount *= 0.1;
+                }
+                if let Some(step) = self.snap {
+                    u_amount = (u_amount / step).round() * step;
+                    v_amount = (v_amount / step).round() * step;
+                }
+                let origin = DVec3::from_array(value.translation.map(f64::from));
+                value.translation = (origin + u * u_amount + v * v_amount).as_vec3().to_array();
             }
             Handle::Rotate(axis) => {
                 let n = if self.space == GizmoSpace::Local {

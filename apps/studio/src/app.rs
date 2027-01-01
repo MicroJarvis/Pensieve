@@ -2781,7 +2781,10 @@ impl eframe::App for Studio {
                 }
             )
         });
-        if escape && self.editor.is_some() {
+        let gizmo_preview_active = self.input.as_ref().is_some_and(|dispatch| {
+            dispatch.capture == Some(pensieve_studio::input::Capture::Gizmo)
+        });
+        if escape && self.editor.is_some() && !gizmo_preview_active {
             self.editor_escape = true;
             input.events.retain(|event| {
                 !matches!(

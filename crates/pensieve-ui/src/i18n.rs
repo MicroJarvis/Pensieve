@@ -927,6 +927,8 @@ entries![
     ("edit.modifier_node_id", "节点 ID", "Node ID"),
     ("edit.modifier_index", "索引", "Index"),
     ("edit.modifier_move", "移动到索引", "Move to index"),
+    ("edit.modifier_up", "上移", "Move up"),
+    ("edit.modifier_down", "下移", "Move down"),
     ("edit.modifier_scope_all", "全部", "All"),
     ("edit.modifier_scope_selected", "已选", "Selected"),
     ("edit.modifier_set_scope", "设置范围", "Set scope"),

@@ -94,8 +94,31 @@ fn phase2_k1_k2_k3_modifier_gizmo_crop_contract() {
         DVec3::new(0.5, 0., 0.),
     )
     .unwrap();
-    assert!(matches!(resized.shape, CropShape::Box { half_extents } if half_extents[0] > 1.));
+    assert!(matches!(
+        resized.shape,
+        CropShape::Box {
+            half_extents
+        } if half_extents == [1.25, 2., 3.]
+    ));
     assert_eq!(resized.transform.translation, [0.25, 0., 0.]);
+    assert_eq!(
+        CropGeometry::handles(resized)
+            .unwrap()
+            .into_iter()
+            .find(|handle| handle.handle == CropHandle::Face { axis: 0, side: -1 })
+            .unwrap()
+            .position,
+        [-1., 0., 0.]
+    );
+    assert_eq!(
+        CropGeometry::handles(resized)
+            .unwrap()
+            .into_iter()
+            .find(|handle| handle.handle == CropHandle::Face { axis: 0, side: 1 })
+            .unwrap()
+            .position,
+        [1.5, 0., 0.]
+    );
     assert!(
         CropGeometry::resize_box(
             resized,

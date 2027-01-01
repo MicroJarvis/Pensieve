@@ -18,7 +18,44 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Response = Result<(Value, Vec<Center>), String>;
+#[derive(Clone, Debug)]
+pub struct EditorError {
+    message: String,
+    stack_limit: bool,
+}
+
+impl EditorError {
+    fn from_error(error: &(dyn std::error::Error + 'static)) -> Self {
+        let mut current = Some(error);
+        let mut stack_limit = false;
+        while let Some(error) = current {
+            if error
+                .downcast_ref::<pensieve_scene::modifiers::ModifierError>()
+                .is_some_and(|error| {
+                    matches!(error, pensieve_scene::modifiers::ModifierError::StackLimit)
+                })
+            {
+                stack_limit = true;
+                break;
+            }
+            current = error.source();
+        }
+        Self {
+            message: error.to_string(),
+            stack_limit,
+        }
+    }
+}
+
+impl std::fmt::Display for EditorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for EditorError {}
+
+type Response = Result<(Value, Vec<Center>), EditorError>;
 struct Connection {
     tx: Option<mpsc::Sender<(Action, u64)>>,
     rx: mpsc::Receiver<Response>,
@@ -43,7 +80,7 @@ impl Connection {
                     let reply = session
                         .execute(action, Some(epoch))
                         .and_then(|value| Ok((value, session.preview()?)))
-                        .map_err(|e| e.to_string());
+                        .map_err(|e| EditorError::from_error(e.as_ref()));
                     if answers.send(reply).is_err() {
                         break;
                     }
@@ -51,7 +88,7 @@ impl Connection {
                 Ok(())
             });
             if let Err(e) = result {
-                let _ = answers.send(Err(e.to_string()));
+                let _ = answers.send(Err(EditorError::from_error(e.as_ref())));
             }
         });
         Self {
@@ -63,12 +100,19 @@ impl Connection {
     fn submit(&self, action: Action, epoch: u64) -> Response {
         self.tx
             .as_ref()
-            .ok_or_else(|| "editor worker stopped".to_owned())?
+            .ok_or_else(|| EditorError {
+                message: "editor worker stopped".to_owned(),
+                stack_limit: false,
+            })?
             .send((action, epoch))
-            .map_err(|_| "editor worker stopped".to_owned())?;
-        self.rx
-            .recv()
-            .map_err(|_| "editor worker stopped".to_owned())?
+            .map_err(|_| EditorError {
+                message: "editor worker stopped".to_owned(),
+                stack_limit: false,
+            })?;
+        self.rx.recv().map_err(|_| EditorError {
+            message: "editor worker stopped".to_owned(),
+            stack_limit: false,
+        })?
     }
     fn send(&self, action: Action, epoch: u64) -> Result<(), String> {
         self.tx
@@ -210,13 +254,13 @@ impl Desktop {
         self.language = language;
         self.panel.set_language(language);
     }
-    fn display_error(&self, error: &str) -> String {
-        if error.contains("StackLimit") {
+    fn display_error(&self, error: &EditorError) -> String {
+        if error.stack_limit {
             pensieve_ui::i18n::text("edit.modifier_limit_error", self.language)
                 .unwrap()
                 .to_owned()
         } else {
-            error.to_owned()
+            error.to_string()
         }
     }
     pub fn submit(&mut self, action: Action) -> Result<(), String> {
@@ -229,7 +273,7 @@ impl Desktop {
             Err(e) => {
                 self.message = self.display_error(&e);
                 self.failed = self.connection.stopped();
-                Err(e)
+                Err(e.to_string())
             }
         }
     }
@@ -259,7 +303,7 @@ impl Desktop {
             Err(error) => {
                 self.message = self.display_error(&error);
                 self.failed = self.connection.stopped();
-                Err(error)
+                Err(error.to_string())
             }
         }
     }
@@ -463,7 +507,7 @@ impl Workspace {
             ui.label(pensieve_ui::i18n::text("editor.script_hint", language).unwrap());
             ui.text_edit_singleline(&mut self.script);
             if self.script.is_empty() {
-                self.form.show(ui);
+                self.form.show(ui, language);
             }
             if ui
                 .button(pensieve_ui::i18n::text("editor.open_checkpoint", language).unwrap())

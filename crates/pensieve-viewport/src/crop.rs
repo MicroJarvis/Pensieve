@@ -87,7 +87,7 @@ impl CropGeometry {
                 }
             }
             CropHandle::Face { axis, side } if axis < 3 && (side == -1 || side == 1) => {
-                half_extents[axis] += (f64::from(side) * delta_local[axis]) as f32;
+                half_extents[axis] += (f64::from(side) * delta_local[axis] * 0.5) as f32;
                 center_delta[axis] = delta_local[axis] * 0.5;
             }
             _ => return Err(pensieve_scene::modifiers::ModifierError::InvalidVolume),

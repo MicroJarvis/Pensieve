@@ -434,6 +434,280 @@ impl Studio {
         self.apply_point_modifier_in_edit(Modifier::Hide);
     }
 
+    fn commit_modifier_adjustment(
+        &mut self,
+        node: pensieve_application::viewer::SceneNodeId,
+        adjustment: ModifierAdjustment,
+    ) {
+        if self.scene_read_only() {
+            self.notice = Some(self.tr("scene.edit_read_only").into());
+            return;
+        }
+        if self.editor_document.is_none() {
+            match super::StudioDocument::from_viewer(self) {
+                Ok(document) => self.editor_document = Some(document),
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
+        }
+        let result = self
+            .editor_document
+            .as_mut()
+            .ok_or("Studio document is unavailable")
+            .and_then(|document| {
+                document.document.modify(adjustment)?;
+                document.refresh_history_bytes();
+                Ok(())
+            });
+        if let Err(error) = result {
+            self.error = Some(error.to_string());
+            return;
+        }
+        if let Err(error) = self.refresh_evaluated_instances([node]) {
+            self.error = Some(error);
+        }
+    }
+
+    fn modifier_stack_inspector(&mut self, ui: &mut Ui) {
+        let Some(node) = self.targets.active().or(self.viewer.preview()) else {
+            ui.label(self.tr("scene.select_instance_before_edit"));
+            return;
+        };
+        if self.editor_document.is_none() {
+            match super::StudioDocument::from_viewer(self) {
+                Ok(document) => self.editor_document = Some(document),
+                Err(error) => {
+                    self.error = Some(error);
+                    return;
+                }
+            }
+        }
+        let Some((target, enabled, nodes)) = self.editor_document.as_ref().and_then(|document| {
+            let target = document.document.target(node.0).ok()?;
+            let state = document.document.live().editor(node.0).ok()?;
+            Some((
+                target,
+                state.modifiers.stack_enabled(),
+                state.modifiers.nodes().to_vec(),
+            ))
+        }) else {
+            ui.label(self.tr("scene.selected_instance_unavailable"));
+            return;
+        };
+        let language = self.preferences.language;
+        let mut pending = None;
+        ui.heading(i18n::text("edit.modifiers", language).unwrap());
+        let mut stack_enabled = enabled;
+        let response = ui.add_enabled(
+            !self.scene_read_only(),
+            egui::Checkbox::new(
+                &mut stack_enabled,
+                i18n::text("edit.modifier_stack_enabled", language).unwrap(),
+            ),
+        );
+        if response.changed() {
+            pending = Some(ModifierAdjustment::SetStackEnabled {
+                target,
+                enabled: stack_enabled,
+                merge_key: None,
+            });
+        }
+        if !response.enabled() {
+            response.on_disabled_hover_text(self.tr("scene.edit_read_only"));
+        }
+        for (index, node_state) in nodes.iter().enumerate() {
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let mut node_enabled = node_state.enabled;
+                    let checkbox = ui.add_enabled(
+                        !self.scene_read_only(),
+                        egui::Checkbox::new(&mut node_enabled, format!("#{}", node_state.id.0)),
+                    );
+                    if checkbox.changed() {
+                        pending = Some(ModifierAdjustment::SetEnabled {
+                            target,
+                            modifier: node_state.id,
+                            enabled: node_enabled,
+                            merge_key: None,
+                        });
+                    }
+                    if !checkbox.enabled() {
+                        checkbox.on_disabled_hover_text(self.tr("scene.edit_read_only"));
+                    }
+                    let key = match node_state.modifier {
+                        Modifier::Transform(_) => "edit.modifier_transform",
+                        Modifier::Crop(_) => "edit.modifier_crop",
+                        Modifier::Hide => "edit.modifier_hide",
+                        Modifier::LogicalDelete => "edit.modifier_delete",
+                        Modifier::NoiseRemoval(_) => "edit.modifier_noise",
+                        Modifier::ColorCorrection(_) => "edit.modifier_color",
+                        Modifier::OpacityAdjustment(_) => "edit.modifier_opacity",
+                        _ => "edit.modifier_unknown",
+                    };
+                    ui.label(i18n::text(key, language).unwrap());
+                    let remove = ui.add_enabled(
+                        !self.scene_read_only(),
+                        egui::Button::new(i18n::text("edit.modifier_remove", language).unwrap()),
+                    );
+                    if remove.clicked() {
+                        pending = Some(ModifierAdjustment::Remove {
+                            target,
+                            modifier: node_state.id,
+                            merge_key: None,
+                        });
+                    }
+                    if !remove.enabled() {
+                        remove.on_disabled_hover_text(self.tr("scene.edit_read_only"));
+                    }
+                    if index > 0
+                        && ui
+                            .add_enabled(
+                                !self.scene_read_only(),
+                                egui::Button::new(
+                                    i18n::text("edit.modifier_up", language).unwrap(),
+                                ),
+                            )
+                            .clicked()
+                    {
+                        pending = Some(ModifierAdjustment::Reorder {
+                            target,
+                            modifier: node_state.id,
+                            index: index - 1,
+                            merge_key: None,
+                        });
+                    }
+                    if index + 1 < nodes.len()
+                        && ui
+                            .add_enabled(
+                                !self.scene_read_only(),
+                                egui::Button::new(
+                                    i18n::text("edit.modifier_down", language).unwrap(),
+                                ),
+                            )
+                            .clicked()
+                    {
+                        pending = Some(ModifierAdjustment::Reorder {
+                            target,
+                            modifier: node_state.id,
+                            index: index + 1,
+                            merge_key: None,
+                        });
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let all = ui.selectable_label(
+                        node_state.scope == ModifierScope::All,
+                        i18n::text("edit.modifier_scope_all", language).unwrap(),
+                    );
+                    let selected = ui.selectable_label(
+                        node_state.scope != ModifierScope::All,
+                        i18n::text("edit.modifier_scope_selected", language).unwrap(),
+                    );
+                    if all.clicked() {
+                        pending = Some(ModifierAdjustment::SetScope {
+                            target,
+                            modifier: node_state.id,
+                            scope: ModifierScope::All,
+                            merge_key: None,
+                        });
+                    }
+                    if selected.clicked() {
+                        let scope = self
+                            .editor_document
+                            .as_ref()
+                            .and_then(|document| document.document.live().editor(node.0).ok())
+                            .map(|state| ModifierScope::Ids(state.selected.clone()))
+                            .unwrap_or_else(|| ModifierScope::Ids(BTreeSet::new()));
+                        pending = Some(ModifierAdjustment::SetScope {
+                            target,
+                            modifier: node_state.id,
+                            scope,
+                            merge_key: None,
+                        });
+                    }
+                });
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (key, modifier) in [
+                (
+                    "edit.modifier_transform",
+                    Modifier::Transform(Default::default()),
+                ),
+                (
+                    "edit.modifier_crop",
+                    Modifier::Crop(
+                        pensieve_scene::modifiers::CropVolume::boxed(
+                            Default::default(),
+                            [1.; 3],
+                            pensieve_scene::modifiers::CropKeep::KeepInside,
+                        )
+                        .expect("default crop volume"),
+                    ),
+                ),
+                ("edit.modifier_hide", Modifier::Hide),
+                ("edit.modifier_delete", Modifier::LogicalDelete),
+                (
+                    "edit.modifier_noise",
+                    Modifier::NoiseRemoval(pensieve_editor::OutlierQuery::new(1., 1.)),
+                ),
+                (
+                    "edit.modifier_color",
+                    Modifier::ColorCorrection(Default::default()),
+                ),
+                (
+                    "edit.modifier_opacity",
+                    Modifier::OpacityAdjustment(Default::default()),
+                ),
+            ] {
+                let add = ui.add_enabled(
+                    !self.scene_read_only() && nodes.len() < pensieve_editor::MAX_MODIFIER_NODES,
+                    egui::Button::new(i18n::text(key, language).unwrap()),
+                );
+                let add = if nodes.len() >= pensieve_editor::MAX_MODIFIER_NODES {
+                    add.on_disabled_hover_text(
+                        i18n::text("edit.modifier_limit_hint", language).unwrap(),
+                    )
+                } else if !add.enabled() {
+                    add.on_disabled_hover_text(self.tr("scene.edit_read_only"))
+                } else {
+                    add
+                };
+                if add.clicked() {
+                    let id = nodes
+                        .iter()
+                        .map(|node| node.id.0)
+                        .max()
+                        .and_then(|id| id.checked_add(1))
+                        .unwrap_or(1);
+                    pending = Some(ModifierAdjustment::Add {
+                        target,
+                        node: ModifierNode::new(ModifierId(id), modifier),
+                        merge_key: None,
+                    });
+                }
+            }
+            if ui
+                .add_enabled(
+                    !self.scene_read_only(),
+                    egui::Button::new(i18n::text("edit.modifier_sort", language).unwrap()),
+                )
+                .clicked()
+            {
+                pending = Some(ModifierAdjustment::SortDefault {
+                    target,
+                    merge_key: None,
+                });
+            }
+        });
+        if let Some(adjustment) = pending {
+            self.commit_modifier_adjustment(node, adjustment);
+            ui.ctx().request_repaint();
+        }
+    }
+
     pub(super) fn open_export(&mut self, scope: Scope) {
         if self.export_active()
             || self.export_sources().scene.points == 0
@@ -1990,6 +2264,8 @@ impl Studio {
                         }
                     }
                     Mode::Edit => {
+                        self.modifier_stack_inspector(ui);
+                        ui.separator();
                         let selected_count = self
                             .targets
                             .active()

@@ -19,13 +19,20 @@ fn finite(text: &str) -> Option<f64> {
         .filter(|x| x.is_finite())
         .map(f64::from)
 }
+fn prefix(label: &str) -> String {
+    if label.ends_with(' ') {
+        label.to_owned()
+    } else {
+        format!("{label} ")
+    }
+}
 fn number(ui: &mut Ui, label: &str, value: &mut f32, range: RangeInclusive<f32>) {
     let mut draft = *value;
     if ui
         .add(
             DragValue::new(&mut draft)
                 .speed(0.01)
-                .prefix(label)
+                .prefix(prefix(label))
                 .range(range.clone())
                 .custom_parser(finite)
                 .update_while_editing(false),
@@ -51,7 +58,7 @@ fn integer(ui: &mut Ui, label: &str, value: &mut u64, min: u64) {
     if ui
         .add(
             DragValue::new(&mut draft)
-                .prefix(label)
+                .prefix(prefix(label))
                 .range(range.clone())
                 .custom_parser(|s| s.trim().parse::<u32>().ok().map(f64::from))
                 .update_while_editing(false),
@@ -111,34 +118,34 @@ impl Default for CheckpointForm {
     }
 }
 impl CheckpointForm {
-    pub fn show(&mut self, ui: &mut Ui) {
+    pub fn show(&mut self, ui: &mut Ui, language: Language) {
         integer(
             ui,
-            i18n::text("edit.form_run", Language::En).unwrap(),
+            i18n::text("edit.form_run", language).unwrap(),
             &mut self.run,
             1,
         );
         integer(
             ui,
-            i18n::text("edit.form_saved_step", Language::En).unwrap(),
+            i18n::text("edit.form_saved_step", language).unwrap(),
             &mut self.step,
             1,
         );
         integer(
             ui,
-            i18n::text("edit.form_instance", Language::En).unwrap(),
+            i18n::text("edit.form_instance", language).unwrap(),
             &mut self.instance,
             1,
         );
         number(
             ui,
-            i18n::text("edit.form_focal", Language::En).unwrap(),
+            i18n::text("edit.form_focal", language).unwrap(),
             &mut self.focal,
             1.0..=1e6,
         );
         triple(
             ui,
-            i18n::text("edit.form_translation", Language::En).unwrap(),
+            i18n::text("edit.form_translation", language).unwrap(),
             &mut self.translation,
             -1e6,
             1e6,
