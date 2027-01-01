@@ -440,20 +440,20 @@ impl Studio {
                 Kind::Group,
             );
             node.visible = row.visible;
+            let local = self.viewer.node_transform(row.id).unwrap_or_default();
             if let NodeKind::Instance(asset) = row.node.kind {
                 let state = graph.instance(row.id).expect("viewer instance");
                 let mut model = Instance::new(self.viewer.versions()[&asset].version);
                 model.tint = state.tint;
                 model.opacity = state.opacity;
                 node.kind = Kind::Instance(model);
-                let (scale, rotation, position) =
-                    state.local.matrix().to_scale_rotation_translation();
-                node.local = pensieve_editor::Transform {
-                    translation: position.to_array(),
-                    rotation_xyzw: rotation.to_array(),
-                    scale: scale.to_array(),
-                };
             }
+            let (scale, rotation, position) = local.matrix().to_scale_rotation_translation();
+            node.local = pensieve_editor::Transform {
+                translation: position.to_array(),
+                rotation_xyzw: rotation.to_array(),
+                scale: scale.to_array(),
+            };
             scene.nodes.push(node);
         }
         scene
@@ -777,6 +777,7 @@ pub(crate) struct Studio {
     drop_preview: Option<self::intent::DropPreview>,
     fit_after_load: bool,
     welcome_action: Option<pensieve_ui::WelcomeAction>,
+    recent_relocation: Option<PathBuf>,
     image: egui::TextureId,
     completed: Arc<AtomicUsize>,
     preferences: pensieve_studio::preferences::UiPreferences,
@@ -867,6 +868,7 @@ impl Studio {
             drop_preview: None,
             fit_after_load: false,
             welcome_action: None,
+            recent_relocation: None,
             image,
             completed: Arc::default(),
             preferences: Default::default(),
@@ -1626,6 +1628,32 @@ impl Studio {
                         self.notice = Some(self.tr("picker.media_pending").into());
                     } else {
                         self.notice = None;
+                        if let Some(old) = self.recent_relocation.take()
+                            && card == Some(pensieve_ui::WelcomeCard::Project)
+                        {
+                            let project_path = if path
+                                .file_name()
+                                .is_some_and(|name| name.eq_ignore_ascii_case("project.json"))
+                            {
+                                path.parent().unwrap_or(&path).to_owned()
+                            } else {
+                                path.clone()
+                            };
+                            if let Ok(project_path) = std::path::absolute(project_path) {
+                                let opened_at = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_secs();
+                                self.preferences
+                                    .relocate_recent(&old, &project_path, opened_at);
+                                if let Some(preferences) = &self.preference_file {
+                                    let _ = self.preferences.save(preferences);
+                                }
+                                self.open_document(project_path, ctx);
+                                ctx.request_repaint();
+                                return;
+                            }
+                        }
                         if matches!(classify_drop(&path), DropTarget::Ply | DropTarget::Sog) && {
                             let ledger = self.viewer.gpu().ledger();
                             let budget = ledger.budget().bytes();
@@ -1966,6 +1994,24 @@ impl eframe::App for Studio {
                     frame,
                     ui.ctx(),
                 ),
+                pensieve_ui::WelcomeAction::Recent(path) => {
+                    self.open_document(path, ui.ctx());
+                }
+                pensieve_ui::WelcomeAction::RemoveRecent(path) => {
+                    self.preferences.remove_recent(&path);
+                    if let Some(preferences) = &self.preference_file {
+                        let _ = self.preferences.save(preferences);
+                    }
+                    ui.ctx().request_repaint();
+                }
+                pensieve_ui::WelcomeAction::Relocate(path) => {
+                    self.recent_relocation = Some(path);
+                    self.begin_welcome_dialog(
+                        Some(pensieve_ui::WelcomeCard::Project),
+                        frame,
+                        ui.ctx(),
+                    );
+                }
             }
         }
         #[cfg(test)]
@@ -2278,11 +2324,16 @@ impl Studio {
                 if toggle && !clicked {
                     visible = !visible;
                 }
-                if (clicked || toggle) && !self.scene_read_only()
+                if (clicked || toggle)
                     && let Some(id) = self.viewer.preview()
-                    && let Err(e) = self.scene_bridge.set_visibility(&mut self.viewer, id, visible)
+                    && let Err(e) = self.viewer.set_view_visibility(id, visible)
                 {
                     self.error = Some(e.to_string());
+                }
+                if self.viewer.all_effectively_hidden()
+                    && ui.button(self.tr("scene.restore_all_visibility")).clicked()
+                {
+                    self.viewer.restore_all_view_visibility();
                 }
                 ui.checkbox(&mut self.guides, if self.input.is_some() { "Axes" } else { "Axes (G)" });
                 ui.toggle_value(&mut self.selecting, "Select").on_hover_text("Choose Click, Rectangle, Lasso, Brush, Sphere or Box. Esc or right-click cancels the stroke or world preview.");
@@ -2555,10 +2606,27 @@ impl Studio {
                 ui.centered_and_justified(|ui| ui.label(self.tr("project.loaded")));
             } else {
                 let preview = self.drop_preview.as_ref().map(|p| p.message());
+                let recent = self
+                    .preferences
+                    .recent_projects
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.path.clone(),
+                            entry.path.exists()
+                                && classify_drop(&entry.path) == DropTarget::Project,
+                        )
+                    })
+                    .collect::<Vec<_>>();
                 let action = if diagnostic {
                     pensieve_ui::welcome::show(ui, preview.as_deref(), self.drop_preview.is_some())
                 } else {
-                    pensieve_ui::chrome::welcome(ui, self.preferences.language, preview.as_deref())
+                    pensieve_ui::chrome::welcome_with_recent(
+                        ui,
+                        self.preferences.language,
+                        preview.as_deref(),
+                        &recent,
+                    )
                 };
                 if let Some(action) = action {
                     self.welcome_action = Some(action);
@@ -2627,6 +2695,11 @@ impl Studio {
 
     fn scene_error(&mut self, error: scene_bridge::SceneBridgeError) {
         match error {
+            scene_bridge::SceneBridgeError::InvalidTransform
+            | scene_bridge::SceneBridgeError::SingularTransform(_)
+            | scene_bridge::SceneBridgeError::TransformTarget(_) => {
+                self.error = Some(self.tr("scene.transform_invalid").into());
+            }
             scene_bridge::SceneBridgeError::Gpu(_)
             | scene_bridge::SceneBridgeError::InjectedFailure => {
                 self.notice = Some(error.to_string())
@@ -2692,12 +2765,13 @@ impl Studio {
                 }
                 SceneAction::Focus(id) => self.focus_scene_node(Some(id)),
                 SceneAction::ToggleVisibility(id, visible) => {
-                    if !read_only
-                        && let Err(error) =
-                            self.scene_bridge
-                                .set_visibility(&mut self.viewer, id, visible)
-                    {
-                        self.scene_error(error);
+                    if let Err(error) = self.viewer.set_view_visibility(id, visible) {
+                        self.error = Some(error.to_string());
+                    }
+                }
+                SceneAction::ToggleSolo(id) => {
+                    if let Err(error) = self.viewer.toggle_solo(id) {
+                        self.error = Some(error.to_string());
                     }
                 }
                 SceneAction::ToggleFold(id) => self.shell.toggle_fold(id),

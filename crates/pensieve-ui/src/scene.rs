@@ -32,6 +32,7 @@ pub enum SceneAction {
     Focus(SceneNodeId),
     Menu(MenuAction),
     ToggleVisibility(SceneNodeId, bool),
+    ToggleSolo(SceneNodeId),
     ToggleFold(SceneNodeId),
     Reparent {
         id: SceneNodeId,
@@ -326,6 +327,7 @@ pub fn scene_tree(
     ui.heading(text("dock.scene", language));
     let mut select = None;
     let mut toggle = None;
+    let mut solo = None;
     let mut fold = None;
     let mut rename_requested = false;
     let drag_id = egui::Id::new("scene.tree.drag");
@@ -361,13 +363,20 @@ pub fn scene_tree(
         ui.push_id(row.id, |ui| {
             ui.horizontal(|ui| {
                 ui.add_space((row.depth as f32 * 12.).min(ui.available_width() * 0.35));
-                let mut local = row.visible;
-                if ui
-                    .add_enabled(!read_only, Checkbox::without_text(&mut local))
-                    .on_hover_text(text("dock.local_visibility", language))
-                    .changed()
-                {
-                    toggle = Some((row.id, local));
+                let mut local = viewer.eye_visible(row.id);
+                let eye = ui
+                    .add(Checkbox::without_text(&mut local))
+                    .on_hover_text(format!(
+                        "{} · {}",
+                        text("dock.local_visibility", language),
+                        text("dock.solo_visibility", language)
+                    ));
+                if eye.clicked() {
+                    if ui.input(|input| input.modifiers.alt) {
+                        solo = Some(row.id);
+                    } else if eye.changed() {
+                        toggle = Some((row.id, local));
+                    }
                 }
                 if let Some(folded) = folded {
                     if ui.small_button(if folded { "▸" } else { "▾" }).clicked() {
@@ -556,6 +565,9 @@ pub fn scene_tree(
     }
     if let Some((id, visible)) = toggle {
         actions.push(SceneAction::ToggleVisibility(id, visible));
+    }
+    if let Some(id) = solo {
+        actions.push(SceneAction::ToggleSolo(id));
     }
     if let Some(id) = fold {
         actions.push(SceneAction::ToggleFold(id));
@@ -829,6 +841,83 @@ pub fn scene_properties(
             .unwrap(),
         );
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformEdit {
+    pub world: bool,
+    pub translation: [f32; 3],
+    pub rotation_xyzw: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+/// Inspector controls publish one relative TRS delta after the user presses
+/// Apply. The caller owns document validation and the undo transaction.
+pub fn scene_transform_controls(
+    ui: &mut Ui,
+    selected: &BTreeSet<SceneNodeId>,
+    read_only: bool,
+    language: Language,
+) -> Option<TransformEdit> {
+    if selected.is_empty() {
+        return None;
+    }
+    ui.separator();
+    ui.heading(text("scene.transform", language));
+    let space_id = ui.make_persistent_id("scene.transform.space");
+    let mut world = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(space_id).unwrap_or(false));
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut world, false, text("scene.local_space", language));
+        ui.selectable_value(&mut world, true, text("scene.world_space", language));
+    });
+    ui.ctx().data_mut(|data| data.insert_temp(space_id, world));
+    let mut translation = [0.0_f32; 3];
+    let mut rotation = [0.0_f32, 0.0, 0.0, 1.0];
+    let mut scale = [1.0_f32; 3];
+    ui.label(text("scene.transform_delta", language));
+    for (index, label) in [(0, "X"), (1, "Y"), (2, "Z")] {
+        let value = &mut translation[index];
+        ui.horizontal(|ui| {
+            ui.label(label);
+            ui.add_enabled(!read_only, egui::DragValue::new(value).speed(0.05));
+        });
+    }
+    ui.label(text("scene.rotation_quaternion", language));
+    for (index, label) in [(0, "X"), (1, "Y"), (2, "Z"), (3, "W")] {
+        let value = &mut rotation[index];
+        ui.horizontal(|ui| {
+            ui.label(label);
+            ui.add_enabled(!read_only, egui::DragValue::new(value).speed(0.01));
+        });
+    }
+    ui.label(text("scene.scale_delta", language));
+    for (index, label) in [(0, "X"), (1, "Y"), (2, "Z")] {
+        let value = &mut scale[index];
+        ui.horizontal(|ui| {
+            ui.label(label);
+            ui.add_enabled(
+                !read_only,
+                egui::DragValue::new(value)
+                    .speed(0.01)
+                    .range(0.001..=1_000_000.0),
+            );
+        });
+    }
+    let mut response = ui.add_enabled(
+        !read_only,
+        egui::Button::new(text("scene.apply_transform", language)),
+    );
+    if read_only {
+        response = response.on_disabled_hover_text(text("scene.transform_readonly", language));
+    }
+    response.clicked().then_some(TransformEdit {
+        world,
+        translation,
+        rotation_xyzw: rotation,
+        scale,
+    })
 }
 
 fn visibility(value: bool, language: Language) -> &'static str {

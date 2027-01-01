@@ -567,7 +567,7 @@ impl Studio {
         let empty = !self.has_document();
         let saving = self.document.saving.is_some();
         match item {
-            Recent => Some("project.recent_hint"),
+            Recent if self.preferences.recent_projects.is_empty() => Some("project.recent_hint"),
             Save if empty => Some("project.missing_save"),
             SaveAs if empty => Some("project.missing_copy"),
             Info if empty => Some("project.missing_info"),
@@ -633,8 +633,17 @@ impl Studio {
         match result {
             Ok(mounted) => {
                 if self.clear_document() {
+                    let recent_path = mounted.path.clone();
                     self.document.mounted = Some(mounted);
                     self.document.saved = Some(self.viewer_scene());
+                    let opened_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    self.preferences.record_recent(&recent_path, opened_at);
+                    if let Some(preferences) = &self.preference_file {
+                        let _ = self.preferences.save(preferences);
+                    }
                 }
             }
             Err(_) => self.shell.warning = Some("project.open_failed"),
@@ -672,7 +681,20 @@ impl Studio {
                     self.leave(item);
                 }
             }
-            Recent => (),
+            Recent => {
+                if let Some(path) = self
+                    .preferences
+                    .recent_projects
+                    .first()
+                    .map(|entry| entry.path.clone())
+                {
+                    if path.exists() {
+                        self.open_document(path, ctx);
+                    } else {
+                        self.shell.warning = Some("project.recent_missing");
+                    }
+                }
+            }
             Save | SaveAs => self.execute_shell(if item == Save {
                 Command::Save
             } else {
@@ -1121,7 +1143,7 @@ impl Studio {
                 if let Some(mut visible) = self.viewer.visible()
                     && ui
                         .add_enabled(
-                            !self.scene_read_only(),
+                            true,
                             egui::Checkbox::new(&mut visible, self.tr("scene.visible")),
                         )
                         .changed()
@@ -1131,6 +1153,40 @@ impl Studio {
                             .set_visibility(&mut self.viewer, id, visible)
                 {
                     self.scene_error(error);
+                }
+                if self.viewer.all_effectively_hidden()
+                    && ui.button(self.tr("scene.restore_all_visibility")).clicked()
+                {
+                    self.viewer.restore_all_view_visibility();
+                }
+                if let Some(edit) = pensieve_ui::scene::scene_transform_controls(
+                    ui,
+                    self.targets.selected(),
+                    self.scene_read_only(),
+                    self.preferences.language,
+                ) {
+                    let ids = if self.targets.selected().is_empty() {
+                        self.targets.active().into_iter().collect::<Vec<_>>()
+                    } else {
+                        self.targets.selected().iter().copied().collect::<Vec<_>>()
+                    };
+                    let delta = pensieve_scene::modifiers::Transform {
+                        translation: edit.translation,
+                        rotation_xyzw: edit.rotation_xyzw,
+                        scale: edit.scale,
+                    };
+                    if let Err(error) = self.scene_bridge.transform_many(
+                        &mut self.viewer,
+                        ids,
+                        if edit.world {
+                            super::scene_bridge::TransformSpace::World
+                        } else {
+                            super::scene_bridge::TransformSpace::Local
+                        },
+                        delta,
+                    ) {
+                        self.scene_error(error);
+                    }
                 }
                 let axes = self.tr("menu.axes");
                 ui.checkbox(&mut self.guides, axes);

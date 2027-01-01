@@ -371,6 +371,11 @@ entries![
     ("dock.add_group_hint", "添加一个场景组", "Add a scene group"),
     ("dock.local_visibility", "本地可见性", "Local visibility"),
     (
+        "dock.solo_visibility",
+        "Alt+点击独显，恢复原显隐",
+        "Alt-click to solo, click again to restore"
+    ),
+    (
         "dock.search_empty",
         "没有找到“{query}”",
         "No results for “{query}”"
@@ -398,6 +403,36 @@ entries![
     ("scene.parameters", "参数 {bytes} B", "Parameters {bytes} B"),
     ("scene.visible", "可见", "Visible"),
     ("scene.hidden", "隐藏", "Hidden"),
+    (
+        "scene.restore_all_visibility",
+        "恢复全部显示",
+        "Restore all visibility"
+    ),
+    (
+        "scene.transform_invalid",
+        "变换无效或父变换不可逆，整批操作已拒绝。",
+        "The transform is invalid or a parent is singular. The batch was rejected."
+    ),
+    (
+        "scene.transform_readonly",
+        "只读工程不能编辑变换。",
+        "Transforms cannot be edited in read-only projects."
+    ),
+    ("scene.transform", "变换", "Transform"),
+    ("scene.local_space", "局部空间", "Local space"),
+    ("scene.world_space", "世界空间", "World space"),
+    ("scene.transform_delta", "平移增量", "Translation delta"),
+    (
+        "scene.rotation_quaternion",
+        "旋转四元数",
+        "Rotation quaternion"
+    ),
+    ("scene.scale_delta", "缩放增量", "Scale delta"),
+    (
+        "scene.apply_transform",
+        "应用相对变换",
+        "Apply relative transform"
+    ),
     ("scene.type.group", "组", "Group"),
     ("scene.type.model", "模型", "Model"),
     ("scene.type.camera", "相机", "Camera"),
@@ -468,6 +503,8 @@ entries![
     ("project.save", "保存工程", "Save Project"),
     ("project.save_as", "另存为", "Save As"),
     ("project.recent", "最近打开", "Recent Projects"),
+    ("project.recent_missing", "路径不存在", "Path not found"),
+    ("project.recent_remove", "从列表移除", "Remove from recent"),
     ("project.copy_path", "复制路径", "Copy Path"),
     ("vram.lite", "轻量 2G", "Lite 2G"),
     ("vram.std", "标准 4G", "Std 4G"),

@@ -10,11 +10,14 @@ pub enum WelcomeCard {
     Project,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WelcomeAction {
     OpenFile,
     Card(WelcomeCard),
     MediaVideo,
+    Recent(std::path::PathBuf),
+    RemoveRecent(std::path::PathBuf),
+    Relocate(std::path::PathBuf),
 }
 
 /// Draw the optical-darkroom empty canvas and return one action at most.
