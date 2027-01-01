@@ -1,7 +1,7 @@
 use crate::{Navigation, ProjectionMode};
 use glam::DVec3;
 use pensieve_scene::{
-    AssetId, EvaluatedScene, InstanceState, NodeKind, Project, SceneNodeId,
+    AssetId, EvaluatedScene, InstanceState, NodeKind, PointVersion, Project, SceneNodeId,
     camera::{Camera, CameraError},
 };
 use std::sync::Arc;
@@ -181,6 +181,45 @@ impl ModelRequest {
             self.evaluated = Some(evaluated.clone());
         }
         instance.evaluated = Some(evaluated);
+        Ok(self)
+    }
+
+    /// Attach an evaluation to one scene instance after checking the exact
+    /// published point version. Asset IDs alone are insufficient because an
+    /// asset can have several topology/data generations in one workspace.
+    pub fn with_instance_evaluated_for_version(
+        self,
+        node: SceneNodeId,
+        expected: PointVersion,
+        evaluated: Arc<EvaluatedScene>,
+    ) -> Result<Self, ModelRequestError> {
+        if evaluated.source_version() != expected {
+            return Err(ModelRequestError::WrongAsset);
+        }
+        self.with_instance_evaluated(node, evaluated)
+    }
+
+    /// Attach several per-instance publications without rebuilding the scene
+    /// traversal. The request keeps each Arc identity, so an unchanged sibling
+    /// can continue sharing its evaluated buffers with the prior frame.
+    pub fn with_evaluated_instances(
+        mut self,
+        evaluated: impl IntoIterator<Item = (SceneNodeId, Arc<EvaluatedScene>)>,
+    ) -> Result<Self, ModelRequestError> {
+        for (node, scene) in evaluated {
+            self = self.with_instance_evaluated(node, scene)?;
+        }
+        Ok(self)
+    }
+
+    /// Version-fenced variant used by Studio's document bridge.
+    pub fn with_evaluated_instances_for_versions(
+        mut self,
+        evaluated: impl IntoIterator<Item = (SceneNodeId, PointVersion, Arc<EvaluatedScene>)>,
+    ) -> Result<Self, ModelRequestError> {
+        for (node, expected, scene) in evaluated {
+            self = self.with_instance_evaluated_for_version(node, expected, scene)?;
+        }
         Ok(self)
     }
 

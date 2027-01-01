@@ -628,6 +628,9 @@ impl Studio {
         self.scene_bridge = super::scene_bridge::SceneBridge::new(&self.viewer);
         self.targets = Default::default();
         self.selections.clear();
+        self.editor = None;
+        self.editor_view = None;
+        self.evaluated_instances.clear();
         self.load = None;
         self.path = None;
         self.toast = None;
@@ -752,7 +755,7 @@ impl Studio {
             Actions => self.actions = Some(Default::default()),
             Inspect => self.inspection = Some(Default::default()),
             Training => self.training = Some(Default::default()),
-            Edit | Script => self.editor = Some(Default::default()),
+            Edit | Script => self.open_editor(),
             Diagnostics => self.shell.diagnostic = true,
             Language(lang) => self.set_language(ctx, lang),
             Scale(n) => {
@@ -1331,15 +1334,19 @@ impl Studio {
                     }
                     Mode::Clean => {
                         if let Some(node) = self.viewer.preview()
-                            && let Some(asset) = self.viewer.request([1, 1]).and_then(|r| r.asset())
-                            && let Some(tool) = self.selections.get_mut(&asset)
+                            && self
+                                .viewer
+                                .request([1, 1])
+                                .and_then(|r| r.asset())
+                                .is_some()
+                            && let Some(tool) = self.selections.get_mut(&node)
                         {
                             tool.controls(ui, node);
                         }
                     }
                     Mode::Edit => {
                         if ui.button(self.tr("dock.edit_run")).clicked() {
-                            self.editor = Some(Default::default());
+                            self.open_editor();
                         }
                     }
                     Mode::Train => {
@@ -1584,7 +1591,7 @@ impl Studio {
                         )
                         .clicked()
                     {
-                        self.editor = Some(Default::default());
+                        self.open_editor();
                     }
                 }
             });

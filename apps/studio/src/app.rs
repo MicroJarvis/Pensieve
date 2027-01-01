@@ -752,7 +752,10 @@ pub(crate) struct Studio {
     budget_recovery_rect: Option<egui::Rect>,
     budget_recovery: Option<BudgetRecoveryState>,
     selecting: bool,
-    selections: std::collections::BTreeMap<AssetId, pensieve_ui::selection::ClickViewport>,
+    selections: std::collections::BTreeMap<
+        pensieve_application::viewer::SceneNodeId,
+        pensieve_ui::selection::ClickViewport,
+    >,
     shell: shell::Shell,
     targets: targets::Targets,
     telemetry: telemetry::TelemetrySampler,
@@ -782,6 +785,11 @@ pub(crate) struct Studio {
     leaving: Option<pensieve_ui::exit::PendingExit>,
     pub(crate) export: Option<export::Session>,
     editor: Option<pensieve_studio::editor::Workspace>,
+    editor_view: Option<EditorViewState>,
+    evaluated_instances: std::collections::BTreeMap<
+        pensieve_application::viewer::SceneNodeId,
+        Arc<pensieve_scene::EvaluatedScene>,
+    >,
     training: Option<training::Workspace>,
     pub(crate) input: Option<pensieve_studio::input::Dispatcher>,
     pub(crate) exit_guard: pensieve_ui::exit::ExitGuard,
@@ -790,7 +798,7 @@ pub(crate) struct Studio {
     controls: pensieve_ui::CameraControls,
     pub(crate) hud: pensieve_ui::hud::Hud,
     viewport_rect: Option<egui::Rect>,
-    active: Option<AssetId>,
+    active: Option<pensieve_application::viewer::SceneNodeId>,
     #[cfg(test)]
     pub(crate) sampled: Option<(egui::Rect, u64, u64, usize)>,
     #[cfg(test)]
@@ -819,6 +827,12 @@ pub(crate) struct Studio {
     image: egui::TextureId,
     completed: Arc<AtomicUsize>,
     pub(crate) preferences: pensieve_studio::preferences::UiPreferences,
+}
+
+struct EditorViewState {
+    camera: Option<Navigation>,
+    selected: std::collections::BTreeSet<pensieve_application::viewer::SceneNodeId>,
+    active: Option<pensieve_application::viewer::SceneNodeId>,
 }
 
 impl Studio {
@@ -878,6 +892,8 @@ impl Studio {
             leaving: None,
             export: None,
             editor: None,
+            editor_view: None,
+            evaluated_instances: Default::default(),
             training: None,
             input: None,
             exit_guard: Default::default(),
@@ -919,6 +935,76 @@ impl Studio {
             preference_file: None,
             fonts: Default::default(),
         })
+    }
+
+    /// Enter Edit Run inside the Studio shell while retaining the live scene
+    /// presentation state. The editor worker owns its checkpoint lease, while
+    /// the shell keeps the camera and scene selection as the single UI state.
+    pub(crate) fn open_editor(&mut self) {
+        if self.editor.is_some() {
+            return;
+        }
+        self.editor_view = Some(EditorViewState {
+            camera: self.input.as_ref().map(|dispatch| dispatch.camera()),
+            selected: self.targets.selected().clone(),
+            active: self.targets.active(),
+        });
+        self.editor = Some(Default::default());
+    }
+
+    /// Publish the current per-instance evaluation view once per PointVersion.
+    /// Sibling nodes sharing one source version receive the same immutable
+    /// snapshot Arc, while each node keeps its own publication and selection
+    /// identity in the Studio frame.
+    fn refresh_evaluated_instances(
+        &mut self,
+        nodes: impl IntoIterator<Item = pensieve_application::viewer::SceneNodeId>,
+    ) {
+        let nodes = nodes.into_iter().collect::<std::collections::BTreeSet<_>>();
+        self.evaluated_instances
+            .retain(|node, _| nodes.contains(node));
+        let mut sources = std::collections::BTreeMap::new();
+        for node in nodes {
+            let Ok(target) = self.viewer.target(node) else {
+                continue;
+            };
+            if self
+                .evaluated_instances
+                .get(&node)
+                .is_some_and(|scene| scene.source_version() == target.expected)
+            {
+                continue;
+            }
+            let Some(host) = self.assets.get(target.expected.asset) else {
+                continue;
+            };
+            let source = sources.entry(target.expected).or_insert_with(|| {
+                host.points()
+                    .snapshot_at(target.expected)
+                    .ok()
+                    .map(Arc::new)
+            });
+            let Some(source) = source.clone() else {
+                continue;
+            };
+            if let Ok(scene) = pensieve_scene::EvaluatedScene::new(source, 0, None) {
+                self.evaluated_instances.insert(node, Arc::new(scene));
+            }
+        }
+    }
+
+    fn close_editor(&mut self, ctx: &egui::Context) {
+        let Some(view) = self.editor_view.take() else {
+            return;
+        };
+        self.targets
+            .restore_selection(&mut self.viewer, view.selected, view.active);
+        if let Some(camera) = view.camera
+            && let Some(dispatch) = &mut self.input
+        {
+            dispatch.set_camera_immediate(camera);
+        }
+        ctx.request_repaint();
     }
 
     pub(crate) fn load_preferences(&mut self, path: PathBuf, ctx: &egui::Context) {
@@ -1001,8 +1087,8 @@ impl Studio {
     }
 
     fn suspend_selection(&mut self) {
-        if let Some(asset) = self.active
-            && let Some(tool) = self.selections.get_mut(&asset)
+        if let Some(node) = self.active
+            && let Some(tool) = self.selections.get_mut(&node)
         {
             tool.suspend();
         }
@@ -1813,7 +1899,7 @@ impl Studio {
                     self.inspection = Some(Default::default());
                 }
                 if ui.add_enabled(!busy, egui::Link::new("Edit Run")).clicked() {
-                    self.editor = Some(Default::default());
+                    self.open_editor();
                     ui.ctx().request_repaint();
                 }
                 if ui.add_enabled(!busy, egui::Link::new("Training")).clicked() {
@@ -2736,13 +2822,20 @@ impl eframe::App for Studio {
             return;
         }
         if let Some(mut editor) = self.editor.take() {
-            self.suspend_selection();
-            self.controls.cancel();
-            self.viewport.suspend();
-            if editor.show(ui, self.viewer.share_gpu(), &self.brush) {
+            let mut keep = true;
+            egui::Window::new("Edit Run")
+                .id(egui::Id::new("studio.edit-run"))
+                .default_width(470.)
+                .default_height(640.)
+                .resizable(true)
+                .show(ui.ctx(), |panel| {
+                    keep = editor.show(panel, self.viewer.share_gpu(), &self.brush);
+                });
+            if keep {
                 self.editor = Some(editor);
+            } else {
+                self.close_editor(ui.ctx());
             }
-            return;
         }
         if self.photos.is_some() || self.training.is_some() || self.inspection.is_some() {
             self.suspend_selection();
@@ -2823,11 +2916,20 @@ impl eframe::App for Studio {
 
 impl Studio {
     fn retain_live_selections(&mut self) {
-        self.selections.retain(|id, _| {
+        self.selections.retain(|node, _| {
             self.viewer
-                .gpu()
-                .asset_status(*id)
-                .is_ok_and(|status| status.references > 0)
+                .project()
+                .and_then(|project| project.nodes().get(node))
+                .and_then(|scene_node| match scene_node.kind {
+                    NodeKind::Instance(asset) => Some(asset),
+                    NodeKind::Group | NodeKind::Camera | NodeKind::CropVolume => None,
+                })
+                .is_some_and(|asset| {
+                    self.viewer
+                        .gpu()
+                        .asset_status(asset)
+                        .is_ok_and(|status| status.references > 0)
+                })
         });
     }
 
@@ -3092,12 +3194,12 @@ impl Studio {
                 .filter(|_| {
                     self.selecting && self.export.is_none() && (diagnostic || !self.shell.covered())
                 });
-            if editing != self.active {
+            if editing.is_some() && self.active != Some(node) {
                 self.suspend_selection();
             }
             if let Some(asset) = editing {
                 if let std::collections::btree_map::Entry::Vacant(slot) =
-                    self.selections.entry(asset)
+                    self.selections.entry(node)
                 {
                     let Some(host) = self.assets.get(asset) else {
                         return;
@@ -3113,7 +3215,7 @@ impl Studio {
                     }
                 }
                 if diagnostic {
-                    self.selections.get_mut(&asset).unwrap().controls(ui, node);
+                    self.selections.get_mut(&node).unwrap().controls(ui, node);
                 }
             }
             let ppp = ui.ctx().pixels_per_point();
@@ -3125,8 +3227,8 @@ impl Studio {
                 self.hud.clear();
                 return;
             }
-            let local_tool = editing.is_some_and(|asset| {
-                let tool = &self.selections[&asset];
+            let local_tool = editing.is_some_and(|_asset| {
+                let tool = &self.selections[&node];
                 !(tool.uses_scene_click()
                     || (tool.uses_scene_area()
                         && self.input.as_ref().is_some_and(|dispatch| {
@@ -3136,7 +3238,23 @@ impl Studio {
             let Some(request) = (if local_tool {
                 self.viewer.request(size)
             } else {
-                self.viewer.viewport_request(size)
+                let nodes = self
+                    .viewer
+                    .rows()
+                    .into_iter()
+                    .filter_map(|row| {
+                        (row.effective && matches!(row.node.kind, NodeKind::Instance(_)))
+                            .then_some(row.id)
+                    })
+                    .collect::<Vec<_>>();
+                if nodes.len() > 1 {
+                    self.refresh_evaluated_instances(nodes);
+                    self.viewer
+                        .scene_request_with_evaluated_map(size, &self.evaluated_instances)
+                        .or_else(|| self.viewer.viewport_request(size))
+                } else {
+                    self.viewer.viewport_request(size)
+                }
             }) else {
                 self.suspend_selection();
                 self.controls.cancel();
@@ -3167,8 +3285,8 @@ impl Studio {
             } else {
                 self.viewer.target(node).ok().map(|t| t.expected.asset)
             };
-            let request = if let Some(asset) = navigation_asset {
-                if self.active.replace(asset) != Some(asset) {
+            let request = if let Some(_asset) = navigation_asset {
+                if self.active.replace(node) != Some(node) {
                     self.controls.reset_view();
                     if let Some(dispatch) = &mut self.input {
                         dispatch.reset_view();
@@ -3228,9 +3346,9 @@ impl Studio {
                 self.presented.reset();
                 self.presented_scene = Some(presented_instances.clone());
             }
-            let sample = if let Some(asset) = editing {
+            let sample = if let Some(_asset) = editing {
                 self.viewport.suspend();
-                self.selections.get_mut(&asset).unwrap().show(
+                self.selections.get_mut(&node).unwrap().show(
                     ui,
                     self.viewer.gpu(),
                     &self.brush,
@@ -3266,13 +3384,13 @@ impl Studio {
             let mut points = 0_u64;
             let mut degrees = Vec::with_capacity(presented_instances.len());
             let mut selected = 0_u64;
-            for (_, asset) in &presented_instances {
+            for (node, asset) in &presented_instances {
                 if let Some(host) = self.assets.get(*asset) {
                     let parameters = host.points().parameters();
                     points = points.saturating_add(parameters.len() as u64);
                     degrees.push(parameters.sh_count().isqrt().saturating_sub(1) as u32);
                 }
-                if let Some(selection) = self.selections.get(asset) {
+                if let Some(selection) = self.selections.get(node) {
                     selected = selected.saturating_add(selection.selection().total_count() as u64);
                 }
             }

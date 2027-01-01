@@ -652,6 +652,36 @@ impl Viewer {
         Some(request)
     }
 
+    /// Build the normal multi-instance request and attach the already
+    /// published per-instance evaluations. Every publication is fenced by the
+    /// instance's current PointVersion before it reaches the renderer.
+    pub fn scene_request_with_evaluated(
+        &self,
+        size: [u32; 2],
+        evaluated: impl IntoIterator<Item = (SceneNodeId, Arc<EvaluatedScene>)>,
+    ) -> Option<ModelRequest> {
+        let mut request = self.scene_request(size)?;
+        let mut fenced = Vec::new();
+        for (node, scene) in evaluated {
+            let target = self.target(node).ok()?;
+            fenced.push((node, target.expected, scene));
+        }
+        request = request.with_evaluated_instances_for_versions(fenced).ok()?;
+        Some(request)
+    }
+
+    /// Convenience form for callers that already keyed publications by node.
+    pub fn scene_request_with_evaluated_map(
+        &self,
+        size: [u32; 2],
+        evaluated: &BTreeMap<SceneNodeId, Arc<EvaluatedScene>>,
+    ) -> Option<ModelRequest> {
+        self.scene_request_with_evaluated(
+            size,
+            evaluated.iter().map(|(&node, scene)| (node, scene.clone())),
+        )
+    }
+
     /// Keep the original resident fast path for one unmodified instance.
     pub fn viewport_request(&self, size: [u32; 2]) -> Option<ModelRequest> {
         let request = self.scene_request(size)?;

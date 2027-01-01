@@ -793,7 +793,7 @@ impl Desktop {
         let camera = self.native.app.input.as_ref().unwrap().camera();
         assert_ne!(camera, pensieve_viewport::Navigation::default());
         let ids = |s: &Studio| {
-            s.selections[&pensieve_core::AssetId(1)]
+            s.selections[&selected]
                 .selection()
                 .published(selected)
                 .unwrap()

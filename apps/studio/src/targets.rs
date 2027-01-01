@@ -28,6 +28,20 @@ impl Targets {
         }
     }
 
+    pub(crate) fn restore_selection(
+        &mut self,
+        viewer: &mut Viewer,
+        selected: BTreeSet<SceneNodeId>,
+        active: Option<SceneNodeId>,
+    ) {
+        self.selected = selected;
+        self.selected
+            .retain(|id| viewer.project().is_some_and(|p| p.nodes().contains_key(id)));
+        self.active = active.filter(|id| self.selected.contains(id));
+        self.anchor = self.active.or_else(|| self.selected.iter().next().copied());
+        self.sync_viewer(viewer);
+    }
+
     pub(crate) fn apply(
         &mut self,
         viewer: &mut Viewer,
