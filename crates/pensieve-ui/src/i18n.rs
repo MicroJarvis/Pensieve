@@ -244,6 +244,291 @@ entries![
     ("menu.photos", "照片 / 视频训练", "Train photos / video"),
     ("menu.inspect", "检查重建", "Inspect reconstruction"),
     ("menu.training", "训练", "Training"),
+    (
+        "menu.busy",
+        "当前任务进行中，请稍候。",
+        "A task is in progress. Please wait."
+    ),
+    (
+        "photos.drop_hint",
+        "拖入照片目录、视频或 job.json",
+        "Drop a photo folder, video, or job.json"
+    ),
+    ("photos.input", "照片 / 视频", "Photos / Video"),
+    ("photos.output_folder", "输出目录", "Output folder"),
+    ("photos.ply_path", "PLY 路径", "PLY path"),
+    ("photos.sog_path", "SOG 路径", "SOG path"),
+    (
+        "photos.max_frames",
+        "视频帧上限（3-64）",
+        "Max video frames (3-64)"
+    ),
+    (
+        "photos.max_frames_hint",
+        "在完整视频时长内均匀采样 3 到 64 帧（默认 32）。",
+        "Uniformly sample 3 to 64 frames across the full video duration (default 32)."
+    ),
+    ("photos.steps", "步数", "Steps"),
+    ("photos.steps_presets", "步数预设", "Step presets"),
+    (
+        "photos.path_hint",
+        "相对导出路径使用输出目录，已有文件会保留。",
+        "Relative export paths use the output folder. Existing files are preserved."
+    ),
+    ("photos.solve", "求姿并训练", "Solve and train"),
+    ("photos.close", "关闭", "Close"),
+    (
+        "photos.browse",
+        "返回浏览 / 最小化",
+        "Back to browse / Minimize"
+    ),
+    ("photos.stop_close", "停止并关闭", "Stop and close"),
+    (
+        "photos.cancel_requested",
+        "取消已提交",
+        "Cancellation already requested"
+    ),
+    (
+        "photos.confirm_disabled",
+        "任务已取消，无法确认。",
+        "The task was cancelled and cannot be confirmed."
+    ),
+    ("photos.pause", "暂停", "Pause"),
+    ("photos.resume", "继续", "Resume"),
+    ("photos.stop", "停止", "Stop"),
+    ("photos.cancel", "取消", "Cancel"),
+    ("photos.cancelling", "正在取消…", "Cancelling…"),
+    ("photos.stage.config", "配置", "Config"),
+    ("photos.stage.extracting", "抽取帧", "Extracting frames"),
+    ("photos.stage.preparing", "准备中", "Preparing"),
+    ("photos.stage.solving", "求姿中", "Solving"),
+    ("photos.stage.inspecting", "检查中", "Inspecting"),
+    ("photos.stage.training", "训练中", "Training"),
+    ("photos.stage.paused", "已暂停", "Paused"),
+    ("photos.stage.evaluating", "评估中", "Evaluating"),
+    ("photos.stage.exporting", "导出中", "Exporting"),
+    ("photos.stage.finished", "已完成", "Finished"),
+    (
+        "photos.inspection_ready",
+        "求姿结果已准备好，请先检查。",
+        "Reconstruction is ready for review."
+    ),
+    (
+        "photos.confirm_inspection",
+        "确认求姿结果并训练",
+        "Confirm reconstruction and train"
+    ),
+    (
+        "photos.reason_missing_input",
+        "请选择照片目录或视频文件。",
+        "Choose a photo folder or video file."
+    ),
+    (
+        "photos.reason_input",
+        "请选择照片目录或受支持的视频文件。",
+        "Choose a photo folder or supported video file."
+    ),
+    (
+        "photos.reason_output",
+        "输出目录不能为空。",
+        "Output folder is required."
+    ),
+    (
+        "photos.reason_steps",
+        "步数必须大于 0。",
+        "Steps must be greater than 0."
+    ),
+    (
+        "photos.reason_sog_version",
+        "SOG 版本必须是 2 或 3。",
+        "SOG version must be 2 or 3."
+    ),
+    (
+        "photos.reason_max_frames",
+        "视频帧上限必须在 3 到 64 之间。",
+        "The video frame limit must be between 3 and 64."
+    ),
+    (
+        "photos.reason_invalid_images",
+        "存在 {count} 张空文件或损坏图片。",
+        "{count} empty or corrupt image file(s) found."
+    ),
+    (
+        "photos.reason_min_images",
+        "至少需要 {min} 张有效图片，当前 {count} 张。",
+        "At least {min} valid images are required, found {count}."
+    ),
+    (
+        "photos.reason_max_images",
+        "最多支持 {max} 张有效图片，当前 {count} 张。",
+        "At most {max} valid images are supported, found {count}."
+    ),
+    (
+        "inspection.reason_path",
+        "请输入可检查的已准入目录。",
+        "Enter an admitted folder to inspect."
+    ),
+    (
+        "inspection.reason_solver",
+        "当前求姿来源未通过准入，已禁用执行。",
+        "This reconstruction source has not passed admission, so execution is disabled."
+    ),
+    ("inspection.title", "重建检查", "Reconstruction"),
+    ("inspection.cancel", "取消", "Cancel"),
+    (
+        "inspection.fixtures",
+        "仅项目夹具 · 本地接收器 · 禁止训练",
+        "Project fixtures only · local receiver · training disabled"
+    ),
+    (
+        "inspection.source_reviewed",
+        "前端 · 已审查 v1",
+        "Frontend · reviewed v1"
+    ),
+    (
+        "inspection.source_loopmap_fixture",
+        "LoopMap · 合成",
+        "LoopMap · synthetic"
+    ),
+    (
+        "inspection.source_existing",
+        "现有 · 三张表",
+        "Existing · three tables"
+    ),
+    (
+        "inspection.source_glomap",
+        "GLOMAP · 已禁用",
+        "GLOMAP · blocked"
+    ),
+    (
+        "inspection.source_loopmap_blocked",
+        "LoopMap 运行 · 已禁用",
+        "LoopMap run · blocked"
+    ),
+    (
+        "inspection.no_execution",
+        "没有执行授权，请选择已审查夹具或现有表。",
+        "No execution grant. Choose the reviewed fixture or existing tables."
+    ),
+    (
+        "inspection.reviewed_path",
+        "包含 fixture.json 和原始 PNG 的目录",
+        "Folder containing fixture.json and original PNGs"
+    ),
+    (
+        "inspection.loopmap_path",
+        "合成 samples.json 和图像 · 允许未知尺度",
+        "Synthetic samples.json and images · unknown scale allowed"
+    ),
+    (
+        "inspection.existing_path",
+        "包含 sparse/0、图像和掩码的目录 · 允许未知尺度",
+        "Folder containing sparse/0, images and masks · unknown scale allowed"
+    ),
+    ("inspection.inspect", "检查", "Inspect"),
+    ("inspection.back_source", "返回来源", "Back to source"),
+    (
+        "inspection.send_receiver",
+        "发送到本地接收器",
+        "Send to local receiver"
+    ),
+    (
+        "inspection.confirm_review",
+        "确认此检查结果",
+        "Confirm this review"
+    ),
+    (
+        "inspection.blocked",
+        "检查被阻止 · {error}",
+        "Inspection blocked · {error}"
+    ),
+    (
+        "inspection.received",
+        "已接收检查 {id} · {source} · {images} 张图像 · 不训练",
+        "Received review {id} · {source} · {images} images · no training"
+    ),
+    (
+        "inspection.handoff_blocked",
+        "交接被阻止 · {error}",
+        "Handoff blocked · {error}"
+    ),
+    (
+        "inspection.expired",
+        "检查已过期或发生变化 · {error}",
+        "Review expired or changed · {error}"
+    ),
+    (
+        "inspection.image",
+        "{warning}图像 {id}",
+        "{warning}Image {id}"
+    ),
+    (
+        "inspection.camera_info",
+        "{path} · {width} × {height} · 相机 {camera} · {model} {parameters}",
+        "{path} · {width} × {height} · camera {camera} · {model} {parameters}"
+    ),
+    (
+        "inspection.world_camera",
+        "世界到相机 · WXYZ {rotation} · t {translation}",
+        "World to camera · WXYZ {rotation} · t {translation}"
+    ),
+    (
+        "inspection.center",
+        "中心 {center} · 前向 {forward}",
+        "Center {center} · forward {forward}"
+    ),
+    (
+        "inspection.legend",
+        "圆环 = 测量 · 点 = 投影 · ! = 无轨迹、投影失败或超过 {pixels} px",
+        "Ring = measured · dot = projected · ! = no tracks, failed projection or > {pixels} px"
+    ),
+    ("inspection.no_tracks", "没有跟踪点", "No tracked points"),
+    (
+        "inspection.point",
+        "点 {point} · 关键点 {keypoint} · {error}",
+        "Point {point} · keypoint {keypoint} · {error}"
+    ),
+    (
+        "inspection.axes",
+        "世界 X / Z · 相机和前向轴 · 稀疏点",
+        "World X / Z · cameras and forward axes · sparse points"
+    ),
+    (
+        "inspection.summary",
+        "{source} {version} · v{model} · 检查 {review} · {scale} · {points} 个稀疏点",
+        "{source} {version} · v{model} · review {review} · {scale} · {points} sparse points"
+    ),
+    (
+        "training.pending",
+        "训练操作正在处理，请稍候。",
+        "Training is processing. Please wait."
+    ),
+    ("training.title", "训练", "Training"),
+    ("training.start", "开始", "Start"),
+    ("training.pause", "暂停", "Pause"),
+    ("training.resume", "继续", "Resume"),
+    ("training.stop", "停止", "Stop"),
+    ("training.cancel", "取消", "Cancel"),
+    ("training.close", "关闭", "Close"),
+    (
+        "training.browse",
+        "返回浏览 / 最小化",
+        "Back to browse / Minimize"
+    ),
+    ("training.stop_close", "停止并关闭", "Stop and close"),
+    (
+        "training.preview_hint",
+        "本地 synthetic-97 · 拖动旋转 · 滚轮缩放",
+        "Local synthetic-97 · drag to orbit · scroll to zoom"
+    ),
+    ("training.step", "步数", "Step"),
+    ("training.loss", "损失", "Loss"),
+    ("training.elapsed", "耗时", "Elapsed"),
+    (
+        "training.unavailable",
+        "训练不可用，当前构建缺少 LPIPS 权重。",
+        "Training is unavailable because this build lacks LPIPS weights."
+    ),
     ("menu.view", "视图", "View"),
     ("menu.preferences", "偏好设置", "Preferences"),
     ("menu.language", "语言", "Language"),
