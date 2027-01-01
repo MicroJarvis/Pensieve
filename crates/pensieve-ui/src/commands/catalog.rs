@@ -53,6 +53,11 @@ commands! {
     Rectangle, "select.rectangle", "Rectangle", Selection, InspectOrClean, [bare(R)];
     Lasso, "select.lasso", "Lasso", Selection, NonEdit, [bare(L)];
     Brush, "select.brush", "Brush", Selection, NonEdit, [bare(B)];
+    Sphere, "select.sphere", "Sphere", Selection, InspectOrClean, [bare(U)];
+    Box, "select.box", "Box", Selection, InspectOrClean, [bare(P)];
+    Color, "select.color", "Color", Selection, InspectOrClean, [bare(C)];
+    Opacity, "select.opacity", "Opacity", Selection, InspectOrClean, [bare(O)];
+    Outlier, "select.outlier", "Outlier", Selection, InspectOrClean, [bare(Y)];
     Smaller, "brush.smaller", "Decrease radius", Selection, Brush, [bare(OpenBracket)];
     Larger, "brush.larger", "Increase radius", Selection, Brush, [bare(CloseBracket)];
     Invert, "select.invert", "Invert selection", Selection, Global, [primary(I)];
@@ -62,7 +67,7 @@ commands! {
     DeleteCard, "edit.delete_card", "Delete this card", Editing, Global, [];
     Overlays, "view.overlays", "Overlays", Diagnostics, Global, [];
     Centers, "overlay.centers", "Centers", Diagnostics, Global, [bare(M)];
-    Xray, "overlay.xray", "X-ray pick", Diagnostics, Global, [bare(N)];
+    Xray, "select.depth_mode", "Toggle visible or dominant picking", Selection, InspectOrClean, [bare(N)];
     Grid, "overlay.grid", "Grid", Diagnostics, Global, [bare(G)];
     Wipe, "overlay.wipe", "Split wipe", Diagnostics, Global, [bare(Backslash)];
     Translate, "edit.translate", "Translate", Editing, Orbit, [bare(W)];

@@ -8,7 +8,9 @@ use pensieve_application::{
     scheduling::{ScheduledWork, Work},
 };
 use pensieve_brush::BrushViewer;
+use pensieve_editor::outlier::OutlierQuery;
 use pensieve_gpu::{BoxSelectQuery, Gpu, HostPoints, SphereSelectQuery};
+use pensieve_gpu::{color_select::ColorSelectQuery, opacity_select::OpacitySelectQuery};
 use pensieve_scene::{InstanceState, SceneNodeId, camera::Camera};
 use pensieve_viewport::{
     DoubleBuffer, ModelRequest, ProjectionMode, ReadFrame,
@@ -66,6 +68,18 @@ pub enum ClickAction {
         state: InstanceState,
         operation: Operation,
     },
+    Color {
+        query: ColorSelectQuery,
+        operation: Operation,
+    },
+    Opacity {
+        query: OpacitySelectQuery,
+        operation: Operation,
+    },
+    Outlier {
+        query: OutlierQuery,
+        operation: Operation,
+    },
     Clear,
 }
 
@@ -117,6 +131,7 @@ pub struct ClickViewport {
     skip_pointer: bool,
     locked: bool,
     pressed: Option<Pos2>,
+    press_modifiers: Option<egui::Modifiers>,
     dragged: bool,
     clear: bool,
     path: Vec<Pos2>,
@@ -174,6 +189,7 @@ impl ClickViewport {
             skip_pointer: false,
             locked: false,
             pressed: None,
+            press_modifiers: None,
             dragged: false,
             clear: false,
             path: Vec::new(),
@@ -186,6 +202,7 @@ impl ClickViewport {
 
     fn cancel_gesture(&mut self) {
         self.pressed = None;
+        self.press_modifiers = None;
         self.dragged = false;
         self.hover = None;
         self.path.clear();
@@ -216,6 +233,36 @@ impl ClickViewport {
             self.panel.tool,
             SelectionTool::Rectangle | SelectionTool::Brush
         )
+    }
+
+    pub fn tool(&self) -> SelectionTool {
+        self.panel.tool()
+    }
+
+    pub fn set_tool(&mut self, tool: SelectionTool) {
+        self.cancel_gesture();
+        self.panel.set_tool(tool);
+        self.skip_pointer = true;
+    }
+
+    pub fn set_language(&mut self, language: crate::i18n::Language) {
+        self.panel.set_language(language);
+    }
+
+    pub fn adjust_radius(&mut self, delta: f32) {
+        self.panel.adjust_radius(delta);
+    }
+
+    pub fn radius(&self) -> f32 {
+        self.panel.radius()
+    }
+
+    pub fn mode(&self) -> PickingMode {
+        self.panel.mode()
+    }
+
+    pub fn toggle_depth_mode(&mut self) {
+        self.panel.toggle_depth_mode();
     }
 
     pub fn selection(&self) -> &SelectionSet {
@@ -550,6 +597,18 @@ impl ClickViewport {
                     operation,
                 };
             }
+            ClickAction::Color { query, operation } => {
+                self.selection
+                    .apply_color_select(gpu, &active, query, operation)?;
+            }
+            ClickAction::Opacity { query, operation } => {
+                self.selection
+                    .apply_opacity_select(gpu, &active, query, operation)?;
+            }
+            ClickAction::Outlier { query, operation } => {
+                self.selection
+                    .apply_outlier_select(gpu, &active, query, operation)?;
+            }
             ClickAction::Clear => self.selection.clear(gpu, &active)?,
             ClickAction::Pick {
                 logical,
@@ -722,7 +781,10 @@ impl ClickViewport {
         self.sequence = self.sequence.checked_add(1).ok_or(EditError::Exhausted)?;
         self.run.request_camera(self.sequence, request.clone());
         let work = self.run.dispatch_boundary().ok_or(EditError::InFlight)?;
-        let render = if self.panel.tool.is_world() || request.evaluated().is_some() {
+        let render = if self.panel.tool.is_world()
+            || self.panel.tool.is_special()
+            || request.evaluated().is_some()
+        {
             BrushViewer::render_selection
         } else {
             BrushViewer::render_pickable
@@ -863,6 +925,7 @@ impl ClickViewport {
             _ => request.without_world_tool(),
         };
         let apply = std::mem::take(&mut self.apply_world) && world;
+        let apply_special = self.panel.take_special_apply() && !self.locked;
         let clear = std::mem::take(&mut self.clear) && !self.locked;
         let viewport = PixelViewport {
             min: rect.min.into(),
@@ -921,6 +984,7 @@ impl ClickViewport {
                     &mut self.pressed,
                     &mut self.dragged,
                     &mut self.path,
+                    &mut self.press_modifiers,
                     viewport,
                     self.panel.tool,
                 )
@@ -939,15 +1003,62 @@ impl ClickViewport {
                     operation: self.panel.operation(),
                     state: display.request.instance().1,
                 })
+            } else if apply_special {
+                let operation = self.panel.operation();
+                match self.panel.tool() {
+                    SelectionTool::Color => {
+                        let sh = match display
+                            .request
+                            .evaluated()
+                            .as_ref()
+                            .map(|scene| scene.parameters().sh_count())
+                            .or_else(|| {
+                                self.run
+                                    .points()
+                                    .ok()
+                                    .map(|points| points.parameters().sh_count())
+                            })
+                            .unwrap_or(1)
+                        {
+                            1 => pensieve_gpu::color_select::ShEvaluation::Degree0,
+                            4 => pensieve_gpu::color_select::ShEvaluation::Degree1,
+                            9 => pensieve_gpu::color_select::ShEvaluation::Degree2,
+                            _ => pensieve_gpu::color_select::ShEvaluation::Degree3,
+                        };
+                        Some(ClickAction::Color {
+                            query: self
+                                .panel
+                                .color_query(display.camera.pose.center().as_vec3().to_array(), sh),
+                            operation,
+                        })
+                    }
+                    SelectionTool::Opacity => Some(ClickAction::Opacity {
+                        query: self.panel.opacity_query(),
+                        operation,
+                    }),
+                    SelectionTool::Outlier => Some(ClickAction::Outlier {
+                        query: self.panel.outlier_query(),
+                        operation,
+                    }),
+                    _ => None,
+                }
             } else {
                 clicked.and_then(|gesture| match gesture {
-                    PointerGesture::Click { logical, pixel } => Some(ClickAction::Pick {
+                    PointerGesture::Click {
+                        logical,
+                        pixel,
+                        modifiers,
+                    } => Some(ClickAction::Pick {
                         logical,
                         pixel,
                         mode: self.panel.mode,
-                        operation: self.panel.operation(),
+                        operation: self.panel.operation_with_modifiers(modifiers),
                     }),
-                    PointerGesture::Rectangle { first, second } => {
+                    PointerGesture::Rectangle {
+                        first,
+                        second,
+                        modifiers,
+                    } => {
                         let rect = viewport
                             .rectangle(first, second)
                             .unwrap_or(PixelRect::EMPTY);
@@ -956,10 +1067,10 @@ impl ClickViewport {
                             second,
                             rect,
                             mode: self.panel.mode,
-                            operation: self.panel.operation(),
+                            operation: self.panel.operation_with_modifiers(modifiers),
                         })
                     }
-                    PointerGesture::Brush { path } => {
+                    PointerGesture::Brush { path, modifiers } => {
                         let radius = self.panel.radius;
                         let stroke = viewport.brush(&path, radius)?;
                         Some(ClickAction::Brush {
@@ -967,16 +1078,16 @@ impl ClickViewport {
                             radius,
                             stroke,
                             mode: self.panel.mode,
-                            operation: self.panel.operation(),
+                            operation: self.panel.operation_with_modifiers(modifiers),
                         })
                     }
-                    PointerGesture::Lasso { path } => {
+                    PointerGesture::Lasso { path, modifiers } => {
                         let polygon = viewport.polygon(&path)?;
                         Some(ClickAction::Lasso {
                             path,
                             polygon,
                             mode: self.panel.mode,
-                            operation: self.panel.operation(),
+                            operation: self.panel.operation_with_modifiers(modifiers),
                         })
                     }
                 })
@@ -1034,10 +1145,24 @@ impl ClickViewport {
 // Preserve both endpoints until release, including presses outside the
 // image. Only clicks require egui hit testing. Drags are clipped geometrically.
 enum PointerGesture {
-    Click { logical: [f32; 2], pixel: [u32; 2] },
-    Rectangle { first: [f32; 2], second: [f32; 2] },
-    Lasso { path: Vec<[f32; 2]> },
-    Brush { path: Vec<[f32; 2]> },
+    Click {
+        logical: [f32; 2],
+        pixel: [u32; 2],
+        modifiers: egui::Modifiers,
+    },
+    Rectangle {
+        first: [f32; 2],
+        second: [f32; 2],
+        modifiers: egui::Modifiers,
+    },
+    Lasso {
+        path: Vec<[f32; 2]>,
+        modifiers: egui::Modifiers,
+    },
+    Brush {
+        path: Vec<[f32; 2]>,
+        modifiers: egui::Modifiers,
+    },
 }
 
 fn cancels(event: &Event) -> bool {
@@ -1064,6 +1189,7 @@ fn pointer_click(
     pressed: &mut Option<Pos2>,
     dragged: &mut bool,
     path: &mut Vec<Pos2>,
+    press_modifiers: &mut Option<egui::Modifiers>,
     view: PixelViewport,
     tool: SelectionTool,
 ) -> Option<PointerGesture> {
@@ -1074,6 +1200,7 @@ fn pointer_click(
             *pressed = None;
             *dragged = false;
             path.clear();
+            *press_modifiers = None;
             return None;
         }
         for event in &input.events {
@@ -1082,12 +1209,14 @@ fn pointer_click(
                     button: PointerButton::Primary,
                     pos,
                     pressed: true,
+                    modifiers,
                     ..
                 } => {
                     *pressed = Some(pos);
                     *dragged = false;
                     path.clear();
                     path.push(pos);
+                    *press_modifiers = Some(modifiers);
                 }
                 Event::PointerMoved(pos) => {
                     if let Some(start) = *pressed {
@@ -1101,9 +1230,15 @@ fn pointer_click(
                     button: PointerButton::Primary,
                     pos,
                     pressed: false,
+                    modifiers,
                     ..
                 } => {
                     if let Some(start) = pressed.take() {
+                        let modifiers = if modifiers == egui::Modifiers::default() {
+                            press_modifiers.take().unwrap_or_default()
+                        } else {
+                            modifiers
+                        };
                         if path.last().is_none_or(|last| *last != pos) {
                             path.push(pos);
                         }
@@ -1111,36 +1246,45 @@ fn pointer_click(
                             release = match tool {
                                 SelectionTool::Brush => Some(PointerGesture::Brush {
                                     path: path.iter().map(|p| (*p).into()).collect(),
+                                    modifiers,
                                 }),
                                 SelectionTool::Rectangle => Some(PointerGesture::Rectangle {
                                     first: start.into(),
                                     second: pos.into(),
+                                    modifiers,
                                 }),
                                 SelectionTool::Lasso if path.len() >= 3 => {
                                     Some(PointerGesture::Lasso {
                                         path: path.iter().map(|p| (*p).into()).collect(),
+                                        modifiers,
                                     })
                                 }
                                 SelectionTool::Click
                                 | SelectionTool::Lasso
                                 | SelectionTool::Sphere
-                                | SelectionTool::Box => None,
+                                | SelectionTool::Box
+                                | SelectionTool::Color
+                                | SelectionTool::Opacity
+                                | SelectionTool::Outlier => None,
                             };
                         } else if clicked && tool == SelectionTool::Click {
                             release = view.pixel(pos.into()).map(|pixel| PointerGesture::Click {
                                 logical: pos.into(),
                                 pixel,
+                                modifiers,
                             });
                         }
                     }
                     *dragged = false;
                     path.clear();
+                    *press_modifiers = None;
                 }
                 ref event if cancels(event) => {
                     release = None;
                     *pressed = None;
                     *dragged = false;
                     path.clear();
+                    *press_modifiers = None;
                 }
                 _ => (),
             }
@@ -1158,6 +1302,7 @@ mod tests {
         let ctx = Context::default();
         let mut path = Vec::new();
         let mut pressed = None;
+        let mut press_modifiers = None;
         let mut dragged = false;
         let mut output = ctx.run_ui(
             RawInput {
@@ -1184,6 +1329,7 @@ mod tests {
                     &mut pressed,
                     &mut dragged,
                     &mut path,
+                    &mut press_modifiers,
                     PixelViewport {
                         min: [0., 0.],
                         max: [100., 100.],
@@ -1240,6 +1386,7 @@ mod tests {
         let ctx = Context::default();
         let mut path = Vec::new();
         let mut pressed = None;
+        let mut press_modifiers = None;
         let mut dragged = false;
         let mut gesture = None;
         let mut output = ctx.run_ui(
@@ -1273,6 +1420,7 @@ mod tests {
                     &mut pressed,
                     &mut dragged,
                     &mut path,
+                    &mut press_modifiers,
                     PixelViewport {
                         min: [0., 0.],
                         max: [100., 100.],

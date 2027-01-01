@@ -296,8 +296,8 @@ impl Descriptor {
                 return Err(EmptyScene);
             }
             Clean | Edit | Animate | Export | Translate | Rotate | Scale | Pick | Rectangle
-            | Lasso | Brush | Smaller | Larger | Wipe | Invert | Play | InsertFrame | Previous
-            | Next
+            | Lasso | Brush | Sphere | Box | Color | Opacity | Outlier | Smaller | Larger
+            | Wipe | Invert | Play | InsertFrame | Previous | Next
                 if !c.model =>
             {
                 return Err(NoModel);

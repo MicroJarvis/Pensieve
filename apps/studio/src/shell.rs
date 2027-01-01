@@ -526,6 +526,7 @@ impl Studio {
         let d = self.input.as_mut().unwrap();
         d.context.mode = self.shell.mode;
         d.selecting = self.selecting;
+        d.context.brush = self.selection_tool == pensieve_ui::selection::SelectionTool::Brush;
         d.zen = self.shell.chrome.focused();
         let tray = self.shell.chrome.layout.tray;
         d.context.timeline = tray.open && tray.tab == Drawer::Timeline;
@@ -792,9 +793,38 @@ impl Studio {
         if !self.populated() {
             return;
         }
+        if let Some(tool) = match command {
+            Pick => Some(pensieve_ui::selection::SelectionTool::Click),
+            Rectangle => Some(pensieve_ui::selection::SelectionTool::Rectangle),
+            Lasso => Some(pensieve_ui::selection::SelectionTool::Lasso),
+            Brush => Some(pensieve_ui::selection::SelectionTool::Brush),
+            Sphere => Some(pensieve_ui::selection::SelectionTool::Sphere),
+            Box => Some(pensieve_ui::selection::SelectionTool::Box),
+            Color => Some(pensieve_ui::selection::SelectionTool::Color),
+            Opacity => Some(pensieve_ui::selection::SelectionTool::Opacity),
+            Outlier => Some(pensieve_ui::selection::SelectionTool::Outlier),
+            _ => None,
+        } {
+            self.selection_tool = tool;
+            if let Some(node) = self.active.or_else(|| self.viewer.preview())
+                && let Some(selection) = self.selections.get_mut(&node)
+            {
+                selection.set_tool(tool);
+            }
+        }
+        if command == Xray {
+            if let Some(node) = self.active.or_else(|| self.viewer.preview())
+                && let Some(selection) = self.selections.get_mut(&node)
+            {
+                selection.toggle_depth_mode();
+            }
+            return;
+        }
         let next = match command {
             Inspect => Mode::Inspect,
-            Clean | Pick | Rectangle | Lasso | Brush => Mode::Clean,
+            Clean | Pick | Rectangle | Lasso | Brush | Sphere | Box | Color | Opacity | Outlier => {
+                Mode::Clean
+            }
             Edit | Translate | Rotate | Scale => Mode::Edit,
             Train => Mode::Train,
             Animate => Mode::Animate,
@@ -1608,6 +1638,7 @@ impl Studio {
                                 .is_some()
                             && let Some(tool) = self.selections.get_mut(&node)
                         {
+                            tool.set_language(self.preferences.language);
                             tool.controls(ui, node);
                         }
                     }
