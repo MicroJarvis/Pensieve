@@ -11,6 +11,13 @@ use eframe::wgpu;
 use fixture::{SCRIPT, release, seed, start};
 use pensieve_editor::workspace::{Action, Script};
 use pensieve_editor::{Modifier, workspace::Scope};
+use pensieve_engine::PackedGaussians;
+use pensieve_scene::{
+    AssetId, EditMasks, SceneNodeId,
+    camera::{Camera, ClipPlanes, Intrinsics, Pose},
+};
+use pensieve_viewport::ModelRequest;
+use pensieve_viewport::{DoubleBuffer, ProjectionMode};
 use serde_json::{Value, json};
 
 #[test]
@@ -69,5 +76,103 @@ fn phase2_g4_g5_g7_history_and_atomic_metal() {
             && step["parameters_sha256"].as_str().is_some()
             && step["visible"].is_array()
     }));
+    let source = PackedGaussians::from_parts(
+        1,
+        1,
+        vec![0., 0., 2., 1., 0., 0., 0., -2., -2., -2.],
+        vec![0., 0., 0.],
+        vec![0.],
+    )
+    .unwrap();
+    let mut masks = EditMasks::new(1).unwrap();
+    masks
+        .set(pensieve_scene::Mask::Visibility, 0, true)
+        .unwrap();
+    let mut upload = brush.assets(&gpu).begin(AssetId(901), 1, 1, 1).unwrap();
+    upload.write(&source, || {}).unwrap();
+    let version = upload.finish_with_masks(masks).unwrap().publish().unwrap();
+    assert_eq!(version.asset, AssetId(901));
+    let selected_id = gpu
+        .asset_store()
+        .get(AssetId(901))
+        .unwrap()
+        .points()
+        .point_at(version, 0)
+        .unwrap()
+        .id;
+    let camera = Camera {
+        pose: Pose::new(Default::default(), Default::default()).unwrap(),
+        clip: ClipPlanes::new(0.1, 10.).unwrap(),
+        intrinsics: Intrinsics::from_colmap(
+            [320, 200].into(),
+            "PINHOLE",
+            &[200., 200., 160., 100.],
+        )
+        .unwrap(),
+    };
+    let render = |alpha: f32| {
+        brush
+            .export_rgb(
+                &gpu,
+                ModelRequest::from_camera(AssetId(901), camera)
+                    .with_instance_node(SceneNodeId(0))
+                    .with_selected_ids(SceneNodeId(0), [selected_id].into_iter().collect())
+                    .with_center_overlay(true, alpha),
+            )
+            .unwrap()
+    };
+    let hidden = render(0.0);
+    let plain = brush
+        .export_rgb(
+            &gpu,
+            ModelRequest::from_camera(AssetId(901), camera).with_instance_node(SceneNodeId(0)),
+        )
+        .unwrap();
+    let alpha20 = render(0.2);
+    let alpha60 = render(0.6);
+    let alpha100 = render(1.0);
+    assert_eq!(hidden.len(), alpha100.len());
+    assert_eq!(hidden, plain, "alpha zero must hide the center pass");
+    assert!(hidden != alpha20 || hidden != alpha60 || hidden != alpha100);
+    let golden = alpha100
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|pixel| {
+            pixel[0] > pixel[1] && pixel[1] > pixel[2] && pixel[0].saturating_sub(pixel[2]) > 30
+        })
+        .count();
+    assert!(golden > 0, "real center pass produced no warm-gold pixels");
+    println!(
+        "CENTERS_METAL alpha0={} alpha20={} alpha60={} alpha100={} golden={golden}",
+        hidden.iter().map(|v| u64::from(*v)).sum::<u64>(),
+        alpha20.iter().map(|v| u64::from(*v)).sum::<u64>(),
+        alpha60.iter().map(|v| u64::from(*v)).sum::<u64>(),
+        alpha100.iter().map(|v| u64::from(*v)).sum::<u64>()
+    );
+    let mut frames = DoubleBuffer::default();
+    let perspective = ModelRequest::from_camera(AssetId(901), camera)
+        .with_instance_node(SceneNodeId(0))
+        .with_selected_ids(SceneNodeId(0), [selected_id].into_iter().collect())
+        .with_center_overlay(true, 0.6);
+    brush
+        .render_selection(&gpu, &mut frames, 1, perspective.clone())
+        .unwrap();
+    gpu.handles().wait(None).unwrap();
+    let frame = frames.take(Some(1)).expect("3D Metal frame");
+    assert_eq!(frame.id(), 1);
+    assert!(frame.generation() > 0);
+    drop(frame);
+    let orthographic = perspective.with_projection(ProjectionMode::Orthographic);
+    brush
+        .render_selection(&gpu, &mut frames, 2, orthographic)
+        .unwrap();
+    gpu.handles().wait(None).unwrap();
+    assert_eq!(
+        frames.take(Some(2)).expect("orthographic Metal frame").id(),
+        2
+    );
+    frames.close();
+    gpu.release_asset(AssetId(901)).unwrap();
     release(gpu, brush);
 }

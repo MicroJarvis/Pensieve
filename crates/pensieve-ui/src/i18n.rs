@@ -466,6 +466,12 @@ entries![
         "Metal 编辑命令正在工作线程运行。",
         "The Metal edit command is running on the worker thread."
     ),
+    (
+        "editor.started_run",
+        "已开始运行 {run}，包含 {points} 个点。源数据已封存。",
+        "Started run {run} with {points} points. Source sealed."
+    ),
+    ("editor.published", "已发布 {format}", "Published {format}"),
     ("dock.edit_run", "编辑运行", "Edit Run"),
     ("inspector.title", "检查器", "Inspector"),
     ("scene.overview", "场景概览", "Scene overview"),
@@ -485,6 +491,44 @@ entries![
     ("scene.sh", "SH 系数 {count}", "SH coefficients {count}"),
     ("scene.parameters", "参数 {bytes} B", "Parameters {bytes} B"),
     ("scene.visible", "可见", "Visible"),
+    ("scene.visible_hotkey", "可见（V）", "Visible (V)"),
+    ("scene.select", "选择", "Select"),
+    (
+        "scene.select_hint",
+        "选择点击、矩形、套索、笔刷、球体或盒体。Esc 或右键取消笔画或世界预览。",
+        "Choose Click, Rectangle, Lasso, Brush, Sphere or Box. Esc or right-click cancels the stroke or world preview."
+    ),
+    ("scene.navigation", "导航", "Navigation"),
+    (
+        "scene.select_instance_before_edit",
+        "请先选择一个实例再编辑",
+        "Select an instance before editing"
+    ),
+    (
+        "scene.select_points_before_hide",
+        "请先选择点再隐藏",
+        "Select points before hiding them"
+    ),
+    (
+        "scene.selected_instance_unavailable",
+        "选中的实例不可用",
+        "Selected instance is unavailable"
+    ),
+    (
+        "scene.modifier_id_exhausted",
+        "修改器 ID 已耗尽",
+        "Modifier ID exhausted"
+    ),
+    (
+        "scene.navigation_studio",
+        "左键拖动旋转，中键拖动平移，滚轮缩放。\n按住右键使用 WASDQE 飞行，Shift 加速，滚轮调速。F 聚焦，Home 重置。",
+        "Left drag to orbit, middle drag to pan, scroll to zoom.\nHold right to fly with WASDQE, Shift to speed up, scroll to adjust speed. F to fit, Home to reset."
+    ),
+    (
+        "scene.navigation_diagnostic",
+        "选择关闭时左键拖动旋转，右键或中键拖动平移，滚轮缩放。\n使用 WASD 飞行，F 聚焦，Home 重置，Esc 停止。",
+        "Left drag to orbit when Select is off, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop."
+    ),
     ("scene.hidden", "隐藏", "Hidden"),
     (
         "scene.restore_all_visibility",

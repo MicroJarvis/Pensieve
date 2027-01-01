@@ -855,6 +855,7 @@ pub(crate) struct Studio {
 
 struct StudioDocument {
     document: Document,
+    history_bytes_cache: usize,
 }
 
 impl StudioDocument {
@@ -879,7 +880,13 @@ impl StudioDocument {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Document::new(scene, points)
-            .map(|document| Self { document })
+            .map(|document| {
+                let history_bytes_cache = Self::calculate_history_bytes(&document);
+                Self {
+                    document,
+                    history_bytes_cache,
+                }
+            })
             .map_err(|error| error.to_string())
     }
 
@@ -890,16 +897,26 @@ impl StudioDocument {
     ) -> Result<(), String> {
         self.document
             .sync_scene(scene, points)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.refresh_history_bytes();
+        Ok(())
     }
 
     fn history_bytes(&self) -> usize {
-        self.document
+        self.history_bytes_cache
+    }
+
+    fn calculate_history_bytes(document: &Document) -> usize {
+        document
             .history()
             .entries
             .iter()
             .map(|entry| serde_json::to_vec(entry).map_or(0, |bytes| bytes.len()))
             .sum()
+    }
+
+    fn refresh_history_bytes(&mut self) {
+        self.history_bytes_cache = Self::calculate_history_bytes(&self.document);
     }
 }
 
@@ -1105,8 +1122,8 @@ impl Studio {
             .editor(node.0)
             .map(|state| state.selected.clone())
             .unwrap_or_default();
-        if current != ids {
-            let _ = bridge.document.select(node.0, ids);
+        if current != ids && bridge.document.select(node.0, ids).is_ok() {
+            bridge.refresh_history_bytes();
         }
     }
 
@@ -3313,46 +3330,72 @@ impl Studio {
         let (rect, image, lease) = if let Some(mut visible) = self.viewer.visible() {
             if diagnostic {
                 let compact = ui.available_width() < 720.;
+                let scene_label = self.tr("scene.overview");
+                let visible_label = self.tr("scene.visible");
+                let visible_hotkey_label = self.tr("scene.visible_hotkey");
+                let select_label = self.tr("scene.select");
+                let select_hint = self.tr("scene.select_hint");
+                let navigation_label = self.tr("scene.navigation");
+                let navigation_studio = self.tr("scene.navigation_studio");
+                let navigation_diagnostic = self.tr("scene.navigation_diagnostic");
                 ui.horizontal(|ui| {
-                if compact {
-                    ui.toggle_value(&mut self.compact_scene, "Scene");
-                }
-                let clicked = ui.checkbox(&mut visible, if self.input.is_some() { "Visible" } else { "Visible (V)" }).changed();
-                let mut center_alpha = self.preferences.overlays.centers_alpha;
-                if ui
-                    .add(
-                        egui::Slider::new(&mut center_alpha, 20..=100)
-                            .text(pensieve_ui::i18n::text("overlay.opacity", self.preferences.language).unwrap()),
-                    )
-                    .changed()
-                {
-                    self.update_overlays(pensieve_ui::hud::Overlays {
-                        centers_alpha: center_alpha,
-                        ..self.preferences.overlays
-                    });
-                }
-                let toggle = self.input.is_none() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::V));
-                if toggle && !clicked {
-                    visible = !visible;
-                }
-                if (clicked || toggle)
-                    && let Some(id) = self.viewer.preview()
-                    && let Err(e) = self.viewer.set_view_visibility(id, visible)
-                {
-                    self.error = Some(e.to_string());
-                }
-                if self.viewer.all_effectively_hidden()
-                    && ui.button(self.tr("scene.restore_all_visibility")).clicked()
-                {
-                    self.viewer.restore_all_view_visibility();
-                }
-                ui.toggle_value(&mut self.selecting, "Select").on_hover_text("Choose Click, Rectangle, Lasso, Brush, Sphere or Box. Esc or right-click cancels the stroke or world preview.");
-                ui.label("Navigation").on_hover_text(if self.input.is_some() {
-                    "Left drag to orbit, middle drag to pan, scroll to zoom.\nHold right to fly with WASDQE, Shift to speed up, scroll to adjust speed. F to fit, Home to reset."
-                } else {
-                    "Left drag to orbit when Select is off, right or middle drag to pan, scroll to zoom.\nWASD to fly, F to fit, Home to reset, Esc to stop."
+                    if compact {
+                        ui.toggle_value(&mut self.compact_scene, scene_label);
+                    }
+                    let clicked = ui
+                        .checkbox(
+                            &mut visible,
+                            if self.input.is_some() {
+                                visible_label
+                            } else {
+                                visible_hotkey_label
+                            },
+                        )
+                        .changed();
+                    let mut center_alpha = self.preferences.overlays.centers_alpha;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut center_alpha, 20..=100).text(
+                                pensieve_ui::i18n::text(
+                                    "overlay.opacity",
+                                    self.preferences.language,
+                                )
+                                .unwrap(),
+                            ),
+                        )
+                        .changed()
+                    {
+                        self.update_overlays(pensieve_ui::hud::Overlays {
+                            centers_alpha: center_alpha,
+                            ..self.preferences.overlays
+                        });
+                    }
+                    let toggle = self.input.is_none()
+                        && !ui.ctx().egui_wants_keyboard_input()
+                        && ui.input(|i| i.key_pressed(egui::Key::V));
+                    if toggle && !clicked {
+                        visible = !visible;
+                    }
+                    if (clicked || toggle)
+                        && let Some(id) = self.viewer.preview()
+                        && let Err(e) = self.viewer.set_view_visibility(id, visible)
+                    {
+                        self.error = Some(e.to_string());
+                    }
+                    if self.viewer.all_effectively_hidden()
+                        && ui.button(self.tr("scene.restore_all_visibility")).clicked()
+                    {
+                        self.viewer.restore_all_view_visibility();
+                    }
+                    ui.toggle_value(&mut self.selecting, select_label)
+                        .on_hover_text(select_hint);
+                    ui.label(navigation_label)
+                        .on_hover_text(if self.input.is_some() {
+                            navigation_studio
+                        } else {
+                            navigation_diagnostic
+                        });
                 });
-            });
                 // Standalone inspector embedders have no command dispatcher.
                 // Use their native binding with the same grid preference.
                 if self.input.is_none()
@@ -3443,6 +3486,27 @@ impl Studio {
                 self.viewport_rect = None;
                 self.hud.clear();
                 return;
+            }
+            if !diagnostic {
+                let language = self.preferences.language;
+                let mut center_alpha = self.preferences.overlays.centers_alpha;
+                let changed =
+                    egui::Area::new(egui::Id::new("studio.center-opacity"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(rect.left_top() + egui::vec2(12., 12.))
+                        .show(ui.ctx(), |ui| {
+                            ui.add(egui::Slider::new(&mut center_alpha, 20..=100).text(
+                                pensieve_ui::i18n::text("overlay.opacity", language).unwrap(),
+                            ))
+                            .changed()
+                        })
+                        .inner;
+                if changed {
+                    self.update_overlays(pensieve_ui::hud::Overlays {
+                        centers_alpha: center_alpha,
+                        ..self.preferences.overlays
+                    });
+                }
             }
             let nodes = self
                 .viewer
@@ -3554,8 +3618,14 @@ impl Studio {
                 self.hud.clear();
                 request
             };
+            let request = self
+                .selections
+                .iter()
+                .fold(request, |request, (node, selection)| {
+                    request.with_selected_ids(*node, selection.selected_ids(*node))
+                });
             let request = request.with_center_overlay(
-                self.preferences.overlays.centers && editing.is_none(),
+                self.preferences.overlays.centers,
                 self.preferences.overlays.centers_opacity(),
             );
             let presented_instances = request

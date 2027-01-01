@@ -288,6 +288,7 @@ impl Studio {
                 (history.branch, history.cursor)
             })
             .ok_or("Studio document is unavailable")?;
+        let old_evaluated = self.evaluated_instances.clone();
         let result = self
             .editor_document
             .as_mut()
@@ -296,6 +297,7 @@ impl Studio {
             .checkout(branch, cursor)
             .map_err(str::to_owned);
         result?;
+        self.restore_document_selections();
         self.evaluated_instances.clear();
         let nodes = self
             .viewer
@@ -313,22 +315,26 @@ impl Studio {
         if let Err(error) = self.refresh_evaluated_instances(nodes) {
             if let Some(document) = &mut self.editor_document {
                 let _ = document.document.checkout(old_branch, old_cursor);
+                document.refresh_history_bytes();
             }
-            self.evaluated_instances.clear();
+            self.evaluated_instances = old_evaluated;
             self.restore_document_selections();
             return Err(error);
         }
         self.restore_document_selections();
+        if let Some(document) = &mut self.editor_document {
+            document.refresh_history_bytes();
+        }
         Ok(())
     }
 
     fn hide_selected_points_in_edit(&mut self) {
         let Some(node) = self.targets.active().or(self.viewer.preview()) else {
-            self.notice = Some("Select an instance before editing".into());
+            self.notice = Some(self.tr("scene.select_instance_before_edit").into());
             return;
         };
         if self.viewer.target(node).is_err() {
-            self.notice = Some("Select an instance before editing".into());
+            self.notice = Some(self.tr("scene.select_instance_before_edit").into());
             return;
         }
         if self.editor_document.is_none() {
@@ -355,7 +361,7 @@ impl Studio {
             })
             .unwrap_or_default();
         if selected.is_empty() {
-            self.notice = Some("Select points before hiding them".into());
+            self.notice = Some(self.tr("scene.select_points_before_hide").into());
             return;
         }
         let result = {
@@ -363,7 +369,7 @@ impl Studio {
                 return;
             };
             let Ok(target) = document.document.target(node.0) else {
-                self.notice = Some("Selected instance is unavailable".into());
+                self.notice = Some(self.tr("scene.selected_instance_unavailable").into());
                 return;
             };
             let max_id = document
@@ -373,7 +379,7 @@ impl Studio {
                 .ok()
                 .and_then(|state| state.modifiers.nodes().iter().map(|node| node.id.0).max());
             let Some(next_id) = max_id.map_or(Some(1), |id| id.checked_add(1)) else {
-                self.error = Some("modifier id exhausted".into());
+                self.error = Some(self.tr("scene.modifier_id_exhausted").into());
                 return;
             };
             let mut node = ModifierNode::new(ModifierId(next_id), Modifier::Hide);
@@ -387,6 +393,9 @@ impl Studio {
         if let Err(error) = result {
             self.error = Some(error.to_string());
             return;
+        }
+        if let Some(document) = &mut self.editor_document {
+            document.refresh_history_bytes();
         }
         if let Err(error) = self.refresh_evaluated_instances([node]) {
             self.error = Some(error);
@@ -672,6 +681,23 @@ impl Studio {
             };
             match changed {
                 Ok(true) => {
+                    if let Some(document) = &mut self.editor_document {
+                        document.refresh_history_bytes();
+                    }
+                    let nodes = self
+                        .viewer
+                        .rows()
+                        .into_iter()
+                        .filter_map(|row| {
+                            (row.effective
+                                && matches!(
+                                    row.node.kind,
+                                    pensieve_application::viewer::NodeKind::Instance(_)
+                                ))
+                            .then_some(row.id)
+                        })
+                        .collect::<Vec<_>>();
+                    let _ = self.refresh_evaluated_instances(nodes);
                     self.restore_document_selections();
                     return;
                 }
@@ -1699,8 +1725,7 @@ impl Studio {
                 TextEdit::singleline(&mut self.shell.pending_filter)
                     .id(egui::Id::new("studio.filter"))
                     .hint_text(
-                        pensieve_ui::i18n::text("dock.search_placeholder", language)
-                            .unwrap_or("Search"),
+                        pensieve_ui::i18n::text("dock.search_placeholder", language).unwrap(),
                     ),
             );
             if response.changed() {
@@ -1720,10 +1745,7 @@ impl Studio {
                         vec2(clear_width, theme::CONTROL_HEIGHT),
                         Button::new("×").sense(Sense::click()),
                     )
-                    .on_hover_text(
-                        pensieve_ui::i18n::text("dock.clear_search", language)
-                            .unwrap_or("Clear search"),
-                    )
+                    .on_hover_text(pensieve_ui::i18n::text("dock.clear_search", language).unwrap())
                     .clicked()
             {
                 self.shell.clear_filter();
@@ -1897,39 +1919,45 @@ impl Studio {
                                 }
                             });
                         }
-                        let records = history_snapshot
-                            .entries
-                            .iter()
-                            .enumerate()
-                            .filter(|(index, _)| {
-                                history_snapshot
-                                    .path(history_snapshot.tips[branch])
-                                    .contains(&(index + 1))
-                            })
-                            .map(|(index, entry)| {
-                                (
-                                    index + 1,
-                                    serde_json::to_vec(entry).map_or(0, |bytes| bytes.len()),
-                                )
-                            })
-                            .collect::<Vec<_>>();
+                        let tip = history_snapshot
+                            .tips
+                            .get(branch)
+                            .copied()
+                            .unwrap_or_default();
+                        let path = history_snapshot.path(tip);
+                        let mut records = vec![(0, 0)];
+                        records.extend(
+                            history_snapshot
+                                .entries
+                                .iter()
+                                .enumerate()
+                                .filter(|(index, _)| path.contains(&(index + 1)))
+                                .map(|(index, entry)| {
+                                    (
+                                        index + 1,
+                                        serde_json::to_vec(entry).map_or(0, |bytes| bytes.len()),
+                                    )
+                                }),
+                        );
                         ui.label(self.tr("dock.document_history"));
                         for (version, payload_bytes) in records {
                             let selected = cursor == version;
+                            let label = if version == 0 {
+                                self.tr("edit.history_initial").to_owned()
+                            } else {
+                                i18n::format(
+                                    "dock.history_record",
+                                    language,
+                                    &[
+                                        ("version", &version.to_string()),
+                                        ("bytes", &payload_bytes.to_string()),
+                                    ],
+                                )
+                                .unwrap()
+                            };
                             let response = ui.add_enabled(
                                 !self.scene_read_only(),
-                                Button::selectable(
-                                    selected,
-                                    i18n::format(
-                                        "dock.history_record",
-                                        language,
-                                        &[
-                                            ("version", &version.to_string()),
-                                            ("bytes", &payload_bytes.to_string()),
-                                        ],
-                                    )
-                                    .unwrap(),
-                                ),
+                                Button::selectable(selected, label),
                             );
                             if response.clicked()
                                 && !self.scene_read_only()
@@ -1957,8 +1985,7 @@ impl Studio {
                     {
                         for candidate in &report.candidates {
                             let name = candidate.name.as_deref().unwrap_or_else(|| {
-                                pensieve_ui::i18n::text("dock.history", language)
-                                    .unwrap_or("History")
+                                pensieve_ui::i18n::text("dock.history", language).unwrap()
                             });
                             if visible_filter.trim().is_empty()
                                 || pensieve_ui::search::matches(&visible_filter, name)
@@ -1980,7 +2007,7 @@ impl Studio {
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     pensieve_ui::i18n::text("dock.history_empty", language)
-                                        .unwrap_or("No history yet"),
+                                        .unwrap(),
                                 );
                             });
                         } else {
@@ -1989,19 +2016,13 @@ impl Studio {
                         }
                     }
                     if ui
-                        .button(
-                            pensieve_ui::i18n::text("dock.project_history", language)
-                                .unwrap_or("Project history"),
-                        )
+                        .button(pensieve_ui::i18n::text("dock.project_history", language).unwrap())
                         .clicked()
                     {
                         self.project = Some(Default::default());
                     }
                     if ui
-                        .button(
-                            pensieve_ui::i18n::text("dock.edit_run", language)
-                                .unwrap_or(self.tr("dock.edit_run")),
-                        )
+                        .button(pensieve_ui::i18n::text("dock.edit_run", language).unwrap())
                         .clicked()
                     {
                         self.open_editor();
@@ -2011,16 +2032,13 @@ impl Studio {
     }
 
     fn search_empty(&mut self, ui: &mut Ui, language: pensieve_ui::i18n::Language, query: &str) {
-        let text = pensieve_ui::i18n::format("dock.search_empty", language, &[("query", query)])
-            .unwrap_or_else(|| format!("No results for “{query}”"));
+        let text =
+            pensieve_ui::i18n::format("dock.search_empty", language, &[("query", query)]).unwrap();
         ui.add_space(24.);
         ui.vertical_centered(|ui| {
             ui.add(Label::new(text));
             if ui
-                .button(
-                    pensieve_ui::i18n::text("dock.clear_search", language)
-                        .unwrap_or("Clear search"),
-                )
+                .button(pensieve_ui::i18n::text("dock.clear_search", language).unwrap())
                 .clicked()
             {
                 self.shell.clear_filter();

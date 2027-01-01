@@ -2,9 +2,13 @@ use crate::{Navigation, ProjectionMode};
 use glam::DVec3;
 use pensieve_scene::{
     AssetId, EvaluatedScene, InstanceState, NodeKind, PointVersion, Project, SceneNodeId,
+    StablePointId,
     camera::{Camera, CameraError},
 };
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// A visible node and the exact modifier publication used for this frame.
 #[derive(Clone, Debug)]
@@ -46,6 +50,7 @@ pub struct ModelRequest {
     box_guide: Option<pensieve_gpu::BoxSelectQuery>,
     center_overlay: bool,
     center_opacity: f32,
+    selected_ids: Arc<BTreeMap<SceneNodeId, BTreeSet<StablePointId>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -94,6 +99,7 @@ impl PartialEq for ModelRequest {
             && self.crop_overlay == other.crop_overlay
             && self.center_overlay == other.center_overlay
             && self.center_opacity == other.center_opacity
+            && self.selected_ids == other.selected_ids
             && self.navigation == other.navigation
             && self.projection == other.projection
             && self.camera == other.camera
@@ -133,6 +139,7 @@ impl ModelRequest {
             box_guide: None,
             center_overlay: false,
             center_opacity: 1.0,
+            selected_ids: Arc::default(),
         })
     }
 
@@ -184,6 +191,7 @@ impl ModelRequest {
             box_guide: None,
             center_overlay: false,
             center_opacity: 1.0,
+            selected_ids: Arc::default(),
         })
     }
 
@@ -296,6 +304,7 @@ impl ModelRequest {
             box_guide: None,
             center_overlay: false,
             center_opacity: 1.0,
+            selected_ids: Arc::default(),
         }
     }
     /// Keep the physical extent when an ancestor gates this preview.
@@ -316,6 +325,7 @@ impl ModelRequest {
             box_guide: None,
             center_overlay: false,
             center_opacity: 1.0,
+            selected_ids: Arc::default(),
         }
     }
 
@@ -351,6 +361,13 @@ impl ModelRequest {
 
     pub fn instance(&self) -> (Option<SceneNodeId>, InstanceState) {
         (self.node, self.state)
+    }
+
+    /// Associate a single-asset request with its authored scene node so
+    /// selection overlays can use the exact stable-ID namespace.
+    pub fn with_instance_node(mut self, node: SceneNodeId) -> Self {
+        self.node = Some(node);
+        self
     }
 
     /// Legacy screen picks use asset coordinates. Only a world tool opts
@@ -458,6 +475,15 @@ impl ModelRequest {
 
     pub fn center_opacity(&self) -> f32 {
         self.center_opacity
+    }
+
+    pub fn with_selected_ids(mut self, node: SceneNodeId, ids: BTreeSet<StablePointId>) -> Self {
+        Arc::make_mut(&mut self.selected_ids).insert(node, ids);
+        self
+    }
+
+    pub fn selected_ids(&self, node: SceneNodeId) -> Option<&BTreeSet<StablePointId>> {
+        self.selected_ids.get(&node)
     }
 
     pub fn navigation(&self) -> Navigation {

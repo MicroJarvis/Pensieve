@@ -102,7 +102,11 @@ impl Default for Overlays {
 
 impl Overlays {
     pub fn centers_opacity(self) -> f32 {
-        f32::from(self.centers_alpha.clamp(20, 100)) / 100.
+        if self.centers_alpha == 0 {
+            0.
+        } else {
+            f32::from(self.centers_alpha.clamp(20, 100)) / 100.
+        }
     }
 }
 
@@ -1124,6 +1128,34 @@ mod tests {
         assert_eq!(
             i18n::text("overlay.centers", Language::Zh),
             Some("点中心模式")
+        );
+    }
+
+    #[test]
+    fn center_opacity_preserves_explicit_hidden_zero() {
+        assert_eq!(
+            Overlays {
+                centers_alpha: 0,
+                ..Default::default()
+            }
+            .centers_opacity(),
+            0.
+        );
+        assert_eq!(
+            Overlays {
+                centers_alpha: 10,
+                ..Default::default()
+            }
+            .centers_opacity(),
+            0.2
+        );
+        assert_eq!(
+            Overlays {
+                centers_alpha: 100,
+                ..Default::default()
+            }
+            .centers_opacity(),
+            1.
         );
     }
 }

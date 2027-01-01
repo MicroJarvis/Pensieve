@@ -84,6 +84,12 @@ impl Connection {
             Err(mpsc::TryRecvError::Disconnected) => Err("editor worker stopped".into()),
         }
     }
+
+    fn stopped(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished())
+    }
 }
 
 pub struct Desktop {
@@ -99,6 +105,32 @@ pub struct Desktop {
     language: Language,
 }
 impl Desktop {
+    fn apply_response(&mut self, state: Value, centers: Vec<Center>) {
+        self.state = state;
+        self.centers = centers;
+        self.failed = false;
+        self.message = if let Some(record) = self.state.pointer("/branch/record") {
+            pensieve_ui::i18n::format(
+                "editor.started_run",
+                self.language,
+                &[
+                    ("run", &record["run"].to_string()),
+                    ("points", &record["points"].to_string()),
+                ],
+            )
+            .unwrap_or_default()
+        } else if let Some(meta) = self.state.get("delivery") {
+            pensieve_ui::i18n::format(
+                "editor.published",
+                self.language,
+                &[("format", &meta["format"].to_string())],
+            )
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
+    }
+
     /// Start the Studio editor without asking the interaction thread to wait
     /// for the first GPU-backed state. The initial state arrives through the
     /// same poll path as every later command.
@@ -177,23 +209,12 @@ impl Desktop {
         let epoch = self.state["epoch"].as_u64().unwrap_or_default();
         match self.connection.submit(action, epoch) {
             Ok((state, centers)) => {
-                self.state = state;
-                self.centers = centers;
-                self.message = if let Some(record) = self.state.pointer("/branch/record") {
-                    format!(
-                        "Started Run {} with {} points. Source sealed.",
-                        record["run"], record["points"]
-                    )
-                } else if let Some(meta) = self.state.get("delivery") {
-                    format!("Published {}", meta["format"])
-                } else {
-                    String::new()
-                };
+                self.apply_response(state, centers);
                 Ok(())
             }
             Err(e) => {
                 self.message = e.clone();
-                self.failed = true;
+                self.failed = self.connection.stopped();
                 Err(e)
             }
         }
@@ -218,29 +239,35 @@ impl Desktop {
         self.pending_since = None;
         match reply {
             Ok((state, centers)) => {
-                self.state = state;
-                self.centers = centers;
-                self.message = if let Some(record) = self.state.pointer("/branch/record") {
-                    format!(
-                        "Started Run {} with {} points. Source sealed.",
-                        record["run"], record["points"]
-                    )
-                } else if let Some(meta) = self.state.get("delivery") {
-                    format!("Published {}", meta["format"])
-                } else {
-                    String::new()
-                };
+                self.apply_response(state, centers);
                 Ok(false)
             }
             Err(error) => {
                 self.message = error.clone();
-                self.failed = true;
+                self.failed = self.connection.stopped();
                 Err(error)
             }
         }
     }
     /// Synchronous facade retained for headless egui and replay fixtures.
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        if !self.state_ready() {
+            let key = if self.failed {
+                "editor.failed"
+            } else {
+                "editor.not_ready"
+            };
+            let message = if self.failed {
+                pensieve_ui::i18n::format(key, self.language, &[("error", self.message.as_str())])
+                    .unwrap()
+            } else {
+                pensieve_ui::i18n::text(key, self.language)
+                    .unwrap()
+                    .to_owned()
+            };
+            ui.heading(message);
+            return;
+        }
         if !self.commands.is_empty()
             && ui
                 .button(pensieve_ui::i18n::text("editor.replay", self.language).unwrap())
@@ -268,6 +295,7 @@ impl Desktop {
         let busy = self.poll().unwrap_or_else(|error| {
             self.replay_queue.clear();
             self.message = error;
+            self.failed = true;
             false
         });
         if busy {
@@ -318,6 +346,7 @@ impl Desktop {
             if let Err(error) = self.begin(action) {
                 self.replay_queue.clear();
                 self.message = error;
+                self.failed = self.connection.stopped();
             }
             ui.ctx().request_repaint();
             return;
@@ -328,6 +357,7 @@ impl Desktop {
         if let Some(action) = self.panel.show(ui, &self.state, &self.centers) {
             if let Err(error) = self.begin(action) {
                 self.message = error;
+                self.failed = self.connection.stopped();
             }
             ui.ctx().request_repaint();
         }

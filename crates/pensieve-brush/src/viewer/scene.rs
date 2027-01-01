@@ -68,6 +68,7 @@ impl BrushViewer {
             projection.centers,
             &request.guide_lines(projection.camera),
             request.projection() == ProjectionMode::Orthographic,
+            Some(&self.center_pipelines),
         )
     }
 
@@ -277,6 +278,7 @@ impl BrushViewer {
                 .then(|| {
                     upload_centers(
                         gpu,
+                        request,
                         &batches,
                         &order,
                         camera,
@@ -312,6 +314,7 @@ impl BrushViewer {
             .then(|| {
                 upload_centers(
                     gpu,
+                    request,
                     &batches,
                     &order,
                     camera,
@@ -615,6 +618,7 @@ pub(super) fn upload_projection(gpu: &Gpu, packed: &[f32]) -> Result<Managed<Buf
 
 fn upload_centers(
     gpu: &Gpu,
+    request: &ModelRequest,
     batches: &[Batch<'_>],
     order: &[(Identity, usize, usize)],
     camera: Camera,
@@ -622,7 +626,7 @@ fn upload_centers(
     opacity_scale: f32,
 ) -> Result<Managed<Buffer>, Failure> {
     let mut packed = Vec::with_capacity(order.len() * 4);
-    for &(_, source, index) in order {
+    for &(identity, source, index) in order {
         let batch = &batches[source];
         let row = batch.rows[index] as usize;
         let transform = batch.world.transforms().as_chunks::<10>().0[row];
@@ -642,7 +646,15 @@ fn upload_centers(
             }
             Err(_) => ([2.; 2], 0.),
         };
-        packed.extend_from_slice(&[position[0], position[1], opacity, 0.]);
+        let selected = request
+            .selected_ids(identity.instance)
+            .is_some_and(|ids| ids.contains(&identity.stable_id));
+        packed.extend_from_slice(&[
+            position[0],
+            position[1],
+            opacity,
+            if selected { 1. } else { 0. },
+        ]);
     }
     upload_projection(gpu, &packed)
 }
