@@ -1840,17 +1840,21 @@ impl Studio {
                     super::SavePhase::Committing => "project.save_committing",
                     super::SavePhase::Published => "project.save_published",
                 };
-                ui.label(
-                    i18n::format(
-                        key,
-                        self.preferences.language,
-                        &[
-                            ("completed", &progress.completed_units.to_string()),
-                            ("total", &progress.total_units.to_string()),
-                        ],
-                    )
-                    .unwrap(),
-                );
+                let label =
+                    if progress.phase == super::SavePhase::Staging && progress.total_units == 0 {
+                        self.tr("project.save_staging_indeterminate").to_owned()
+                    } else {
+                        i18n::format(
+                            key,
+                            self.preferences.language,
+                            &[
+                                ("completed", &progress.completed_units.to_string()),
+                                ("total", &progress.total_units.to_string()),
+                            ],
+                        )
+                        .unwrap()
+                    };
+                ui.label(label);
             }
             if self.document.saving.is_some() && ui.button(self.tr("project.cancel_save")).clicked()
             {

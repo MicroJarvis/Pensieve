@@ -16,6 +16,7 @@ use pensieve_gpu::Gpu;
 use pensieve_gpu::Source;
 use pensieve_project::{Project, Workflow};
 use pensieve_scene::{AssetId, AssetPoints};
+use pensieve_studio::dialogs::Outcome;
 use std::{
     path::Path,
     sync::Arc,
@@ -136,6 +137,24 @@ fn phase2_p1_p2_p3_real_metal_frames() {
 
     let mut h = Harness::new();
 
+    // Exercise the real async picker boundary in the headless harness. The
+    // selected filters are the same ones passed to rfd in production.
+    h.studio.test_set_picker(Outcome::Cancelled);
+    h.studio.begin_project_picker(true, &h.frame, &h.context);
+    assert_eq!(
+        h.studio
+            .test_picker_extensions()
+            .map(|extensions| extensions.iter().map(String::as_str).collect::<Vec<_>>()),
+        Some(vec!["pensieve", "json"])
+    );
+    h.studio.begin_project_picker(false, &h.frame, &h.context);
+    assert_eq!(
+        h.studio
+            .test_picker_extensions()
+            .map(|extensions| extensions.iter().map(String::as_str).collect::<Vec<_>>()),
+        Some(vec!["pensieve"])
+    );
+
     // P-1 four routing cases. Empty v2 stays a valid empty shell, existing v2
     // restores the scene and asset, a corrupt project is rejected, and the
     // current scene remains mounted after that failure.
@@ -179,11 +198,27 @@ fn phase2_p1_p2_p3_real_metal_frames() {
         h.studio.test_project_status(),
         pensieve_ui::chrome::ProjectStatus::Dirty
     );
+    if let Some((phase, completed, total)) = h.studio.test_project_progress()
+        && phase == "staging"
+    {
+        assert!(total != 0 || completed == 0);
+    }
     assert!(Project::open_read_only(&save_as).is_ok());
     assert!(h.studio.test_begin_project_save(None));
+    let before_cancel = std::fs::read(save_as.join("project.json")).unwrap();
     h.studio.test_cancel_project_save();
     h.settle_save();
-    assert!(h.studio.test_project_failure().is_some());
+    assert_eq!(
+        h.studio.test_project_failure(),
+        Some("project.save_cancelled")
+    );
+    assert_eq!(
+        before_cancel,
+        std::fs::read(save_as.join("project.json")).unwrap()
+    );
+    assert!(h.studio.test_begin_project_save(Some(save_as.clone())));
+    h.settle_save();
+    assert!(Project::open_read_only(&save_as).is_ok());
     println!("P2 single-writer/second-edit/cancel/staging passed");
 
     // P-3 Save As is an independent openable copy. The frame path above also

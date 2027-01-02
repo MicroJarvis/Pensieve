@@ -383,9 +383,26 @@ impl Mounted {
                 lease.metadata().format_version,
             ));
         }
+        let assembled = workspace
+            .as_ref()
+            .map(|workspace| {
+                workspace
+                    .document
+                    .live()
+                    .scene()
+                    .versions()
+                    .collect::<std::collections::BTreeSet<_>>()
+            })
+            .unwrap_or_default();
         let external = !lease.dataset_ids()?.is_empty()
             || !lease.run_ids()?.is_empty()
-            || !lease.gaussian_versions()?.is_empty();
+            || workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.workflow.dataset.is_some())
+            || lease
+                .gaussian_versions()?
+                .into_iter()
+                .any(|version| !assembled.contains(&version));
         Ok(Self {
             path,
             metadata: lease.metadata().clone(),
@@ -548,24 +565,7 @@ impl FrozenScene {
             return Err(error);
         }
         if path.exists() {
-            let backup = parent.join(format!(
-                ".pensieve-save-as-old-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            ));
-            if let Err(error) = std::fs::rename(path, &backup) {
-                let _ = std::fs::remove_dir_all(&temporary);
-                return Err(error.into());
-            }
-            if let Err(error) = std::fs::rename(&temporary, path) {
-                let _ = std::fs::rename(&backup, path);
-                let _ = std::fs::remove_dir_all(&temporary);
-                return Err(error.into());
-            }
-            let _ = std::fs::remove_dir_all(backup);
+            Project::replace_staged(&temporary, path)?;
         } else if let Err(error) = std::fs::rename(&temporary, path) {
             let _ = std::fs::remove_dir_all(&temporary);
             return Err(error.into());
@@ -662,8 +662,17 @@ impl FrozenScene {
                 65_536,
             )?;
         }
+        let initial = SaveProgress {
+            phase: SavePhase::Staging,
+            completed_units: 0,
+            total_units: 0,
+        };
+        if !report(initial) {
+            writer.cancel();
+            return Err(ProjectError::Invalid("save cancelled"));
+        }
         let worker_cancel = cancel.clone();
-        writer.start(32, move |progress| {
+        if let Err(error) = writer.start(32, move |progress| {
             let completed_units = progress.completed_units;
             let reported = report(SaveProgress {
                 phase: SavePhase::Staging,
@@ -671,7 +680,10 @@ impl FrozenScene {
                 total_units: 0,
             });
             reported && !worker_cancel.load(Ordering::Acquire)
-        })?;
+        }) {
+            writer.cancel();
+            return Err(error);
+        }
         if cancel.load(Ordering::Acquire) {
             writer.cancel();
             return Err(ProjectError::Invalid("save cancelled"));
@@ -1487,6 +1499,9 @@ impl Studio {
                         .filter(|p| p.metadata().project_id == m.metadata.project_id)
                         .map(Arc::new);
                     m.reader = m.lease.is_none();
+                    if let Some(lease) = &m.lease {
+                        m.metadata = lease.metadata().clone();
+                    }
                 }
                 let failure = match &error {
                     Ok(Err(ProjectError::Invalid("project tools required"))) => {

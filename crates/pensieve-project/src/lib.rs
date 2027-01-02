@@ -208,6 +208,30 @@ impl Project {
         Self::publish_new(root, stage, source.metadata)
     }
 
+    /// Atomically exchange a fully written sibling with an existing project.
+    /// The old tree remains at `staged` until the parent directory is durable,
+    /// so a failed directory sync leaves recovery data available.
+    pub fn replace_staged(staged: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
+        let staged = storage::root(staged.as_ref())?;
+        let destination = storage::root(destination.as_ref())?;
+        if staged.parent() != destination.parent() {
+            return Err(ProjectError::Overlap);
+        }
+        let existing = match destination.symlink_metadata() {
+            Ok(_) => Some(Self::open(&*destination)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        staged.verify_ancestors()?;
+        destination.verify_ancestors()?;
+        storage::publish(&staged, &destination, existing.is_some())?;
+        storage::sync_parent(&destination)?;
+        if existing.is_some() {
+            fs::remove_dir_all(&*staged)?;
+        }
+        Ok(())
+    }
+
     /// Upgrade v1 once. Returns the retained sibling backup, or None for v2.
     pub fn migrate(&mut self) -> Result<Option<PathBuf>> {
         self.revalidate()?;

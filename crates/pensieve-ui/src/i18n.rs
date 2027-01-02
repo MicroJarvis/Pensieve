@@ -239,6 +239,7 @@ entries![
         "暂存中 {completed}/{total}",
         "Staging {completed}/{total}"
     ),
+    ("project.save_staging_indeterminate", "暂存中", "Staging"),
     (
         "project.save_committing",
         "提交中 {completed}/{total}",
