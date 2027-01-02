@@ -90,7 +90,10 @@ fn empty_stale_cancel_invalid_failure_retry_and_race() {
                 &p,
                 &stack,
                 &scene,
-                Format::Bake { asset: SOURCE.0 },
+                Format::Bake {
+                    asset: SOURCE.0,
+                    mode: pensieve_editor::delivery::BakeMode::CompactLogicalDeleted
+                },
                 &root,
                 &token
             )

@@ -209,17 +209,42 @@ fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
     assert_eq!(cursor, 1);
 
     let output = tempfile::tempdir().unwrap();
-    let destination = output.path().join("bake");
-    let meta = pensieve_application::delivery::deliver(
+    let preserve_destination = output.path().join("bake-preserve");
+    let compact_destination = output.path().join("bake-compact");
+    let preserve_meta = pensieve_application::delivery::deliver(
         &replay_source(),
         &replay,
         &replayed,
-        pensieve_application::delivery::Format::Bake { asset: 999 },
-        &destination,
+        pensieve_application::delivery::Format::Bake {
+            asset: 999,
+            mode: pensieve_application::delivery::BakeMode::PreserveMask,
+        },
+        &preserve_destination,
         &Default::default(),
     )
     .unwrap();
-    assert_eq!(meta.source_stable_ids.len(), 2);
+    let compact_meta = pensieve_application::delivery::deliver(
+        &replay_source(),
+        &replay,
+        &replayed,
+        pensieve_application::delivery::Format::Bake {
+            asset: 1000,
+            mode: pensieve_application::delivery::BakeMode::CompactLogicalDeleted,
+        },
+        &compact_destination,
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(preserve_meta.source_stable_ids.len(), 4);
+    assert_eq!(compact_meta.source_stable_ids.len(), 2);
+    assert_ne!(
+        std::fs::metadata(preserve_destination.join("gaussians.f32"))
+            .unwrap()
+            .len(),
+        std::fs::metadata(compact_destination.join("gaussians.f32"))
+            .unwrap()
+            .len()
+    );
 }
 
 fn replay_source() -> AssetPoints {
@@ -258,7 +283,7 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             assert!(desktop.native.app.phase2_error().is_none());
         }
         desktop.draw(vec![Event::PointerMoved(eframe::egui::pos2(1250., 800.))]);
-        for _ in 0..4 {
+        for _ in 0..8 {
             desktop.draw(vec![Event::MouseWheel {
                 unit: eframe::egui::MouseWheelUnit::Point,
                 delta: eframe::egui::vec2(0., -640.),
@@ -281,9 +306,16 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             .find(|(label, _)| label == "Opacity adjustment")
             .map(|(_, position)| *position)
             .unwrap();
+        let noise_add = desktop
+            .labels
+            .iter()
+            .rev()
+            .find(|(label, _)| label == "Noise removal")
+            .map(|(_, position)| *position)
+            .unwrap();
         select_all(desktop);
         let mut add_events = vec![Event::PointerMoved(color_add)];
-        for position in [color_add, opacity_add] {
+        for position in [color_add, opacity_add, noise_add] {
             add_events.extend([
                 Event::PointerMoved(position),
                 Event::PointerButton {
@@ -304,6 +336,11 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
         for _ in 0..3 {
             desktop.draw(vec![]);
         }
+        if desktop.has("Close") && desktop.has("Task failed") {
+            desktop.click(desktop.label("Close"));
+            desktop.draw(vec![]);
+        }
+        assert!(desktop.native.app.phase2_error().is_none());
         use pensieve_ui::i18n::{self, Language};
         for key in [
             "edit.modifier_ev",

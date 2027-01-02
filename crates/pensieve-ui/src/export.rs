@@ -4,7 +4,7 @@ use crate::{
     i18n::{self, Language},
     theme,
 };
-use egui::{Align2, Button, Color32, Frame, Id, RichText, Stroke, TextEdit, TextStyle, Ui, vec2};
+use egui::{Button, Color32, Frame, Id, RichText, Stroke, TextEdit, Ui, vec2};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -203,7 +203,7 @@ pub fn wizard(
     ui.separator();
     let mut errors = Vec::new();
     egui::ScrollArea::vertical()
-        .max_height((ui.ctx().content_rect().height() - 212.).clamp(90., 345.))
+        .max_height((ui.ctx().content_rect().height() - 212.).clamp(90., 330.))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.columns(2, |columns| {
@@ -308,13 +308,8 @@ pub fn wizard(
                         .id(Id::new("export.path"))
                         .desired_width(f32::INFINITY),
                 );
-                if right.button(tr("export.browse")).clicked() {
-                    action = Some(Action::Browse);
-                }
-                right.separator();
                 let check = inspect(draft, sources);
-                errors = check.errors;
-                let estimate = right.strong(
+                right.strong(
                     i18n::format(
                         "export.estimate",
                         language,
@@ -325,16 +320,6 @@ pub fn wizard(
                     )
                     .unwrap(),
                 );
-                let font = TextStyle::Body.resolve(right.style());
-                for (index, reason) in errors.iter().enumerate() {
-                    right.painter().text(
-                        estimate.rect.left_top() - vec2(0., 16. + index as f32 * 14.),
-                        Align2::LEFT_TOP,
-                        tr(reason),
-                        font.clone(),
-                        theme::DANGER,
-                    );
-                }
                 right.label(
                     i18n::format(
                         "export.extension",
@@ -343,6 +328,14 @@ pub fn wizard(
                     )
                     .unwrap(),
                 );
+                errors = check.errors;
+                for reason in &errors {
+                    right.colored_label(theme::DANGER, tr(reason));
+                }
+                if right.button(tr("export.browse")).clicked() {
+                    action = Some(Action::Browse);
+                }
+                right.separator();
             });
         });
     ui.add_space(6.);
@@ -359,6 +352,9 @@ pub fn wizard(
             );
         });
     ui.weak(tr("export.snapshot"));
+    for reason in &errors {
+        ui.colored_label(theme::DANGER, tr(reason));
+    }
     ui.horizontal(|ui| {
         let confirm = ui.add_enabled(
             errors.is_empty(),
@@ -376,26 +372,8 @@ pub fn wizard(
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
-        let confirm_hovered = ui
-            .ctx()
-            .input(|input| input.pointer.hover_pos())
-            .is_some_and(|position| confirm.rect.contains(position));
-        if confirm
-            .on_hover_text(
-                errors
-                    .iter()
-                    .map(|key| tr(key))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-            .clicked()
-        {
+        if confirm.clicked() {
             action = Some(Action::Confirm);
-        }
-        if confirm_hovered {
-            for reason in &errors {
-                ui.colored_label(theme::DANGER, tr(reason));
-            }
         }
         if ui.button(tr("export.cancel")).clicked() {
             action = Some(Action::Cancel);

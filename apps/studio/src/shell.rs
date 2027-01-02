@@ -182,6 +182,7 @@ enum Dialog {
     Open,
     SaveAs,
     ConfirmDeleteAll,
+    Bake,
 }
 
 #[derive(Default)]
@@ -215,6 +216,7 @@ pub(super) struct Shell {
     pub(super) vram_released_bytes: Option<u64>,
     pub(super) rename: Option<(pensieve_application::viewer::SceneNodeId, String)>,
     pending_delete_all: Option<pensieve_ui::commands::PointSet>,
+    bake_mode: pensieve_ui::export::OutputMode,
 }
 
 impl Shell {
@@ -309,6 +311,10 @@ impl Shell {
 
     pub(super) fn covered(&self) -> bool {
         self.jobs.covered() || self.dialog != Dialog::None || self.chrome.layout.overlay.is_some()
+    }
+
+    pub(super) fn dialog_active(&self) -> bool {
+        self.dialog != Dialog::None
     }
 
     pub(super) fn has_active_task(&self) -> bool {
@@ -1279,9 +1285,7 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         if bake_requested {
-            if let Err(error) = self.bake_active_modifier_stack() {
-                self.error = Some(error);
-            }
+            self.shell.dialog = Dialog::Bake;
             ui.ctx().request_repaint();
         }
     }
@@ -1592,10 +1596,6 @@ impl Studio {
     pub(super) fn close_dialog(&mut self) {
         self.shell.dialog = Dialog::None;
         self.shell.pending_delete_all = None;
-    }
-
-    pub(super) fn dialog_open(&self) -> bool {
-        self.shell.dialog != Dialog::None
     }
 
     #[cfg(test)]
@@ -3837,6 +3837,35 @@ impl Studio {
                         }
                     });
                 }
+                Dialog::Bake => {
+                    ui.heading(self.tr("edit.modifier_bake"));
+                    ui.label(self.tr("export.output_mode"));
+                    let preserve = self.tr("export.preserve_mask");
+                    let compact = self.tr("export.compact_deleted");
+                    ui.radio_value(
+                        &mut self.shell.bake_mode,
+                        pensieve_ui::export::OutputMode::PreserveMask,
+                        preserve,
+                    );
+                    ui.radio_value(
+                        &mut self.shell.bake_mode,
+                        pensieve_ui::export::OutputMode::CompactLogicalDeleted,
+                        compact,
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr("edit.modifier_bake")).clicked() {
+                            let mode = self.shell.bake_mode;
+                            self.close_dialog();
+                            if let Err(error) = self.bake_active_modifier_stack_with_mode(mode) {
+                                self.error = Some(error);
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                        if ui.button(self.tr("action.close")).clicked() {
+                            ui.close();
+                        }
+                    });
+                }
                 Dialog::Preferences => {
                     ui.heading(self.tr("menu.preferences"));
                     let mut chosen = None;
@@ -3944,6 +3973,12 @@ impl Studio {
         });
         if response.should_close() && self.shell.dialog == dialog {
             self.close_dialog();
+            ui.ctx().memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
+            ui.ctx().request_discard("studio dialog closed");
         }
     }
 
@@ -3953,6 +3988,13 @@ impl Studio {
         current: &egui_wgpu::RenderState,
         frame: &eframe::Frame,
     ) {
+        let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        if (self.shell.dialog_active() && (self.shell.dialog != Dialog::Export || escape))
+            || self.overwrite.is_some()
+        {
+            self.dialogs(ui, frame);
+            return;
+        }
         let initial = self.preferences.clone();
         self.shell.scene_rect = None;
         let screen = ui.available_rect_before_wrap();

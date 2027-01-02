@@ -152,9 +152,13 @@ impl ColorCorrection {
         let base = if ev <= Self::EV_MIN {
             0.0
         } else {
-            2_f32.powf(ev)
+            2_f32.powf(ev).min(8.0)
         };
-        self.gain = [base * (1. + temperature), base, base * (1. - temperature)];
+        self.gain = [
+            (base * (1. + temperature)).min(8.0),
+            base.min(8.0),
+            (base * (1. - temperature)).min(8.0),
+        ];
         self.validate()?;
         Ok(self)
     }

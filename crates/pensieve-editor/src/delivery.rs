@@ -1,6 +1,6 @@
 //! Bake to New Asset or export the concrete instance currently being edited.
 pub use pensieve_application::delivery::{
-    Cancellation, Error, Format, Provenance, deliver, reopen,
+    BakeMode, Cancellation, Error, Format, Provenance, deliver, reopen,
 };
 use pensieve_application::picking::LockedInstance;
 use pensieve_gpu::Gpu;
@@ -16,7 +16,7 @@ pub fn deliver_locked(
     cancel: &Cancellation,
 ) -> Result<Provenance, Error> {
     instance.validate_publication(gpu)?;
-    if let Format::Bake { asset } = format
+    if let Format::Bake { asset, .. } = format
         && gpu
             .asset_store()
             .get(pensieve_scene::AssetId(asset))

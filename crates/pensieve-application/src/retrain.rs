@@ -758,6 +758,7 @@ impl<'a> RunEdit<'a> {
             &scene,
             Format::Bake {
                 asset: dest.asset.0,
+                mode: pensieve_io::delivery::BakeMode::CompactLogicalDeleted,
             },
             &bake,
             cancel,

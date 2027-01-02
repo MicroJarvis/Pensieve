@@ -89,9 +89,12 @@ impl Studio {
             let instance = InstanceRef {
                 node: row.id,
                 version: record.version,
-                points: if row.effective { points } else { 0 },
+                points,
                 sh_count: params.sh_count(),
             };
+            if !row.effective {
+                continue;
+            }
             let include = |stats: &mut Stats| {
                 stats.points = stats.points.saturating_add(instance.points);
                 stats.sh_count = stats.sh_count.max(instance.sh_count);
@@ -102,13 +105,9 @@ impl Studio {
                 modes.scene.preserve.points.saturating_add(preserve_points);
             modes.scene.preserve.sh_count = modes.scene.preserve.sh_count.max(instance.sh_count);
             info.scene.push(instance);
-            if row.effective {
-                include(&mut info.sources.scene);
-            }
+            include(&mut info.sources.scene);
             if current == Some(row.id) {
-                if row.effective {
-                    include(&mut info.sources.current);
-                }
+                include(&mut info.sources.current);
                 modes.current.compact.points =
                     modes.current.compact.points.saturating_add(instance.points);
                 modes.current.compact.sh_count =
@@ -175,47 +174,45 @@ impl Studio {
                 return;
             }
         };
-        let node = self
-            .viewer
-            .rows()
-            .into_iter()
-            .find(|row| {
-                matches!(row.node.kind, NodeKind::Instance(asset) if self
-                    .viewer
-                    .versions()
-                    .get(&asset)
-                    .is_some_and(|record| record.version == version))
+        let target = self.targets.active().or(self.viewer.preview());
+        let node = target.and_then(|target| {
+            self.viewer.rows().into_iter().find(|row| {
+                row.id == target
+                    && row.effective
+                    && matches!(row.node.kind, NodeKind::Instance(asset) if self
+                        .viewer
+                        .versions()
+                        .get(&asset)
+                        .is_some_and(|record| record.version == version))
             })
-            .map(|row| row.id);
-        if let Some(node) = node
-            && self.refresh_evaluated_instances([node]).is_err()
-        {
+        });
+        let Some(node) = node.map(|row| row.id) else {
+            self.notice = Some(self.tr("export.unavailable").into());
+            return;
+        };
+        if self.refresh_evaluated_instances([node]).is_err() {
             self.notice = Some(self.tr("export.unavailable").into());
             return;
         }
-        let source_result = if node.is_some() {
-            match node.and_then(|node| {
-                self.evaluated_instances
-                    .get(&node)
-                    .filter(|scene| scene.source_version() == version)
-            }) {
-                Some(scene) => Source::evaluated_with_options(
-                    &host,
-                    version,
-                    scene,
-                    matches!(
-                        draft.output_mode,
-                        pensieve_ui::export::OutputMode::PreserveMask
-                    ),
-                    matches!(
-                        draft.output_mode,
-                        pensieve_ui::export::OutputMode::CompactLogicalDeleted
-                    ),
+        let source_result = match self
+            .evaluated_instances
+            .get(&node)
+            .filter(|scene| scene.source_version() == version)
+        {
+            Some(scene) => Source::evaluated_with_options(
+                &host,
+                version,
+                scene,
+                matches!(
+                    draft.output_mode,
+                    pensieve_ui::export::OutputMode::PreserveMask
                 ),
-                None => Err(Failure::TargetChanged),
-            }
-        } else {
-            Source::published(&host, version)
+                matches!(
+                    draft.output_mode,
+                    pensieve_ui::export::OutputMode::CompactLogicalDeleted
+                ),
+            ),
+            None => Err(Failure::TargetChanged),
         };
         let source = match source_result {
             Ok(source) => source,

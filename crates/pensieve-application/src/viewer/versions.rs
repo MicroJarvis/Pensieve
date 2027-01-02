@@ -439,7 +439,24 @@ impl Viewer {
         brush: &BrushViewer,
         target: Target,
         id: AssetId,
+        stack: ModifierEvaluator,
+    ) -> Result<PointVersion, Error> {
+        self.bake_with_mode(
+            brush,
+            target,
+            id,
+            stack,
+            delivery::BakeMode::CompactLogicalDeleted,
+        )
+    }
+
+    pub fn bake_with_mode(
+        &mut self,
+        brush: &BrushViewer,
+        target: Target,
+        id: AssetId,
         mut stack: ModifierEvaluator,
+        mode: delivery::BakeMode,
     ) -> Result<PointVersion, Error> {
         self.prepare(target, id)?;
         let host = self.resolve(target.expected)?;
@@ -451,7 +468,7 @@ impl Viewer {
             points,
             &stack,
             &evaluated,
-            delivery::Format::Bake { asset: id.0 },
+            delivery::Format::Bake { asset: id.0, mode },
             &path,
             &Default::default(),
         )?;

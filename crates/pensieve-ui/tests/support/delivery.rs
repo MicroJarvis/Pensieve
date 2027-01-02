@@ -13,7 +13,13 @@ use std::{
 
 pub const SOURCE: AssetId = AssetId(158);
 pub const OUTPUTS: [(Format, AssetId); 4] = [
-    (Format::Bake { asset: 901 }, AssetId(901)),
+    (
+        Format::Bake {
+            asset: 901,
+            mode: pensieve_editor::delivery::BakeMode::CompactLogicalDeleted,
+        },
+        AssetId(901),
+    ),
     (Format::Ply, AssetId(902)),
     (Format::SogV2, AssetId(903)),
     (Format::SogV3, AssetId(904)),

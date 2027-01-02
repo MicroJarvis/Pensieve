@@ -2,7 +2,7 @@
 use pensieve_brush::BrushPly;
 pub use pensieve_core::Cancellation;
 use pensieve_engine::PackedGaussians;
-pub use pensieve_io::delivery::{Format, Provenance};
+pub use pensieve_io::delivery::{BakeMode, Format, Provenance};
 use pensieve_io::{
     delivery::{self, METADATA},
     ply,
@@ -114,7 +114,7 @@ pub fn deliver(
 ) -> Result<Provenance, Error> {
     cancel.check()?;
     stack.validate_result(points, scene)?;
-    if matches!(format, Format::Bake { asset } if asset == scene.asset().0) {
+    if matches!(format, Format::Bake { asset, .. } if asset == scene.asset().0) {
         return Err("bake requires a new asset ID".into());
     }
     if root.file_name().is_none() || root.try_exists()? {
@@ -123,7 +123,19 @@ pub fn deliver(
     // Both #135 and #136 emit input row order. SOG sorts codebook values,
     // not points. Use exactly one gather list for the payload and lineage.
     let rows: Vec<_> = (0..scene.ids().len())
-        .filter(|&i| scene.is_visible(i))
+        .filter(|&i| match format {
+            Format::Bake {
+                mode: BakeMode::PreserveMask,
+                ..
+            } => true,
+            Format::Bake {
+                mode: BakeMode::CompactLogicalDeleted,
+                ..
+            }
+            | Format::Ply
+            | Format::SogV2
+            | Format::SogV3 => scene.is_visible(i) && !scene.is_logically_deleted(i),
+        })
         .collect();
     if rows.is_empty() {
         return Err("cannot deliver an empty visibility mask".into());
@@ -209,7 +221,7 @@ pub fn reopen(root: &Path, id: AssetId) -> Result<(AssetPoints, Provenance), Err
         return Err("delivery payload digest mismatch".into());
     }
     let model = match meta.format {
-        Format::Bake { asset } => {
+        Format::Bake { asset, .. } => {
             if asset != id.0 {
                 return Err("wrong baked asset ID".into());
             }

@@ -343,22 +343,43 @@ impl SceneBridge {
         asset: AssetId,
         stack: pensieve_editor::ModifierEvaluator,
     ) -> Result<PointVersion, SceneBridgeError> {
+        self.bake_with_mode(
+            viewer,
+            brush,
+            target,
+            asset,
+            stack,
+            pensieve_application::delivery::BakeMode::CompactLogicalDeleted,
+        )
+    }
+
+    pub fn bake_with_mode(
+        &mut self,
+        viewer: &mut Viewer,
+        brush: &pensieve_brush::BrushViewer,
+        target: Target,
+        asset: AssetId,
+        stack: pensieve_editor::ModifierEvaluator,
+        mode: pensieve_application::delivery::BakeMode,
+    ) -> Result<PointVersion, SceneBridgeError> {
         self.validate_target(viewer, target)?;
         let before = Self::current(viewer)?;
-        let version = viewer.bake(brush, target, asset, stack).map_err(|error| {
-            if let Some(detail) = error.downcast_ref::<pensieve_gpu::AssetError>() {
-                match detail {
-                    pensieve_gpu::AssetError::HostBudget(detail) => {
-                        return SceneBridgeError::Budget("CPU", *detail);
+        let version = viewer
+            .bake_with_mode(brush, target, asset, stack, mode)
+            .map_err(|error| {
+                if let Some(detail) = error.downcast_ref::<pensieve_gpu::AssetError>() {
+                    match detail {
+                        pensieve_gpu::AssetError::HostBudget(detail) => {
+                            return SceneBridgeError::Budget("CPU", *detail);
+                        }
+                        pensieve_gpu::AssetError::Allocation(
+                            pensieve_gpu::AllocationError::Budget(detail),
+                        ) => return SceneBridgeError::Budget("GPU", *detail),
+                        _ => {}
                     }
-                    pensieve_gpu::AssetError::Allocation(
-                        pensieve_gpu::AllocationError::Budget(detail),
-                    ) => return SceneBridgeError::Budget("GPU", *detail),
-                    _ => {}
                 }
-            }
-            SceneBridgeError::Gpu(error.to_string())
-        })?;
+                SceneBridgeError::Gpu(error.to_string())
+            })?;
         let after = Self::current(viewer)?;
         if before == after {
             return Err(SceneBridgeError::NoOp);

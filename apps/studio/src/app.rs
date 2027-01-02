@@ -1322,6 +1322,15 @@ impl Studio {
     }
 
     pub(crate) fn bake_active_modifier_stack(&mut self) -> Result<(), String> {
+        self.bake_active_modifier_stack_with_mode(
+            pensieve_ui::export::OutputMode::CompactLogicalDeleted,
+        )
+    }
+
+    pub(crate) fn bake_active_modifier_stack_with_mode(
+        &mut self,
+        output_mode: pensieve_ui::export::OutputMode,
+    ) -> Result<(), String> {
         if self.scene_read_only() {
             return Err(self.tr("scene.edit_read_only").to_owned());
         }
@@ -1359,24 +1368,34 @@ impl Studio {
             .next
             .checked_add(1)
             .ok_or_else(|| self.tr("scene.modifier_id_exhausted").to_owned())?;
-        let version =
-            match self
-                .scene_bridge
-                .bake(&mut self.viewer, &self.brush, target, asset, stack)
-            {
-                Ok(version) => version,
-                Err(scene_bridge::SceneBridgeError::Budget(resource, detail)) => {
-                    self.budget_recovery_failure(
-                        detail,
-                        resource,
-                        pensieve_application::loading::Stage::Uploading,
-                        Some(target),
-                        true,
-                    );
-                    return Ok(());
+        let version = match self.scene_bridge.bake_with_mode(
+            &mut self.viewer,
+            &self.brush,
+            target,
+            asset,
+            stack,
+            match output_mode {
+                pensieve_ui::export::OutputMode::PreserveMask => {
+                    pensieve_application::delivery::BakeMode::PreserveMask
                 }
-                Err(error) => return Err(error.to_string()),
-            };
+                pensieve_ui::export::OutputMode::CompactLogicalDeleted => {
+                    pensieve_application::delivery::BakeMode::CompactLogicalDeleted
+                }
+            },
+        ) {
+            Ok(version) => version,
+            Err(scene_bridge::SceneBridgeError::Budget(resource, detail)) => {
+                self.budget_recovery_failure(
+                    detail,
+                    resource,
+                    pensieve_application::loading::Stage::Uploading,
+                    Some(target),
+                    true,
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         let host = self
             .viewer
             .resolve(version)
@@ -3471,26 +3490,6 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
-        let escape = input.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::Key {
-                    key: egui::Key::Escape,
-                    pressed: true,
-                    repeat: false,
-                    ..
-                }
-            )
-        });
-        if escape && self.overwrite.is_some() {
-            self.overwrite = None;
-            ctx.request_discard("export overwrite closed");
-        } else if escape && self.export.is_some() {
-            self.export = None;
-            self.close_dialog();
-        } else if escape && self.dialog_open() {
-            self.close_dialog();
-        }
         if self.exit_guard.pending().is_some() || self.leaving.is_some() {
             self.controls.cancel();
             if let Some(dispatch) = &mut self.input {
@@ -3558,16 +3557,17 @@ impl eframe::App for Studio {
                 }
             };
         }
-        if self.export.is_some() || self.overwrite.is_some() {
+        if self.export.is_some() || self.overwrite.is_some() || self.shell.dialog_active() {
             // Preserve the dispatcher's key-up and IME bookkeeping while the
             // modal owns input. Never let underlying HUD/dock hit tests steal
             // a text edit, dismissal click or drag.
             input.hovered_files.clear();
             input.dropped_files.clear();
             self.drop_preview = None;
+            self.controls.cancel();
+            self.suspend_selection();
             if let Some(dispatch) = &mut self.input {
                 dispatch.suspend();
-                dispatch.raw_input_hook(ctx, input);
             }
             return;
         }
@@ -5246,9 +5246,10 @@ impl Studio {
                         && matches!(row.node.kind, NodeKind::Instance(_))
                 })
             });
-            let inspect_mode = self.input.as_ref().is_some_and(|dispatch| {
-                matches!(dispatch.context.mode, pensieve_ui::commands::Mode::Inspect)
-            });
+            let inspect_mode = !self.shell.covered()
+                && self.input.as_ref().is_some_and(|dispatch| {
+                    matches!(dispatch.context.mode, pensieve_ui::commands::Mode::Inspect)
+                });
             let editing = self
                 .viewer
                 .request([1, 1])

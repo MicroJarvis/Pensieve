@@ -7,9 +7,20 @@ use std::{collections::HashSet, io};
 
 pub const METADATA: &str = "provenance.json";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BakeMode {
+    PreserveMask,
+    #[default]
+    CompactLogicalDeleted,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Format {
-    Bake { asset: u64 },
+    Bake {
+        asset: u64,
+        #[serde(default)]
+        mode: BakeMode,
+    },
     Ply,
     SogV2,
     SogV3,

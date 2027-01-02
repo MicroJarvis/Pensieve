@@ -519,7 +519,7 @@ impl Session<'_> {
                         )?;
                         let mut result = self.state()?;
                         result["delivery"] = json!(meta);
-                        if let Format::Bake { asset } = format {
+                        if let Format::Bake { asset, .. } = format {
                             let (baked, _) = reopen(&path, AssetId(asset))?;
                             result["baked"] = planes(baked.parameters());
                         }

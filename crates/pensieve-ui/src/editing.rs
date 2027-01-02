@@ -725,7 +725,10 @@ impl Panel {
             .clicked()
         {
             let format = [
-                Format::Bake { asset: self.asset },
+                Format::Bake {
+                    asset: self.asset,
+                    mode: pensieve_editor::delivery::BakeMode::CompactLogicalDeleted,
+                },
                 Format::Ply,
                 Format::SogV2,
                 Format::SogV3,
