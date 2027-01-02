@@ -759,4 +759,110 @@ mod tests {
                 .is_some_and(|e| e.contains("ViewPrecisionLoss"))
         );
     }
+
+    #[test]
+    fn photo_boundary_decaying_schedule_resume_matches_continuous_bit_for_bit() {
+        if std::env::var_os("PENSIEVE_BOUNDARY_DECAY_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::photo_boundary_decaying_schedule_resume_matches_continuous_bit_for_bit"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                    "--nocapture",
+                ])
+                .env("PENSIEVE_BOUNDARY_DECAY_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let source = block_on(GpuSource::request(wgpu::Backends::METAL)).unwrap();
+        let gpu = Gpu::register(block_on(source.open()).unwrap()).unwrap();
+        let (brush, preview) = BrushViewer::attach(&gpu).unwrap();
+        drop(preview);
+
+        let (_dir, model, views, binding) =
+            pensieve_application::pipeline::metal_photo_fixture(16).unwrap();
+        let initial = pensieve_application::TrainingConfig::default().rates;
+        let steps = 8_u32;
+        let cut = 3_u32;
+        let schedule = pensieve_engine::retrain::Schedule::with_position_decay(
+            initial,
+            steps,
+            pensieve_engine::retrain::Schedule::DEFAULT_POSITION_DECAY_RATIO,
+        );
+
+        let mut continuous = brush
+            .photo_trainer(binding.run, model.clone().into())
+            .unwrap();
+        let mut cont_gate = continuous
+            .step_boundary(&gpu, binding.clone(), &views, schedule)
+            .unwrap();
+        let mut cont_reports: Vec<StepReport> = Vec::with_capacity(steps as usize);
+        let mut cut_snapshot = None;
+        let mut cut_report = None;
+        for step in 1..=steps {
+            cont_gate.begin_step().unwrap();
+            let report = cont_gate.finish_step().unwrap();
+            cont_gate.flush().unwrap();
+            assert_eq!(
+                report.rates.position.to_bits(),
+                schedule.rates(step - 1).unwrap().position.to_bits()
+            );
+            if step > 1 {
+                assert!(
+                    report.rates.position < cont_reports[step as usize - 2].rates.position,
+                    "position LR must strictly decrease at step {step}"
+                );
+            }
+            if step == cut {
+                cut_snapshot = Some(cont_gate.capture().unwrap());
+                cut_report = Some(report);
+            }
+            cont_reports.push(report);
+        }
+        let cont_final = cont_gate.capture().unwrap();
+        drop(cont_gate);
+        drop(continuous);
+
+        let mut resumed = brush.photo_trainer(binding.run, model.into()).unwrap();
+        let mut res_gate = resumed
+            .step_boundary(&gpu, binding, &views, schedule)
+            .unwrap();
+        res_gate
+            .restore(cut_snapshot.unwrap(), cut_report.unwrap(), None, None)
+            .unwrap();
+        for step in (cut + 1)..=steps {
+            res_gate.begin_step().unwrap();
+            let report = res_gate.finish_step().unwrap();
+            res_gate.flush().unwrap();
+            let expected = cont_reports[step as usize - 1];
+            assert_eq!(
+                report.rates.position.to_bits(),
+                expected.rates.position.to_bits()
+            );
+            assert_eq!(report.rates, expected.rates);
+            assert_eq!(report.loss.to_bits(), expected.loss.to_bits());
+        }
+        let res_final = res_gate.capture().unwrap();
+        assert_eq!(
+            res_final
+                .model
+                .transforms()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            cont_final
+                .model
+                .transforms()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+    }
 }

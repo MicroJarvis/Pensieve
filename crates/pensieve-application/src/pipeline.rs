@@ -422,6 +422,73 @@ fn seed(model: &pensieve_reconstruction::Reconstruction) -> SplatFields {
     }
 }
 
+/// Multiplier converting `TrainingConfig::default().rates.position` (`1e-4`) to
+/// standard 3DGS (`1.6e-4 * spatial_lr_scale`).
+const PHOTO_POSITION_LR_SCALE_FACTOR: f64 = 1.6;
+
+/// End-to-start exponential decay ratio for photo position LR (`20×` decay).
+/// Balances fast 1000-step convergence against late-step edge stabilization
+/// across both 1000-step Fast and 3000+-step runs.
+const PHOTO_POSITION_DECAY_RATIO: f64 = 0.05;
+
+/// Standard 3DGS (`getNerfppNorm`) camera-rig spatial scale from world-space
+/// training camera centers: `1.1 * max_i ||C_i - mean(C)||`, clamped to `>= 1.0`.
+fn spatial_lr_scale_from_centers(centers: &[[f64; 3]]) -> f64 {
+    let mut sum = [0.0_f64; 3];
+    let mut count = 0usize;
+    for c in centers {
+        if c.iter().all(|v| v.is_finite()) {
+            sum[0] += c[0];
+            sum[1] += c[1];
+            sum[2] += c[2];
+            count += 1;
+        }
+    }
+    if count < 2 {
+        return 1.0;
+    }
+    let inv = 1.0 / count as f64;
+    let mean = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+    let mut max_dist_sq = 0.0_f64;
+    for c in centers {
+        if c.iter().all(|v| v.is_finite()) {
+            let dx = c[0] - mean[0];
+            let dy = c[1] - mean[1];
+            let dz = c[2] - mean[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() && d2 > max_dist_sq {
+                max_dist_sq = d2;
+            }
+        }
+    }
+    let extent = 1.1 * max_dist_sq.sqrt();
+    if extent.is_finite() && extent > 1.0 {
+        extent
+    } else {
+        1.0
+    }
+}
+
+fn spatial_lr_scale(train_views: &[pensieve_io::dataset::View]) -> f64 {
+    let centers: Vec<[f64; 3]> = train_views
+        .iter()
+        .map(|view| view.camera().pose.center().to_array())
+        .collect();
+    spatial_lr_scale_from_centers(&centers)
+}
+
+fn photo_training_schedule(config: TrainingConfig, spatial_scale: f64) -> Schedule {
+    let scale = if spatial_scale.is_finite() && spatial_scale > 1.0 {
+        spatial_scale
+    } else {
+        1.0
+    };
+    let mut initial = config.rates;
+    initial.position = (initial.position * PHOTO_POSITION_LR_SCALE_FACTOR * scale)
+        .min(crate::training_session::MAX_LEARNING_RATE);
+    Schedule::with_position_decay(initial, config.max_steps, PHOTO_POSITION_DECAY_RATIO)
+}
+
 type Queue = TrainingScheduler<Navigation, ()>;
 fn train(
     gpu: &Gpu,
@@ -439,11 +506,7 @@ fn train(
     session.start()?;
     let mut queue = Queue::new(session);
     let (train_views, _) = split_training_validation(&data.views)?;
-    let schedule = Schedule {
-        initial: config.rates,
-        position_end: config.rates.position,
-        steps: config.max_steps,
-    };
+    let schedule = photo_training_schedule(config, spatial_lr_scale(train_views));
     let binding = Binding {
         dataset: Sha256::digest(data.digest.as_bytes()).into(),
         run: id,
@@ -1351,5 +1414,75 @@ mod tests {
             dense_scale * 5.0 < sparse_scale,
             "dense_scale={dense_scale} should be << sparse_scale={sparse_scale}"
         );
+    }
+
+    #[test]
+    fn spatial_lr_scale_handles_rig_geometry_and_degenerate_inputs() {
+        assert_eq!(spatial_lr_scale_from_centers(&[]), 1.0);
+        assert_eq!(spatial_lr_scale_from_centers(&[[1.0, 2.0, 3.0]]), 1.0);
+        // Tiny rig clamps safely to >= 1.0.
+        assert_eq!(
+            spatial_lr_scale_from_centers(&[[0.0, 0.0, 0.0], [0.2, 0.0, 0.0]]),
+            1.0
+        );
+        // Symmetric camera rig of radius 5.0 -> 1.1 * 5.0 = 5.5.
+        let scale = spatial_lr_scale_from_centers(&[
+            [-5.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [0.0, -3.0, 0.0],
+            [0.0, 3.0, 0.0],
+        ]);
+        assert!((scale - 5.5).abs() < 1e-12, "scale={scale}");
+    }
+
+    #[test]
+    fn photo_training_schedule_decays_position_lr_exponentially() {
+        let spatial_scale = 5.5;
+        for max_steps in [1_u32, 1_000, 3_000, 30_000] {
+            let config = TrainingConfig {
+                max_steps,
+                ..Default::default()
+            };
+            let schedule = photo_training_schedule(config, spatial_scale);
+            let expected_init =
+                config.rates.position * PHOTO_POSITION_LR_SCALE_FACTOR * spatial_scale;
+            assert!((schedule.initial.position - expected_init).abs() <= 1e-15);
+            assert_eq!(schedule.steps, max_steps);
+            assert!(
+                (schedule.position_end - expected_init * PHOTO_POSITION_DECAY_RATIO).abs() <= 1e-15
+            );
+            assert_eq!(
+                schedule.position_rate_at(0).to_bits(),
+                schedule.initial.position.to_bits()
+            );
+            assert_eq!(
+                schedule.position_rate_at(max_steps).to_bits(),
+                schedule.position_end.to_bits()
+            );
+            assert_eq!(
+                schedule
+                    .position_rate_at(max_steps.saturating_add(10))
+                    .to_bits(),
+                schedule.position_end.to_bits()
+            );
+            if max_steps > 1 {
+                let mid = schedule.position_rate_at(max_steps / 2);
+                let geom = (schedule.initial.position * schedule.position_end).sqrt();
+                assert!((mid - geom).abs() <= 1e-15 * geom);
+                let r0 = schedule.rates(0).unwrap();
+                let r_last = schedule.rates(max_steps - 1).unwrap();
+                assert!(r_last.position < r0.position);
+                assert_eq!(r_last.rotation.to_bits(), config.rates.rotation.to_bits());
+                assert_eq!(r_last.scale.to_bits(), config.rates.scale.to_bits());
+                assert_eq!(r_last.color_dc.to_bits(), config.rates.color_dc.to_bits());
+                assert_eq!(
+                    r_last.color_rest.to_bits(),
+                    config.rates.color_rest.to_bits()
+                );
+                assert_eq!(r_last.opacity.to_bits(), config.rates.opacity.to_bits());
+            } else {
+                assert_eq!(schedule.rates(0), Ok(schedule.initial));
+            }
+        }
     }
 }
