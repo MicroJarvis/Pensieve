@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # #294: promote Apache-2.0 brush-loss (zero LPIPS/weights) to default photo training.
 lock_sha256 = "c662a8a6da46d43a05f3808496fd3fe72e505c883114bca966ee726dbdc4fff3"
-inputs_sha256 = "af11797a47495d3486f5631ff972febd71ba763fd27422948f877a8beca80858"
+inputs_sha256 = "2d70a7c92c912dfec0d11ecad7bf71f06f598b321584b412c6397179c119c634"
 
 # UI-P1 Pack A, item 623. C7, C5 and B3 integrated inputs and regressions.
 [ui_p1_pack_a]
@@ -540,9 +540,9 @@ installer = "blocked-bundle"
 
 [units]
 check = "3c71dd1db6e1df89a215d27854f20a5aca2d501b574592b99fd911fd180b131e"
-all = "50b236e61cd238aa73821e77761e14e35259a982b5d82b327d5bfd12ca8e9d1c"
-test = "50b236e61cd238aa73821e77761e14e35259a982b5d82b327d5bfd12ca8e9d1c"
-clippy = "50b236e61cd238aa73821e77761e14e35259a982b5d82b327d5bfd12ca8e9d1c"
+all = "90ed531e6583b31d89f9b72f5a8486f2ed0ee3615a87c70ed95ccd99cba62593"
+test = "90ed531e6583b31d89f9b72f5a8486f2ed0ee3615a87c70ed95ccd99cba62593"
+clippy = "90ed531e6583b31d89f9b72f5a8486f2ed0ee3615a87c70ed95ccd99cba62593"
 
 
 [code]

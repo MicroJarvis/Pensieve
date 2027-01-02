@@ -306,7 +306,9 @@ fn push_neighbor(best: &mut [f32; KNN_K], count: &mut usize, d2: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    #[cfg(not(debug_assertions))]
+    use std::time::Duration;
+    use std::time::Instant;
 
     fn extent_of(points: &[[f32; 3]]) -> f32 {
         let mut lo = [f32::INFINITY; 3];
