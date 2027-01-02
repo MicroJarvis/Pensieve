@@ -18,7 +18,7 @@ use pensieve_io::dataset::View;
 use pensieve_viewport::{NativeImage, live::Request};
 use pollster::block_on;
 
-mod densify;
+pub(crate) mod densify;
 pub use densify::{DEFAULT_SSIM_WEIGHT, DensificationConfig, MIN_SSIM_SIDE, RefineSummary};
 mod resolution;
 pub use resolution::{
@@ -77,6 +77,36 @@ pub const fn active_sh_degree_for_step(
     }
 }
 
+/// Exponent mapping frustum visibility ratio `N / num_visible` to effective
+/// step-size compensation for Visible-Only Selective Adam.
+///
+/// Under dense Adam, a Gaussian visible in fraction `p` of views coasts across
+/// invisible steps while its second moment is diluted by `p`, yielding a steady-
+/// state displacement `1 / sqrt(p)` larger per visible hit than uncompensated
+/// selective updates. Because raster-visible (pixel-contributing) splats are a
+/// subset of frustum-visible splats (`p_raster ≈ p_frustum^1.5`), scaling the
+/// visible-only step by `(N / num_visible)^0.75` (clamped to `[1.0, 3.0]`)
+/// restores dense-equivalent per-view progress while keeping invisible splats
+/// strictly untouched and equals `1.0` whenever all splats are visible.
+pub const SELECTIVE_ADAM_VISIBILITY_COMP_EXPONENT: f64 = 0.75;
+/// Upper bound on visibility-ratio step-size compensation to guard degenerate
+/// views with very few visible Gaussians.
+pub const SELECTIVE_ADAM_VISIBILITY_COMP_MAX: f64 = 3.0;
+
+/// Compute the deterministic step-size compensation factor for Visible-Only
+/// Selective Adam from `(total_splats, num_visible)`.
+///
+/// Returns `1.0` whenever `num_visible == 0` or `num_visible >= total_splats`.
+pub fn selective_adam_visibility_compensation(total_splats: u32, num_visible: u32) -> f64 {
+    if num_visible == 0 || num_visible >= total_splats {
+        1.0
+    } else {
+        (f64::from(total_splats) / f64::from(num_visible))
+            .powf(SELECTIVE_ADAM_VISIBILITY_COMP_EXPONENT)
+            .clamp(1.0, SELECTIVE_ADAM_VISIBILITY_COMP_MAX)
+    }
+}
+
 pub struct PhotoTrainer {
     session: u64,
     device: CubeDevice,
@@ -87,6 +117,7 @@ pub struct PhotoTrainer {
     densification: DensificationConfig,
     sh_degree_interval: u32,
     progressive_resolution: ProgressiveResolutionConfig,
+    visible_only_adam: bool,
     target_cache: resolution::DownsampledTargetCache,
     densify_stats: Option<densify::DensifyStats>,
     last_refine: Option<RefineSummary>,
@@ -169,6 +200,7 @@ impl BrushViewer {
             densification: DensificationConfig::default(),
             sh_degree_interval: 0,
             progressive_resolution: ProgressiveResolutionConfig::disabled(),
+            visible_only_adam: false,
             target_cache: resolution::DownsampledTargetCache::default(),
             densify_stats: None,
             last_refine: None,
@@ -242,6 +274,19 @@ impl PhotoTrainer {
 
     pub fn progressive_resolution_config(&self) -> ProgressiveResolutionConfig {
         self.progressive_resolution
+    }
+
+    pub fn with_visible_only_adam(mut self, enabled: bool) -> Self {
+        self.visible_only_adam = enabled;
+        self
+    }
+
+    pub fn set_visible_only_adam(&mut self, enabled: bool) {
+        self.visible_only_adam = enabled;
+    }
+
+    pub fn visible_only_adam(&self) -> bool {
+        self.visible_only_adam
     }
 
     pub fn active_resolution_scale(&self) -> f32 {
@@ -369,30 +414,74 @@ impl PhotoTrainer {
         } else {
             None
         };
-        let step = self.step + 1;
-        let (model, adam) = self
-            .adam
-            .update_with_active_sh::<false>(
-                self.model.clone(),
-                gradients,
-                square,
-                rates,
-                step,
-                active_k,
-                sh_grad_override,
-                capture,
-            )
-            .map_err(|e| format!("Adam: {e:?}"))?;
-        self.model = model;
-        self.adam = adam;
-        self.step = step;
+        let brush_render::bwd::SplatOutputDiff {
+            visible,
+            max_radius,
+            num_visible,
+            ..
+        } = output;
+        // Release render/autodiff parameter clones before Adam so in-place
+        // selective updates observe unique ownership (`can_mut() == true`).
+        drop(render_model);
 
+        let step = self.step + 1;
         let track_densify =
             allow_refine && self.densification.enabled && step <= self.densification.refine_stop;
-        if track_densify && let Some(weight) = refine_weight {
+        let mut densify_visible = if track_densify && refine_weight.is_some() {
+            Some(visible.clone())
+        } else {
+            None
+        };
+        if self.visible_only_adam {
+            let vis_comp =
+                selective_adam_visibility_compensation(self.model.num_splats(), num_visible);
+            let selective_rates = LearningRates {
+                position: rates.position * vis_comp,
+                rotation: rates.rotation * vis_comp,
+                scale: rates.scale * vis_comp,
+                color_dc: rates.color_dc * vis_comp,
+                color_rest: rates.color_rest * vis_comp,
+                opacity: rates.opacity * vis_comp,
+            };
+            self.adam
+                .update_visible_in_place(
+                    &mut self.model,
+                    gradients,
+                    square,
+                    visible,
+                    selective_rates,
+                    step,
+                    active_k,
+                    sh_grad_override,
+                    capture,
+                )
+                .map_err(|e| format!("Adam: {e:?}"))?;
+            self.step = step;
+        } else {
+            drop(visible);
+            let (model, adam) = self
+                .adam
+                .update_with_active_sh::<false>(
+                    self.model.clone(),
+                    gradients,
+                    square,
+                    rates,
+                    step,
+                    active_k,
+                    sh_grad_override,
+                    capture,
+                )
+                .map_err(|e| format!("Adam: {e:?}"))?;
+            self.model = model;
+            self.adam = adam;
+            self.step = step;
+        }
+
+        if track_densify && let (Some(weight), Some(vis)) = (refine_weight, densify_visible.take())
+        {
             self.ensure_densify_stats()?;
             if let Some(stats) = self.densify_stats.as_mut() {
-                stats.accumulate(weight, output.visible, output.max_radius);
+                stats.accumulate(weight, vis, max_radius);
             }
             if self.densification.should_refine(step)
                 && let Some(summary) = densify::refine_photo_model(densify::RefineContext {
@@ -417,7 +506,7 @@ impl PhotoTrainer {
         Ok(StepMetrics {
             revision: ModelRevision(step.into()),
             loss,
-            visible: output.num_visible,
+            visible: num_visible,
         })
     }
 

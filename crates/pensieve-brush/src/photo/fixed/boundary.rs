@@ -1350,4 +1350,272 @@ mod tests {
             (0, 0, 0, 0)
         );
     }
+
+    #[test]
+    fn photo_boundary_visible_only_adam_resume_and_legacy_compat_bit_exact() {
+        if std::env::var_os("PENSIEVE_BOUNDARY_VISIBLE_ADAM_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::photo_boundary_visible_only_adam_resume_and_legacy_compat_bit_exact"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                    "--nocapture",
+                ])
+                .env("PENSIEVE_BOUNDARY_VISIBLE_ADAM_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let source = block_on(GpuSource::request(wgpu::Backends::METAL)).unwrap();
+        let gpu = Gpu::register(block_on(source.open()).unwrap()).unwrap();
+        let (brush, preview) = BrushViewer::attach(&gpu).unwrap();
+        drop(preview);
+
+        let (_dir, base_model, views, binding) =
+            pensieve_application::pipeline::metal_photo_fixture(16).unwrap();
+        // Append one strictly-invisible Gaussian behind all cameras (z = -5.0)
+        // alongside the 4 visible Gaussians, with full SH3 (k = 16).
+        let sh_count = 16usize;
+        let vis_n = base_model.len();
+        let total_n = vis_n + 1;
+        let mut transforms = base_model.transforms().to_vec();
+        let invis_transform = [0.0_f32, 0.0, -5.0, 1.0, 0.0, 0.0, 0.0, -2.0, -2.0, -2.0];
+        transforms.extend_from_slice(&invis_transform);
+        let mut sh = vec![0.0_f32; total_n * sh_count * 3];
+        for i in 0..vis_n {
+            let src = &base_model.sh()[i * base_model.sh_count() * 3..][..3];
+            sh[i * sh_count * 3..][..3].copy_from_slice(src);
+        }
+        // Distinct non-zero SH values on the invisible splat to verify bit preservation.
+        let invis_sh_offset = vis_n * sh_count * 3;
+        sh[invis_sh_offset] = 0.33;
+        sh[invis_sh_offset + 1] = -0.17;
+        sh[invis_sh_offset + 2] = 0.29;
+        sh[invis_sh_offset + 47] = 0.11;
+        let mut opacities = base_model.opacity_logits().to_vec();
+        let invis_opacity = 0.42_f32;
+        opacities.push(invis_opacity);
+
+        let model =
+            PackedGaussians::from_parts(total_n, sh_count, transforms, sh, opacities).unwrap();
+        let initial = pensieve_application::TrainingConfig::default().rates;
+        let steps = 8_u32;
+        let interval = 2_u32;
+        let schedule = pensieve_engine::retrain::Schedule::with_position_decay(
+            pensieve_engine::LearningRates {
+                color_rest: initial.color_dc / 10.0,
+                ..initial
+            },
+            steps,
+            0.05,
+        );
+
+        let mut continuous = brush
+            .photo_trainer(binding.run, model.clone().into())
+            .unwrap()
+            .with_sh_degree_interval(interval)
+            .with_visible_only_adam(true);
+        let mut cont_gate = continuous
+            .step_boundary(&gpu, binding.clone(), &views, schedule)
+            .unwrap();
+        let mut cont_reports = Vec::with_capacity(steps as usize);
+        let mut saved_cuts = Vec::new();
+        let cuts = [3_u32, 4_u32];
+        for step in 1..=steps {
+            cont_gate.begin_step().unwrap();
+            let report = cont_gate.finish_step().unwrap();
+            cont_gate.flush().unwrap();
+            assert_eq!(
+                report.visible as usize, vis_n,
+                "only the 4 front splats should be visible"
+            );
+            if cuts.contains(&step) {
+                saved_cuts.push((step, cont_gate.capture().unwrap(), report));
+            }
+            cont_reports.push(report);
+        }
+        let cont_final = cont_gate.capture().unwrap();
+        drop(cont_gate);
+        drop(continuous);
+
+        // Verify invisible Gaussian (row `vis_n`) remained bit-for-bit untouched across all 8 steps.
+        let invis_t_out = &cont_final.model.transforms()[vis_n * 10..(vis_n + 1) * 10];
+        assert_eq!(
+            invis_t_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            invis_transform
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        let invis_sh_out = &cont_final.model.sh()[invis_sh_offset..(vis_n + 1) * sh_count * 3];
+        assert_eq!(
+            invis_sh_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            model.sh()[invis_sh_offset..(vis_n + 1) * sh_count * 3]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            cont_final.model.opacity_logits()[vis_n].to_bits(),
+            invis_opacity.to_bits()
+        );
+        // Invisible Gaussian moments must stay exact zero.
+        for v in &cont_final.adam.first[0].values[vis_n * 10..(vis_n + 1) * 10] {
+            assert_eq!(v.to_bits(), 0.0_f32.to_bits());
+        }
+        for v in &cont_final.adam.second[0].values[vis_n * 10..(vis_n + 1) * 10] {
+            assert_eq!(v.to_bits(), 0.0_f32.to_bits());
+        }
+        assert_eq!(
+            cont_final.adam.first[2].values[vis_n].to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            cont_final.adam.second[2].values[vis_n].to_bits(),
+            0.0_f32.to_bits()
+        );
+
+        // Verify N+M resume across mid-degree (cut=3) and exact SH-transition (cut=4) is bit-exact.
+        for (cut, snap, cut_report) in saved_cuts {
+            let mut resumed = brush
+                .photo_trainer(binding.run, model.clone().into())
+                .unwrap()
+                .with_sh_degree_interval(interval)
+                .with_visible_only_adam(true);
+            let mut res_gate = resumed
+                .step_boundary(&gpu, binding.clone(), &views, schedule)
+                .unwrap();
+            res_gate.restore(snap, cut_report, None, None).unwrap();
+            assert!(res_gate.preview_trainer().unwrap().visible_only_adam());
+            for step in (cut + 1)..=steps {
+                res_gate.begin_step().unwrap();
+                let report = res_gate.finish_step().unwrap();
+                res_gate.flush().unwrap();
+                assert_eq!(
+                    report.loss.to_bits(),
+                    cont_reports[step as usize - 1].loss.to_bits(),
+                    "loss drift at step={step} cut={cut}"
+                );
+            }
+            let res_final = res_gate.capture().unwrap();
+            assert_eq!(
+                res_final
+                    .model
+                    .transforms()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                cont_final
+                    .model
+                    .transforms()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                res_final
+                    .model
+                    .sh()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                cont_final
+                    .model
+                    .sh()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                res_final
+                    .model
+                    .opacity_logits()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                cont_final
+                    .model
+                    .opacity_logits()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+            for (pa, pb) in res_final
+                .adam
+                .first
+                .iter()
+                .chain(&res_final.adam.second)
+                .zip(cont_final.adam.first.iter().chain(&cont_final.adam.second))
+            {
+                assert_eq!(pa.shape, pb.shape);
+                assert_eq!(
+                    pa.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    pb.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+            }
+            drop(res_gate);
+            drop(resumed);
+        }
+
+        // Legacy dense checkpoint backward compatibility: capture from dense PhotoTrainer
+        // at step 2, restore into visible-only PhotoTrainer, and step forward cleanly.
+        let mut legacy_dense = brush
+            .photo_trainer(binding.run, model.clone().into())
+            .unwrap()
+            .with_sh_degree_interval(interval);
+        let mut dense_gate = legacy_dense
+            .step_boundary(&gpu, binding.clone(), &views, schedule)
+            .unwrap();
+        let mut legacy_snap = None;
+        let mut legacy_report = None;
+        for step in 1..=2 {
+            dense_gate.begin_step().unwrap();
+            let report = dense_gate.finish_step().unwrap();
+            dense_gate.flush().unwrap();
+            if step == 2 {
+                legacy_snap = Some(dense_gate.capture().unwrap());
+                legacy_report = Some(report);
+            }
+        }
+        drop(dense_gate);
+        drop(legacy_dense);
+
+        let mut migrated = brush
+            .photo_trainer(binding.run, model.into())
+            .unwrap()
+            .with_sh_degree_interval(interval)
+            .with_visible_only_adam(true);
+        let mut mig_gate = migrated
+            .step_boundary(&gpu, binding, &views, schedule)
+            .unwrap();
+        mig_gate
+            .restore(legacy_snap.unwrap(), legacy_report.unwrap(), None, None)
+            .unwrap();
+        mig_gate.begin_step().unwrap();
+        let step3 = mig_gate.finish_step().unwrap();
+        mig_gate.flush().unwrap();
+        assert!(step3.loss.is_finite());
+        let after_mig = mig_gate.capture().unwrap();
+        assert_eq!(
+            after_mig.model.opacity_logits()[vis_n].to_bits(),
+            invis_opacity.to_bits()
+        );
+        drop(mig_gate);
+        drop(migrated);
+
+        drop(brush);
+        gpu.handles().wait(None).unwrap();
+        let host = gpu.asset_store().cpu_ledger().snapshot();
+        let dev = gpu.ledger().snapshot();
+        assert_eq!(
+            (host.active, host.reserved, dev.active, dev.reserved),
+            (0, 0, 0, 0)
+        );
+    }
 }

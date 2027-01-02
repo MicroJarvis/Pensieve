@@ -529,7 +529,8 @@ fn train(
         .with_sh_degree_interval(sh_degree_interval_for_total_steps(config.max_steps))
         .with_progressive_resolution(ProgressiveResolutionConfig::for_total_steps(
             config.max_steps,
-        ))?;
+        ))?
+        .with_visible_only_adam(true);
     session.start()?;
     let mut queue = Queue::new(session);
     let schedule = photo_training_schedule(config, spatial_lr_scale(train_views));

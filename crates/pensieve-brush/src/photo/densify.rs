@@ -503,7 +503,7 @@ pub(super) fn adam_opacity_importance_score(
 /// is non-positive/non-finite, dimensions mismatch, `survivors.len() <= min_keep`,
 /// any surviving splat has non-finite or negative `v_opacity`, or all surviving
 /// splats have zero `v_opacity` (e.g. cold or freshly reset Adam state).
-pub(super) fn select_adam_second_moment_prune(
+pub(crate) fn select_adam_second_moment_prune(
     survivors: &[usize],
     raw_opacities: &[f32],
     v_opacity: &[f32],

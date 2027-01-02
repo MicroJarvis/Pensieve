@@ -135,7 +135,9 @@ mod photo;
 pub use photo::{
     DEFAULT_COARSE_SCALE, DEFAULT_MEDIUM_SCALE, DEFAULT_PHOTO_SH_DEGREE, DEFAULT_SSIM_WEIGHT,
     DensificationConfig, FixedTrainer, MIN_PROGRESSIVE_SCALED_EDGE, MIN_PROGRESSIVE_SOURCE_EDGE,
-    MIN_SSIM_SIDE, PhotoTrainer, ProgressiveResolutionConfig, RefineSummary, SplitHistory,
-    StepBoundary, active_sh_degree_for_step, scale_camera_for_size, sh_coeffs_for_degree,
+    MIN_SSIM_SIDE, PhotoTrainer, ProgressiveResolutionConfig, RefineSummary,
+    SELECTIVE_ADAM_VISIBILITY_COMP_EXPONENT, SELECTIVE_ADAM_VISIBILITY_COMP_MAX, SplitHistory,
+    StepBoundary, active_sh_degree_for_step, scale_camera_for_size,
+    selective_adam_visibility_compensation, sh_coeffs_for_degree,
     sh_degree_interval_for_total_steps,
 };

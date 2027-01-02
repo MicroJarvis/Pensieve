@@ -307,6 +307,7 @@ impl<'a> StepBoundary<'a> {
                 candidate.densification = current.densification;
                 candidate.sh_degree_interval = current.sh_degree_interval;
                 candidate.progressive_resolution = current.progressive_resolution;
+                candidate.visible_only_adam = current.visible_only_adam;
                 let mut staged = stage(Source::Photo(&mut candidate, views));
                 staged.install_optimizer(&snapshot, progress)?;
                 drop(staged);
