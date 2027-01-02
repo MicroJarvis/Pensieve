@@ -180,7 +180,6 @@ fn phase2_p1_p2_p3_real_metal_frames() {
     h.frame();
     assert_eq!(h.studio.viewer.scene_state(), before);
     assert_eq!(h.studio.test_project_ledger(), before_ledger);
-    println!("P1 four routes empty-v2/existing-v2/corrupt/preserve-current passed");
 
     // P-2 single writer, cancellation and a second edit during the frozen
     // write. The serial and scene match are checked by the real poll path.
@@ -268,7 +267,6 @@ fn phase2_p1_p2_p3_real_metal_frames() {
     assert!(h.studio.test_begin_project_save(Some(overwrite.clone())));
     h.settle_save();
     assert!(h.studio.test_project_failure().is_none());
-    println!("P2 single-writer/second-edit/cancel/staging passed");
 
     // P-3 Save As is an independent openable copy. The frame path above also
     // exercises the real publication receipt and leaves no partial scene.
@@ -295,7 +293,6 @@ fn phase2_p1_p2_p3_real_metal_frames() {
         h.studio.test_project_status(),
         pensieve_ui::chrome::ProjectStatus::Saved
     );
-    println!("P3 Save As independent round trip passed");
 
     let Harness {
         owner,
@@ -311,10 +308,6 @@ fn phase2_p1_p2_p3_real_metal_frames() {
     owner.wait(None).unwrap();
     let host = Gpu::global_cpu_ledger().unwrap().snapshot();
     let gpu = Gpu::global_ledger().unwrap().snapshot();
-    println!(
-        "host.active={} host.reserved={} gpu.active={} gpu.reserved={}",
-        host.active, host.reserved, gpu.active, gpu.reserved
-    );
     assert_eq!(
         (host.active, host.reserved, gpu.active, gpu.reserved),
         (0, 0, 0, 0)
