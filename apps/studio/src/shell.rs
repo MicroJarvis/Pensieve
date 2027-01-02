@@ -1238,10 +1238,6 @@ impl Studio {
     }
 
     pub(super) fn open_export(&mut self, scope: Scope) {
-        if self.exact_resume_active() {
-            self.notice = Some(self.tr("export.exact_resume_blocked").into());
-            return;
-        }
         if self.export_active()
             || self.export_sources().scene.points == 0
             || self.shell.dialog != Dialog::None
@@ -2260,6 +2256,13 @@ impl Studio {
     }
 
     fn clear_document_state(&mut self, close_viewer: bool) -> bool {
+        let old_project_id = self
+            .document
+            .mounted
+            .as_ref()
+            .map(|mounted| mounted.metadata.project_id.clone());
+        self.released_assets.clear();
+        self.released_project_id = None;
         if close_viewer {
             let cards = self.viewer.asset_cards();
             if !cards.is_empty() {
@@ -2267,11 +2270,16 @@ impl Studio {
                     .into_iter()
                     .map(|card| super::ReleasedAsset {
                         version: card.version,
+                        name: card.name,
                         points: card.points,
                         sh_degree: card.sh_degree,
+                        bytes: card.bytes,
                         parent: card.parent,
+                        sources: card.sources,
+                        source: card.source,
                     })
                     .collect();
+                self.released_project_id = old_project_id;
             }
         }
         if close_viewer && self.viewer.close_scene().is_err() {
@@ -2427,70 +2435,6 @@ impl Studio {
         self.mount_loaded(requested_path);
     }
 
-    fn disk_scene_has_missing_source(path: &std::path::Path) -> bool {
-        let mut roots = vec![path.to_owned()];
-        if let Some(pointer) = std::fs::read(path.join("project.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            && let Some(generation) = pointer
-                .get("current")
-                .and_then(|current| current.get("generation"))
-                .and_then(serde_json::Value::as_i64)
-            && generation > 0
-        {
-            roots.push(
-                path.with_extension("pensieve.generations")
-                    .join(format!("{generation}.pensieve")),
-            );
-        }
-        fn versions(value: &serde_json::Value, out: &mut std::collections::BTreeSet<u64>) {
-            if let Some(asset) = value
-                .get("version")
-                .and_then(|version| version.get("asset"))
-                .and_then(serde_json::Value::as_u64)
-            {
-                out.insert(asset);
-            }
-            match value {
-                serde_json::Value::Array(values) => {
-                    for value in values {
-                        versions(value, out);
-                    }
-                }
-                serde_json::Value::Object(values) => {
-                    for value in values.values() {
-                        versions(value, out);
-                    }
-                }
-                _ => {}
-            }
-        }
-        roots.into_iter().any(|root| {
-            let Ok(bytes) = std::fs::read(root.join("scenes/main.json")) else {
-                return false;
-            };
-            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                return false;
-            };
-            let mut assets = std::collections::BTreeSet::new();
-            versions(&value, &mut assets);
-            !assets.is_empty()
-                && assets.iter().any(|asset| {
-                    std::fs::read_dir(root.join("assets"))
-                        .ok()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Result::ok)
-                        .all(|entry| {
-                            !entry
-                                .file_name()
-                                .to_string_lossy()
-                                .starts_with(&format!("gaussian-{asset}-"))
-                        })
-                })
-        })
-    }
-
     pub(super) fn mount_loaded(&mut self, requested_path: PathBuf) {
         let result = super::Mounted::open(requested_path.clone());
         match result {
@@ -2505,14 +2449,9 @@ impl Studio {
                 self.migration_candidate = Some(requested_path);
                 self.notice = Some(self.tr("project.migration_required").into());
             }
-            Err(_) if Self::disk_scene_has_missing_source(&requested_path) => {
+            Err(error) => {
                 self.recent_relocation = None;
-                self.shell.warning = Some("project.remount_source_missing");
-                self.notice = None;
-            }
-            Err(_) => {
-                self.recent_relocation = None;
-                self.shell.warning = Some("project.open_failed");
+                self.shell.warning = Some(Studio::remount_error_key(&error));
             }
         }
     }
@@ -2540,6 +2479,16 @@ impl Studio {
                         .and_then(|lease| lease.missing_media().ok())
                         .map_or(0, |items| items.len());
                     self.document.mounted = Some(mounted);
+                    if self.released_project_id.as_deref()
+                        != self
+                            .document
+                            .mounted
+                            .as_ref()
+                            .map(|mounted| mounted.metadata.project_id.as_str())
+                    {
+                        self.released_assets.clear();
+                        self.released_project_id = None;
+                    }
                     self.editor_document = editor_document;
                     self.reset_history_timeline();
                     let nodes = self
@@ -2588,15 +2537,8 @@ impl Studio {
             }
             Err(error) => {
                 self.recent_relocation = None;
-                if matches!(
-                    error,
-                    pensieve_project::ProjectError::Invalid("remount source missing")
-                ) {
-                    self.shell.warning = Some("project.remount_source_missing");
-                    self.notice = None;
-                } else {
-                    self.notice = Some(error.to_string());
-                }
+                self.shell.warning = Some(Studio::remount_error_key(&error));
+                self.notice = None;
             }
         }
     }
@@ -3569,15 +3511,15 @@ impl Studio {
                         .iter()
                         .map(|asset| pensieve_application::viewer::AssetCard {
                             version: asset.version,
-                            name: format!("#{}", asset.version.asset.0),
+                            name: asset.name.clone(),
                             points: asset.points,
                             sh_degree: asset.sh_degree,
-                            bytes: 0,
+                            bytes: asset.bytes,
                             instances: 0,
                             state: pensieve_application::viewer::AssetState::Metadata,
                             parent: asset.parent,
-                            sources: asset.parent.into_iter().collect(),
-                            source: None,
+                            sources: asset.sources.clone(),
+                            source: asset.source.clone(),
                         })
                         .collect::<Vec<_>>();
                     let cards = if let Some(mounted) =
@@ -3895,7 +3837,7 @@ impl Studio {
             ui.weak(self.tr("runs.empty"));
             return;
         }
-        for card in cards {
+        for card in &cards {
             let selected = self.run_selected.as_deref() == Some(card.id.as_str());
             let status = if card.damaged {
                 self.tr("runs.damaged")
@@ -3904,7 +3846,7 @@ impl Studio {
             } else {
                 self.tr("runs.active")
             };
-            let topology = if card.parent.is_some() {
+            let topology = if card.exact_resume {
                 self.tr("runs.exact_resume")
             } else {
                 self.tr("runs.fixed_topology")
@@ -3960,15 +3902,56 @@ impl Studio {
                     )
                     .unwrap(),
                 );
+                if !card.damaged_checkpoints.is_empty() {
+                    let damaged = card
+                        .damaged_checkpoints
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.label(
+                        i18n::format(
+                            "runs.damaged_checkpoints",
+                            language,
+                            [("steps", damaged.as_str())].as_slice(),
+                        )
+                        .unwrap(),
+                    );
+                }
                 if selected {
-                    let inspect = ui
-                        .add_enabled(false, Button::new(self.tr("runs.inspect")))
-                        .on_disabled_hover_text(self.tr("runs.read_only"));
-                    let _ = inspect;
+                    ui.label(self.tr("runs.inspect"));
+                    let mut ancestry = vec![card.id.as_str()];
+                    let mut parent = card.parent.as_deref();
+                    while let Some(id) = parent {
+                        ancestry.push(id);
+                        parent = cards
+                            .iter()
+                            .find(|candidate| candidate.id == id)
+                            .and_then(|candidate| candidate.parent.as_deref());
+                    }
+                    ui.label(
+                        i18n::format(
+                            "runs.ancestry",
+                            language,
+                            [("chain", ancestry.join(" ← ").as_str())].as_slice(),
+                        )
+                        .unwrap(),
+                    );
+                    let resumable = !card.damaged && !card.checkpoints.is_empty();
+                    let resume = ui
+                        .add_enabled(resumable, Button::new(self.tr("runs.resume")))
+                        .on_disabled_hover_text(if card.damaged {
+                            self.tr("runs.damaged")
+                        } else {
+                            self.tr("runs.no_checkpoint")
+                        });
+                    if resume.clicked() {
+                        self.notice = Some(self.tr("runs.resume_unavailable").into());
+                    }
                 }
             });
             if clicked {
-                self.run_selected = Some(card.id);
+                self.run_selected = Some(card.id.clone());
             }
         }
     }
@@ -4380,12 +4363,8 @@ impl Studio {
                         ui.text_edit_singleline(&mut self.save_as);
                         ui.label(self.tr("menu.sog_path"));
                         ui.text_edit_singleline(&mut self.save_sog_as);
-                        let ready = !self.export_active() && !self.exact_resume_active();
-                        let disabled_hint = if self.exact_resume_active() {
-                            self.tr("export.exact_resume_blocked")
-                        } else {
-                            self.tr("export.busy_hint")
-                        };
+                        let ready = !self.export_active();
+                        let disabled_hint = self.tr("export.busy_hint");
                         let ply = ui
                             .add_enabled(ready, Button::new(self.tr("menu.export_ply")))
                             .on_disabled_hover_text(disabled_hint)

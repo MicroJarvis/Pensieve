@@ -93,9 +93,36 @@ pub enum AssetAction {
     Instantiate(PointVersion),
     Replace(Target, PointVersion),
     Reimport(Target),
+    /// Rebind a retained metadata record to a freshly verified GPU payload.
+    Reload(PointVersion),
+    /// Alias used by the Studio remount card for the same transactional path.
+    Remount(PointVersion),
 }
 
 impl Viewer {
+    /// Install a verified disk version after its payload has been published to
+    /// the shared GPU asset table. No scene edge is changed here, so a failed
+    /// metadata rebind cannot alter nodes, selections or edit history.
+    pub fn remount_asset(
+        &mut self,
+        version: PointVersion,
+        parent: Option<PointVersion>,
+        sources: Vec<PointVersion>,
+    ) -> Result<(), AssetError> {
+        let record = Version::new(
+            self.gpu(),
+            version,
+            parent,
+            if sources.is_empty() {
+                Origin::Import
+            } else {
+                Origin::Merge { sources }
+            },
+        )?;
+        self.versions.insert(version.asset, record);
+        Ok(())
+    }
+
     pub fn asset_cards(&self) -> Vec<AssetCard> {
         let Some(project) = self.project() else {
             return Vec::new();

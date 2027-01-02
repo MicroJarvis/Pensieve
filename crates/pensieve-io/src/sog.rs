@@ -147,6 +147,29 @@ pub enum SogError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SogResumeError {
+    MissingResumeMetadata,
+}
+
+impl std::fmt::Display for SogResumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingResumeMetadata => {
+                f.write_str("SOG does not contain exact training resume metadata")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SogResumeError {}
+
+/// SOG is a static, quantized interchange format. It cannot carry optimizer
+/// state or the exact checkpoint contract required for resumed training.
+pub fn validate_for_exact_training_resume(_bytes: &[u8]) -> Result<(), SogResumeError> {
+    Err(SogResumeError::MissingResumeMetadata)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadProgress {
     Reading { bytes: u64, total: u64 },
     Converting { points: usize, total: usize },

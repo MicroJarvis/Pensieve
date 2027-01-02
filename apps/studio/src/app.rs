@@ -312,16 +312,22 @@ pub(crate) struct RunCard {
     pub branch: String,
     pub parent: Option<String>,
     pub checkpoints: Vec<u32>,
+    pub damaged_checkpoints: Vec<u32>,
     pub damaged: bool,
     pub archived: bool,
+    pub exact_resume: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReleasedAsset {
     pub version: pensieve_scene::PointVersion,
+    pub name: String,
     pub points: usize,
     pub sh_degree: usize,
+    pub bytes: u64,
     pub parent: Option<pensieve_scene::PointVersion>,
+    pub sources: Vec<pensieve_scene::PointVersion>,
+    pub source: Option<PathBuf>,
 }
 
 impl Mounted {
@@ -915,13 +921,25 @@ impl Studio {
         &self,
         assets: &[GaussianAsset],
     ) -> Result<Vec<pensieve_scene::PointSnapshot>, ProjectError> {
-        let mut snapshots = Vec::with_capacity(assets.len());
-        let mut reservations = Vec::with_capacity(assets.len());
-        for asset in assets {
-            let snapshot = asset
-                .points
-                .snapshot_at(asset.index.version)
-                .map_err(|_| ProjectError::Invalid("Gaussian asset history missing"))?;
+        let snapshots = assets
+            .iter()
+            .map(|asset| {
+                asset
+                    .points
+                    .snapshot_at(asset.index.version)
+                    .map_err(|_| ProjectError::Invalid("Gaussian asset history missing"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.preflight_snapshot_budget(&snapshots)?;
+        Ok(snapshots)
+    }
+
+    fn preflight_snapshot_budget(
+        &self,
+        snapshots: &[pensieve_scene::PointSnapshot],
+    ) -> Result<(), ProjectError> {
+        let mut reservations = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
             let parameters = snapshot.parameters();
             if parameters.is_empty() {
                 return Err(ProjectError::Invalid("empty Gaussian asset"));
@@ -951,10 +969,9 @@ impl Studio {
                 )
                 .map_err(|_| ProjectError::Invalid("GPU asset budget preflight failed"))?;
             reservations.push((host, device));
-            snapshots.push(snapshot);
         }
         drop(reservations);
-        Ok(snapshots)
+        Ok(())
     }
 
     fn restore_scene_backup(
@@ -1245,11 +1262,26 @@ impl Studio {
             .ok_or(ProjectError::Invalid("project lease missing"))?;
         let mut cards = Vec::new();
         for id in lease.run_ids()? {
-            let run = lease.run(&id)?;
-            let (checkpoints, damaged) = match lease.checkpoint_steps(&id) {
-                Ok(steps) => (steps, false),
-                Err(_) => (Vec::new(), true),
+            let Ok(run) = lease.run(&id) else {
+                cards.push(RunCard {
+                    id,
+                    branch: String::new(),
+                    parent: None,
+                    checkpoints: Vec::new(),
+                    damaged_checkpoints: Vec::new(),
+                    damaged: true,
+                    archived: false,
+                    exact_resume: false,
+                });
+                continue;
             };
+            let summary = lease.checkpoint_summary(&id).unwrap_or_else(|_| {
+                pensieve_project::checkpoint::CheckpointSummary {
+                    healthy_steps: Vec::new(),
+                    damaged_steps: Vec::new(),
+                    exact_resume: false,
+                }
+            });
             let archived = run
                 .metrics
                 .last()
@@ -1258,15 +1290,18 @@ impl Studio {
                 id,
                 branch: run.config.branch,
                 parent: run.config.parent_run,
-                checkpoints,
-                damaged,
+                checkpoints: summary.healthy_steps,
+                damaged_checkpoints: summary.damaged_steps.clone(),
+                damaged: !summary.damaged_steps.is_empty(),
                 archived,
+                exact_resume: summary.exact_resume,
             });
         }
         cards.sort_by(|left, right| left.id.cmp(&right.id));
         Ok(cards)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn exact_resume_active(&self) -> bool {
         self.document
             .mounted
@@ -2019,6 +2054,7 @@ pub(crate) struct Studio {
     project: Option<pensieve_ui::project::Desktop<pensieve_project::Project>>,
     pub(crate) asset_panel: pensieve_ui::AssetPanel,
     released_assets: Vec<ReleasedAsset>,
+    released_project_id: Option<String>,
     run_selected: Option<String>,
     replace_confirmation: Option<(Target, pensieve_application::viewer::PointVersion)>,
     shared_toast: Option<(String, Instant)>,
@@ -2389,6 +2425,7 @@ impl Studio {
                 .map(|p| pensieve_ui::project::Desktop::startup(&p)),
             asset_panel: Default::default(),
             released_assets: Vec::new(),
+            released_project_id: None,
             run_selected: None,
             replace_confirmation: None,
             shared_toast: None,
@@ -2916,6 +2953,82 @@ impl Studio {
         }
     }
 
+    fn remount_error_key(error: &ProjectError) -> &'static str {
+        match error {
+            ProjectError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                "project.remount_source_missing"
+            }
+            ProjectError::Invalid(reason)
+                if reason.contains("missing")
+                    || reason.contains("not found")
+                    || reason.contains("scene asset")
+                    || reason.contains("asset version") =>
+            {
+                "project.remount_source_missing"
+            }
+            ProjectError::Invalid(reason)
+                if reason.contains("checksum")
+                    || reason.contains("manifest")
+                    || reason.contains("Gaussian")
+                    || reason.contains("chunk") =>
+            {
+                "project.remount_checksum_failed"
+            }
+            _ => "project.remount_failed",
+        }
+    }
+
+    fn remount_asset(&mut self, version: pensieve_scene::PointVersion) -> Result<(), ProjectError> {
+        let (snapshot, parent, sources) = {
+            let project = self
+                .document
+                .mounted
+                .as_ref()
+                .and_then(|mounted| mounted.lease.as_ref())
+                .ok_or(ProjectError::Invalid("project lease missing"))?;
+            let asset = project.gaussian_asset(version)?;
+            let snapshot = asset
+                .points
+                .snapshot_at(version)
+                .map_err(|_| ProjectError::Invalid("Gaussian asset history missing"))?;
+            let lineage = asset.index.lineage;
+            let sources = if lineage.sources.is_empty() {
+                lineage.parent_version.into_iter().collect()
+            } else {
+                lineage
+                    .sources
+                    .iter()
+                    .map(|source| source.version)
+                    .collect()
+            };
+            (snapshot, lineage.parent_version, sources)
+        };
+        self.preflight_snapshot_budget(std::slice::from_ref(&snapshot))?;
+        let resident = self
+            .viewer
+            .gpu()
+            .asset_store()
+            .get(version.asset)
+            .is_some_and(|host| host.points().version() == version);
+        if !resident {
+            if self.viewer.gpu().asset_store().get(version.asset).is_some() {
+                return Err(ProjectError::Invalid("GPU asset version conflict"));
+            }
+            self.upload_persisted_snapshot(version, snapshot)?;
+        }
+        if let Err(error) = self.viewer.remount_asset(version, parent, sources) {
+            if !resident {
+                let _ = self.viewer.gpu().release_asset(version.asset);
+                self.viewer.collect_released_assets();
+            }
+            return Err(ProjectError::Invalid(match error {
+                pensieve_gpu::AssetError::Missing(_) => "GPU asset missing after remount",
+                _ => "GPU asset remount failed",
+            }));
+        }
+        Ok(())
+    }
+
     fn asset_action(&mut self, action: AssetAction, ctx: &egui::Context) {
         self.scene_bridge.set_read_only(self.scene_read_only());
         if let Some(reason) = self.asset_blocked() {
@@ -2942,6 +3055,7 @@ impl Studio {
         let replaces_points =
             matches!(action, AssetAction::Replace(..) | AssetAction::Reimport(..));
         let history_before = self.scene_bridge.cursor();
+        let mut remount_failure = None;
         let result = match action {
             AssetAction::Instantiate(version) => self
                 .scene_bridge
@@ -2967,12 +3081,19 @@ impl Studio {
                         pensieve_ui::WelcomeCard::Model,
                     ));
                 }),
+            AssetAction::Reload(version) | AssetAction::Remount(version) => {
+                self.remount_asset(version).map_err(|error| {
+                    remount_failure = Some(Self::remount_error_key(&error));
+                    scene_bridge::SceneBridgeError::Gpu(error.to_string())
+                })
+            }
         };
         if result.is_ok() && self.scene_bridge.cursor() > history_before {
             self.note_history_operation(HistoryKind::Scene);
         }
         if let Err(error) = result {
-            self.shell.warning = Some(Self::asset_error_key(&error));
+            self.shell.warning =
+                Some(remount_failure.unwrap_or_else(|| Self::asset_error_key(&error)));
         } else if replaces_points {
             self.clear_stale_point_selections();
             let nodes = self

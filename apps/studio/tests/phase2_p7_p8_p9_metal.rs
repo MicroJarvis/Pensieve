@@ -198,13 +198,13 @@ fn phase2_p7_p8_p9_real_darkroom_metal_paths() {
     assert_eq!(harness.studio.viewer.rows().len(), 2);
     assert_eq!(harness.studio.test_viewer_asset_count(), 1);
 
-    // A second mount releases the first GPU scene while preserving its scalar
-    // asset metadata for the unmounted asset catalog.
+    // A second mount must not leak the first project's scalar metadata into
+    // the active project catalog.
     harness.studio.test_mount_document(empty.clone());
     harness.settle();
     assert!(harness.studio.test_error_is_none());
     assert_eq!(harness.studio.test_viewer_asset_count(), 0);
-    assert!(harness.studio.test_released_asset_count() > 0);
+    assert_eq!(harness.studio.test_released_asset_count(), 0);
 
     // The History dock is the production dark-room run/branch surface and is
     // read-only when no project run records are present.

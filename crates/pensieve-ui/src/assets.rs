@@ -209,10 +209,11 @@ impl AssetPanel {
             let selected = self.browsing == Some(version);
             let metadata = card.state == AssetState::Metadata;
             let unavailable = blocked.or(match card.state {
-                AssetState::Metadata => Some("asset.metadata_hint"),
+                AssetState::Metadata => None,
                 AssetState::Training => Some("asset.lock"),
                 _ => None,
             });
+            let instantiate_hint = unavailable.or((metadata).then_some("asset.metadata_hint"));
             let replace_hint = match target {
                 None => Some("asset.need_instance"),
                 Some(t) if t.expected == version => Some("asset.same"),
@@ -256,7 +257,7 @@ impl AssetPanel {
                                 if let Some(a) = self.action(
                                     ui,
                                     tr("asset.instantiate"),
-                                    unavailable.map(tr),
+                                    instantiate_hint.map(tr),
                                     Some(AssetAction::Instantiate(version)),
                                 ) {
                                     action = Some(a);
@@ -272,8 +273,14 @@ impl AssetPanel {
                             });
                             ui.horizontal_wrapped(|ui| {
                                 if metadata {
-                                    ui.add_enabled(false, Button::new(tr("asset.reload")))
-                                        .on_disabled_hover_text(tr("asset.metadata_hint"));
+                                    if let Some(a) = self.action(
+                                        ui,
+                                        tr("asset.reload"),
+                                        blocked.map(tr),
+                                        Some(AssetAction::Reload(version)),
+                                    ) {
+                                        action = Some(a);
+                                    }
                                 } else if let Some(t) = target.filter(|t| t.expected == version)
                                     && let Some(a) = self.action(
                                         ui,

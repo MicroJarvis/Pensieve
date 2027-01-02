@@ -407,6 +407,16 @@ entries![
         "重新挂载前未找到源模型或版本。当前场景、节点和历史保持不变。",
         "The source model or version is missing. The current scene, nodes, and history were left unchanged."
     ),
+    (
+        "project.remount_checksum_failed",
+        "源模型或高斯块校验失败。当前场景、节点和历史保持不变。",
+        "The source model or Gaussian chunk checksum failed. The current scene, nodes, and history were left unchanged."
+    ),
+    (
+        "project.remount_failed",
+        "重新挂载失败。当前场景、节点和历史保持不变。",
+        "GPU remount failed. The current scene, nodes, and history were left unchanged."
+    ),
     ("runs.title", "训练运行与分支", "Training runs and branches"),
     ("runs.id", "运行 {id}", "Run {id}"),
     (
@@ -431,6 +441,23 @@ entries![
         "runs.read_only",
         "Run 检查不会修改场景。",
         "Run inspection never edits the scene."
+    ),
+    (
+        "runs.damaged_checkpoints",
+        "损坏检查点：{steps}",
+        "Damaged checkpoints: {steps}"
+    ),
+    ("runs.ancestry", "血缘：{chain}", "Lineage: {chain}"),
+    ("runs.resume", "继续训练", "Resume training"),
+    (
+        "runs.no_checkpoint",
+        "没有可验证的检查点",
+        "No verified checkpoint is available"
+    ),
+    (
+        "runs.resume_unavailable",
+        "续训入口将在检查点工作区中打开。",
+        "Resume entry opens from the checkpoint workspace."
     ),
     (
         "export.exact_resume_blocked",
@@ -813,12 +840,6 @@ entries![
     ("training.resume", "继续", "Resume"),
     ("training.stop", "停止", "Stop"),
     ("training.cancel", "取消", "Cancel"),
-    ("training.close", "关闭", "Close"),
-    (
-        "training.close_blocked",
-        "训练仍在进行，已保留当前进度。请先停止并安全关闭。",
-        "Training is still running. Current progress is retained. Stop it before closing safely."
-    ),
     (
         "training.browse",
         "返回浏览 / 最小化",

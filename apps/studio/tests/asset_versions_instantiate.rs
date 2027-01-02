@@ -323,8 +323,7 @@ mod metal {
         click(d, "#17  Cedar");
         assert_eq!(d.native.app.asset_panel.browsing(), Some(v1));
         assert!(!d.native.app.exit_dirty());
-        d.dwell(card(d, "Reload to GPU", 1));
-        d.label(i18n::text("asset.metadata_hint", Language::En).unwrap());
+        d.label(i18n::text("asset.reload", Language::En).unwrap());
         d.snapshot("mounted-generations");
         println!("C6 disk library #17 v0.0 and v1.1, restored scene asset and verified lineage");
     }
@@ -753,14 +752,14 @@ mod metal {
                 let tr = |key| i18n::text(key, lang).unwrap();
                 d.label(tr("asset.metadata"));
                 d.label("456 B");
-                for (key, index) in [
-                    ("asset.instantiate", 2),
-                    ("asset.replace", 2),
-                    ("asset.reload", 0),
-                ] {
-                    hover(d, card(d, tr(key), index), tr("asset.metadata_hint"));
+                hover(
+                    d,
+                    card(d, tr("asset.instantiate"), 2),
+                    tr("asset.metadata_hint"),
+                );
+                for key in ["asset.replace", "asset.reload"] {
+                    d.label(tr(key));
                 }
-                d.dwell(d.label(tr("asset.reload")));
                 d.snapshot(&format!("metadata-{lang:?}"));
             }
             println!(

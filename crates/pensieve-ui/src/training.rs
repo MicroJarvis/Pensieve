@@ -230,7 +230,6 @@ pub enum Action {
     Resume,
     Stop,
     Cancel,
-    Close,
     BackToBrowse,
     StopAndClose,
 }
@@ -287,11 +286,6 @@ pub fn panel(
             && ui.button(label("training.stop_close", language)).clicked()
         {
             action = Some(Action::StopAndClose);
-        }
-        if !matches!(state, RunState::Running | RunState::Paused)
-            && ui.button(label("training.close", language)).clicked()
-        {
-            action = Some(Action::Close);
         }
     });
     ui.label(label("training.preview_hint", language));

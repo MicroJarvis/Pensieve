@@ -126,6 +126,15 @@ pub struct Position {
     pub loss_bits: u32,
 }
 
+/// Per-run checkpoint health used by the Studio read-only run directory.
+/// Healthy steps remain inspectable when another step is damaged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointSummary {
+    pub healthy_steps: Vec<u32>,
+    pub damaged_steps: Vec<u32>,
+    pub exact_resume: bool,
+}
+
 fn check_payload(
     c: &Contract,
     step: u32,
@@ -295,6 +304,28 @@ impl Project {
             directory::read(self, &config, step)?;
         }
         Ok(steps)
+    }
+
+    /// Verify each checkpoint independently and retain healthy steps when a
+    /// sibling directory is missing, corrupt, or bound to another contract.
+    pub fn checkpoint_summary(&self, run: &str) -> Result<CheckpointSummary> {
+        let config = self.run(run)?.config;
+        let mut summary = CheckpointSummary::default();
+        for step in directory::steps(self, run)? {
+            match directory::read(self, &config, step) {
+                Ok(checkpoint) => {
+                    summary.healthy_steps.push(step);
+                    let path = checkpoint.index.identity.contract(&config)?.path;
+                    summary.exact_resume |=
+                        matches!(path, TrainingPath::Internal | TrainingPath::Replacement);
+                }
+                Err(_) => summary.damaged_steps.push(step),
+            }
+        }
+        if !summary.healthy_steps.is_empty() && self.entry.is_none() {
+            return Err(Invalid("unpublished checkpoint"));
+        }
+        Ok(summary)
     }
 
     /// None means a valid but absent target. Zero, invalid and damaged

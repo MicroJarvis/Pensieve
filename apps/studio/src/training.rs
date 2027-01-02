@@ -86,7 +86,7 @@ impl Run {
                     self.sample = None;
                 }
             }
-            Action::Start | Action::Close | Action::BackToBrowse | Action::StopAndClose => {
+            Action::Start | Action::BackToBrowse | Action::StopAndClose => {
                 unreachable!("workspace lifecycle")
             }
         }
@@ -512,17 +512,6 @@ impl Workspace {
             language,
         ) {
             match action {
-                Action::Close => {
-                    if pending || matches!(status, RunState::Running | RunState::Paused) {
-                        self.error = Some(
-                            pensieve_ui::i18n::text("training.close_blocked", language)
-                                .unwrap()
-                                .to_owned(),
-                        );
-                    } else {
-                        return Err(());
-                    }
-                }
                 Action::BackToBrowse => self.hide_requested = true,
                 Action::StopAndClose => {
                     if let Some(worker) = &self.worker {
