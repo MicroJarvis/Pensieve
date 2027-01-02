@@ -118,12 +118,15 @@ pub struct PhotoTrainer {
     sh_degree_interval: u32,
     progressive_resolution: ProgressiveResolutionConfig,
     visible_only_adam: bool,
-    target_cache: resolution::DownsampledTargetCache,
+    target_cache: resolution::GpuTargetCache,
     densify_stats: Option<densify::DensifyStats>,
     last_refine: Option<RefineSummary>,
+    last_observed_loss: Option<f32>,
+    bounds_dirty: bool,
     refine_count: u32,
     _charge: Allocation,
     _densify_charge: Option<Allocation>,
+    _adam_pool_charge: Option<Allocation>,
 }
 
 impl BrushViewer {
@@ -201,12 +204,15 @@ impl BrushViewer {
             sh_degree_interval: 0,
             progressive_resolution: ProgressiveResolutionConfig::disabled(),
             visible_only_adam: false,
-            target_cache: resolution::DownsampledTargetCache::default(),
+            target_cache: resolution::GpuTargetCache::default(),
             densify_stats: None,
             last_refine: None,
+            last_observed_loss: None,
+            bounds_dirty: false,
             refine_count: 0,
             _charge: charge.commit(),
             _densify_charge: None,
+            _adam_pool_charge: None,
         })
     }
 }
@@ -310,8 +316,23 @@ impl PhotoTrainer {
         self.refine_count
     }
 
+    pub fn clear_target_cache(&mut self) {
+        self.target_cache.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adam_capacity(&self) -> usize {
+        self.adam.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn densify_stats_capacity(&self) -> Option<usize> {
+        self.densify_stats.as_ref().map(|s| s.capacity())
+    }
+
     pub fn step(&mut self, view: &View, rates: LearningRates) -> Result<StepMetrics, Error> {
-        self.advance_photo(view, rates, None, true)
+        let (metrics, _) = self.advance_photo(view, rates, None, true, true)?;
+        Ok(metrics)
     }
 
     fn ensure_densify_stats(&mut self) -> Result<(), Error> {
@@ -335,7 +356,8 @@ impl PhotoTrainer {
         rates: LearningRates,
         capture: Option<&mut adam::Capture>,
         allow_refine: bool,
-    ) -> Result<StepMetrics, Error> {
+        read_loss: bool,
+    ) -> Result<(StepMetrics, Option<f32>), Error> {
         rates.validate().map_err(|e| format!("{e:?}"))?;
         let scene = view.camera();
         let full_size = scene.intrinsics.size();
@@ -346,7 +368,6 @@ impl PhotoTrainer {
         let render_scene = if size != full_size {
             resolution::scale_camera_for_size(scene, size)?
         } else {
-            self.target_cache.clear();
             scene
         };
         let camera = RenderCamera::try_from(render_scene)?;
@@ -368,33 +389,50 @@ impl PhotoTrainer {
             size,
             Vec3::ZERO,
         ));
-        let objective = if size != full_size
-            && let Some((stage_id, _)) = stage
-        {
-            let packed = self
-                .target_cache
-                .get_or_downsample(stage_id, view, full_size, size)?;
-            densify::photo_rgb_loss_from_packed_slice(
+        let objective = if size.x >= MIN_SSIM_SIDE && size.y >= MIN_SSIM_SIDE {
+            let target_stage = if size != full_size
+                && let Some((stage_id, _)) = stage
+            {
+                resolution::TargetStage::Downsampled(stage_id)
+            } else {
+                resolution::TargetStage::Full
+            };
+            let gt_packed = self.target_cache.get_or_upload(
+                target_stage,
+                view,
+                full_size,
+                size,
+                &output.img.device().inner(),
+            )?;
+            densify::composite_rgb_loss_from_packed(
                 output.img,
-                &packed,
+                gt_packed,
                 size,
                 self.densification.ssim_weight,
-            )?
+            )
         } else {
+            self.target_cache.clear();
             densify::photo_rgb_loss(output.img, view, full_size, self.densification.ssim_weight)?
         };
-        let scalar = objective.clone().inner();
+        let scalar = read_loss.then(|| objective.clone().inner());
         let mut gradients = block_on(render_model.bwd_validate(objective));
-        let raw_loss: f32 = scalar.try_into_scalar()?;
-        if !raw_loss.is_finite() {
-            return Err("non-finite RGB loss".into());
-        }
-        // Clamp tiny negative floating-point rounding near exact-match (0.0).
-        let loss = if raw_loss < 0.0 && raw_loss > -1e-4 {
-            0.0
+        let observed_loss = if let Some(scalar) = scalar {
+            let raw_loss: f32 = scalar.try_into_scalar()?;
+            if !raw_loss.is_finite() {
+                return Err("non-finite RGB loss".into());
+            }
+            // Clamp tiny negative floating-point rounding near exact-match (0.0).
+            let loss = if raw_loss < 0.0 && raw_loss > -1e-4 {
+                0.0
+            } else {
+                raw_loss
+            };
+            self.last_observed_loss = Some(loss);
+            Some(loss)
         } else {
-            raw_loss
+            None
         };
+        let loss = observed_loss.unwrap_or_else(|| self.last_observed_loss.unwrap_or(0.0));
         let refine_weight = output
             .refine_weight_holder
             .grad_remove(&mut gradients)
@@ -493,9 +531,12 @@ impl PhotoTrainer {
                     bounds: &mut self.bounds,
                     param_charge: &mut self._charge,
                     stats_charge: &mut self._densify_charge,
+                    adam_pool_charge: &mut self._adam_pool_charge,
+                    target_cache: &mut self.target_cache,
                 })?
             {
                 self.last_refine = Some(summary);
+                self.bounds_dirty = true;
                 self.refine_count = self.refine_count.saturating_add(1);
             }
         } else if step > self.densification.refine_stop {
@@ -503,11 +544,14 @@ impl PhotoTrainer {
             self._densify_charge = None;
         }
 
-        Ok(StepMetrics {
-            revision: ModelRevision(step.into()),
-            loss,
-            visible: num_visible,
-        })
+        Ok((
+            StepMetrics {
+                revision: ModelRevision(step.into()),
+                loss,
+                visible: num_visible,
+            },
+            observed_loss,
+        ))
     }
 
     pub fn snapshot(&self, step: u32) -> Result<PackedGaussians, Error> {

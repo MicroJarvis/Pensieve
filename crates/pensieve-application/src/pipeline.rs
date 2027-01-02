@@ -548,6 +548,7 @@ fn train(
     let mut rendered: Option<(Telemetry, Navigation, [u32; 2], PreviewQuality)> = None;
     let mut last = None;
     let mut sequence = 0;
+    let mut needs_flush = false;
     job.stage(Stage::Training);
     loop {
         if let Err(error) = job.check() {
@@ -563,6 +564,11 @@ fn train(
         if !completed {
             match (job.observer.control(), queue.session().state()) {
                 (Control::Stop, RunState::Running | RunState::Paused) => {
+                    if needs_flush && queue.session().completed_steps() > 0 {
+                        boundary
+                            .flush()
+                            .map_err(|error| format!("photo stop flush: {error:?}"))?;
+                    }
                     queue.session_mut().stop()?;
                     break;
                 }
@@ -571,6 +577,7 @@ fn train(
                     job.stage(Stage::Paused);
                     match boundary.lock_snapshot() {
                         Ok(snapshot) => {
+                            needs_flush = false;
                             job.observer.photo_snapshot_locked(config, &snapshot)?;
                             locked_snapshot = Some(snapshot);
                         }
@@ -606,6 +613,12 @@ fn train(
             let plan = job.observer.preview_plan(gpu);
             let changed = rendered != Some((sample, camera, plan.size, plan.quality));
             if changed {
+                if needs_flush {
+                    boundary
+                        .flush()
+                        .map_err(|error| format!("photo preview flush: {error:?}"))?;
+                    needs_flush = false;
+                }
                 sequence += 1;
                 queue.request_camera(sequence, camera);
                 let work = queue.dispatch_boundary().ok_or("missing camera ticket")?;
@@ -622,6 +635,11 @@ fn train(
             }
         }
         if completed {
+            if needs_flush && queue.session().completed_steps() > 0 {
+                boundary
+                    .flush()
+                    .map_err(|error| format!("photo final flush: {error:?}"))?;
+            }
             break;
         }
         if paused {
@@ -634,6 +652,11 @@ fn train(
             .ok_or("missing optimizer ticket")?;
         let task = work.training_task().ok_or("wrong training dispatch")?;
         let view = &train_views[(task.step() as usize - 1) % train_views.len()];
+        let read_loss = task.step() == 1
+            || task.step() == config.max_steps
+            || task.step().is_multiple_of(100)
+            || job.observer.camera().is_some()
+            || job.observer.control() != Control::Run;
         let result: Result<StepOutcome, TrainingFailure> = (|| {
             let sample = boundary
                 .begin_step()
@@ -641,21 +664,21 @@ fn train(
             if sample.0 != view.id().0 {
                 return Err(TrainingFailure::Message("photo sampler drift".into()));
             }
-            let report = boundary
-                .finish_step_detailed()
+            let (report, observed_loss) = boundary
+                .finish_step_with_loss_readback(read_loss)
                 .map_err(TrainingFailure::Message)?;
-            if report.step != task.step() || !report.loss.is_finite() {
+            if report.step != task.step() || observed_loss.is_some_and(|l| !l.is_finite()) {
                 return Err(TrainingFailure::Message("invalid step telemetry".into()));
             }
-            boundary
-                .flush()
-                .map_err(|error| TrainingFailure::Message(format!("{error:?}")))?;
             Ok(StepOutcome {
                 revision: Some(ModelRevision(report.step.into())),
-                loss: Some(report.loss),
+                loss: observed_loss,
                 visible: Some(report.visible),
             })
         })();
+        if result.is_ok() {
+            needs_flush = true;
+        }
         let record = queue.complete_training(&work, task, result)?;
         let sample = Telemetry {
             step: record.step,
@@ -664,7 +687,9 @@ fn train(
             elapsed: started.elapsed(),
         };
         job.report.step = sample.step;
-        job.report.loss = sample.loss;
+        if sample.loss.is_some() {
+            job.report.loss = sample.loss;
+        }
         last = Some(sample);
         job.observer.step(sample);
     }

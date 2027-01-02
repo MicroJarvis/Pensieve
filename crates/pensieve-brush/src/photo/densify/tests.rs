@@ -1228,25 +1228,28 @@ mod metal {
                             cfg.opacity_reset_value
                         );
                     }
+                    let cap_after = trainer.adam.capacity();
+                    assert_eq!(trainer.adam.active_len, n_after);
+                    assert!(cap_after >= n_after);
                     assert_eq!(
                         trainer.adam.transform.as_ref().unwrap().first.dims(),
-                        [n_after, 10]
+                        [cap_after, 10]
                     );
                     assert_eq!(
                         trainer.adam.transform.as_ref().unwrap().second.dims(),
-                        [n_after, 10]
+                        [cap_after, 10]
                     );
                     assert_eq!(
                         trainer.adam.color.as_ref().unwrap().first.dims(),
-                        [n_after, 1, 3]
+                        [cap_after, 1, 3]
                     );
                     assert_eq!(
                         trainer.adam.opacity.as_ref().unwrap().first.dims(),
-                        [n_after]
+                        [cap_after]
                     );
                     assert_eq!(
                         trainer.adam.opacity.as_ref().unwrap().second.dims(),
-                        [n_after]
+                        [cap_after]
                     );
 
                     // Subsequent steps (5..=10): second refine at step 8 must NOT reset opacity
@@ -1401,13 +1404,16 @@ mod metal {
                         0,
                         "inactive degree 2-3 SH bands must remain strictly zero at step 4"
                     );
+                    let cap4 = trainer.adam.capacity();
+                    assert_eq!(trainer.adam.active_len, n4);
+                    assert!(cap4 >= n4);
                     assert_eq!(
                         trainer.adam.color.as_ref().unwrap().first.dims(),
-                        [n4, sh_count, 3]
+                        [cap4, sh_count, 3]
                     );
                     assert_eq!(
                         trainer.adam.color.as_ref().unwrap().second.dims(),
-                        [n4, 1, 1]
+                        [cap4, 1, 1]
                     );
 
                     // Steps 5..=6: active_sh_degree == 2 (bands 0..9).
@@ -1440,13 +1446,16 @@ mod metal {
                         band_nonzero(snap8.sh(), n8, 9, 16) > 0,
                         "expected degree-3 SH bands updated by step 8"
                     );
+                    let cap8 = trainer.adam.capacity();
+                    assert_eq!(trainer.adam.active_len, n8);
+                    assert!(cap8 >= n8);
                     assert_eq!(
                         trainer.adam.color.as_ref().unwrap().first.dims(),
-                        [n8, sh_count, 3]
+                        [cap8, sh_count, 3]
                     );
                     assert_eq!(
                         trainer.adam.color.as_ref().unwrap().second.dims(),
-                        [n8, 1, 1]
+                        [cap8, 1, 1]
                     );
                     snap8
                 };
@@ -1651,7 +1660,189 @@ mod metal {
                         parent.opacity_logit.to_bits(),
                         child.opacity_logit.to_bits()
                     );
+
+                    // CPU zero-readback bounds must match post-refine GPU transforms AABB.
+                    let gpu_bounds = compute_bounds_from_transforms(
+                        post.transforms(),
+                        (DVec3::ZERO, DVec3::ZERO),
+                    );
+                    assert!(
+                        (trainer.bounds.0 - gpu_bounds.0).length() < 1e-4
+                            && (trainer.bounds.1 - gpu_bounds.1).length() < 1e-4,
+                        "CPU refine bounds {:?} vs GPU {:?}",
+                        trainer.bounds,
+                        gpu_bounds
+                    );
                 }
+                drop(brush);
+                assert_four_ledgers_zero(&gpu);
+            },
+        );
+    }
+
+    #[test]
+    fn preallocated_pool_reuse_and_deferred_loss_equivalence_metal() {
+        run_in_child(
+            "preallocated_pool_reuse_and_deferred_loss_equivalence_metal",
+            "PENSIEVE_A6_POOL_EQUIV_CHILD",
+            || {
+                let source =
+                    block_on(pensieve_gpu::Source::request(wgpu::Backends::METAL)).unwrap();
+                let gpu = Gpu::register(block_on(source.open()).unwrap()).unwrap();
+                let (brush, preview) = BrushViewer::attach(&gpu).unwrap();
+                drop(preview);
+
+                let (_dir, base_model, views, binding) =
+                    pensieve_application::pipeline::metal_photo_fixture(128).unwrap();
+                let initial = pensieve_application::TrainingConfig::default().rates;
+                let steps = 8_u32;
+                let schedule =
+                    pensieve_engine::retrain::Schedule::with_position_decay(initial, steps, 0.05);
+                let prog_res = crate::ProgressiveResolutionConfig {
+                    enabled: true,
+                    coarse_scale: 0.5,
+                    coarse_end_step: 4,
+                    medium_scale: 0.75,
+                    medium_end_step: 6,
+                    min_source_edge: crate::MIN_PROGRESSIVE_SOURCE_EDGE,
+                    min_scaled_edge: crate::MIN_PROGRESSIVE_SCALED_EDGE,
+                };
+                let refine_cfg = DensificationConfig {
+                    enabled: true,
+                    refine_start: 4,
+                    refine_every: 4,
+                    refine_stop: 8,
+                    growth_grad_threshold: 1e-6,
+                    split_scale_fraction: 0.01,
+                    growth_select_fraction: 0.5,
+                    min_growth_opacity: 0.05,
+                    max_growth_fraction: 0.5,
+                    evidence_vis_prior: 4.0,
+                    prune_opacity_threshold: 0.005,
+                    max_world_scale_multiplier: 10.0,
+                    max_screen_radius: 0.5,
+                    max_splats: 64,
+                    min_splats: 1,
+                    adam_prune_fraction: 0.0,
+                    opacity_reset_every: 0,
+                    opacity_reset_stop: 0,
+                    opacity_reset_value: 0.05,
+                    ssim_weight: DEFAULT_SSIM_WEIGHT,
+                };
+
+                // Run A: synchronous per-step loss readback + per-step flush (A5 contract).
+                let (sync_loss_1, sync_loss_8, sync_snap) = {
+                    let mut trainer = brush
+                        .photo_trainer(binding.run, base_model.clone().into())
+                        .unwrap()
+                        .with_densification(refine_cfg)
+                        .unwrap()
+                        .with_progressive_resolution(prog_res)
+                        .unwrap()
+                        .with_visible_only_adam(true);
+                    let mut gate = trainer
+                        .adaptive_step_boundary(&gpu, binding.clone(), &views, schedule)
+                        .unwrap();
+                    let mut loss_1 = 0.0_f32;
+                    let mut loss_8 = 0.0_f32;
+                    for step in 1..=steps {
+                        gate.begin_step().unwrap();
+                        let report = gate.finish_step().unwrap();
+                        gate.flush().unwrap();
+                        if step == 1 {
+                            loss_1 = report.loss;
+                        }
+                        if step == steps {
+                            loss_8 = report.loss;
+                        }
+                    }
+                    let snap = gate.capture().unwrap();
+                    (loss_1, loss_8, snap)
+                };
+
+                // Run B: deferred scalar loss readback + on-demand final flush (A6 hot path).
+                let (def_loss_1, def_loss_8, def_snap) = {
+                    let mut trainer = brush
+                        .photo_trainer(binding.run, base_model.into())
+                        .unwrap()
+                        .with_densification(refine_cfg)
+                        .unwrap()
+                        .with_progressive_resolution(prog_res)
+                        .unwrap()
+                        .with_visible_only_adam(true);
+                    let mut gate = trainer
+                        .adaptive_step_boundary(&gpu, binding, &views, schedule)
+                        .unwrap();
+                    let mut loss_1 = 0.0_f32;
+                    let mut loss_8 = 0.0_f32;
+                    for step in 1..=steps {
+                        gate.begin_step().unwrap();
+                        let read_loss = step == 1 || step == steps;
+                        let (report, observed) =
+                            gate.finish_step_with_loss_readback(read_loss).unwrap();
+                        if read_loss {
+                            assert!(observed.is_some());
+                        } else {
+                            assert!(observed.is_none());
+                        }
+                        if step == 1 {
+                            loss_1 = report.loss;
+                        }
+                        if step == steps {
+                            loss_8 = report.loss;
+                        }
+                    }
+                    gate.flush().unwrap();
+
+                    let live = gate.preview_trainer().unwrap();
+                    // Preallocated Adam + DensifyStats pools must hold >= active_n rows.
+                    assert!(live.adam_capacity() >= live.num_splats());
+                    assert!(
+                        live.densify_stats_capacity()
+                            .is_some_and(|cap| cap >= live.num_splats())
+                    );
+                    assert_eq!(
+                        live.densify_stats.as_ref().unwrap().active_len(),
+                        live.num_splats()
+                    );
+                    // GPU target cache must have reused views and evicted downsampled stages.
+                    assert!(live.target_cache.hits() > 0);
+                    assert!(live.target_cache.misses() > 0);
+                    assert_eq!(
+                        live.target_cache.active_stage(),
+                        Some(crate::photo::resolution::TargetStage::Full)
+                    );
+                    assert!(!live.target_cache.contains_size(64, 64));
+                    assert!(!live.target_cache.contains_size(96, 96));
+
+                    let snap = gate.capture().unwrap();
+                    (loss_1, loss_8, snap)
+                };
+
+                // Strict numerical equivalence between synchronous A5 path and A6 deferred-loss path.
+                assert!((def_loss_1 - sync_loss_1).abs() < 1e-5);
+                assert!((def_loss_8 - sync_loss_8).abs() < 1e-5);
+                assert_eq!(def_snap.model.len(), sync_snap.model.len());
+                for (&a, &b) in def_snap
+                    .model
+                    .transforms()
+                    .iter()
+                    .zip(sync_snap.model.transforms())
+                {
+                    assert!((a - b).abs() < 1e-5, "transform drift: {a} vs {b}");
+                }
+                for (&a, &b) in def_snap.model.sh().iter().zip(sync_snap.model.sh()) {
+                    assert!((a - b).abs() < 1e-5, "sh drift: {a} vs {b}");
+                }
+                for (&a, &b) in def_snap
+                    .model
+                    .opacity_logits()
+                    .iter()
+                    .zip(sync_snap.model.opacity_logits())
+                {
+                    assert!((a - b).abs() < 1e-5, "opacity drift: {a} vs {b}");
+                }
+
                 drop(brush);
                 assert_four_ledgers_zero(&gpu);
             },

@@ -78,8 +78,11 @@ impl Adam {
         let data = |p: &Plane| TensorData::new(p.values.clone(), p.shape.clone());
         let [t, c, o] = &moments.first;
         let [tt, cc, oo] = &moments.second;
+        let n = o.shape.first().copied().unwrap_or(0);
         Adam {
             updates,
+            active_len: n,
+            capacity: n,
             transform: Some(Moments {
                 first: Tensor::from_data(data(t), &device),
                 second: Tensor::from_data(data(tt), &device),
@@ -403,10 +406,43 @@ impl Adam {
     fn readback(&self) -> Result<Option<AdamState>, StepError> {
         let state = match (&self.transform, &self.color, &self.opacity) {
             (None, None, None) => None,
-            (Some(a), Some(b), Some(c)) => Some(AdamState {
-                first: [read(&a.first)?, read(&b.first)?, read(&c.first)?],
-                second: [read(&a.second)?, read(&b.second)?, read(&c.second)?],
-            }),
+            (Some(a), Some(b), Some(c)) => {
+                let n = self.active_len;
+                let a1 = if a.first.dims()[0] > n {
+                    a.first.clone().slice(s![0..n, ..])
+                } else {
+                    a.first.clone()
+                };
+                let a2 = if a.second.dims()[0] > n {
+                    a.second.clone().slice(s![0..n, ..])
+                } else {
+                    a.second.clone()
+                };
+                let b1 = if b.first.dims()[0] > n {
+                    b.first.clone().slice(s![0..n, .., ..])
+                } else {
+                    b.first.clone()
+                };
+                let b2 = if b.second.dims()[0] > n {
+                    b.second.clone().slice(s![0..n, .., ..])
+                } else {
+                    b.second.clone()
+                };
+                let c1 = if c.first.dims()[0] > n {
+                    c.first.clone().slice(s![0..n])
+                } else {
+                    c.first.clone()
+                };
+                let c2 = if c.second.dims()[0] > n {
+                    c.second.clone().slice(s![0..n])
+                } else {
+                    c.second.clone()
+                };
+                Some(AdamState {
+                    first: [read(&a1)?, read(&b1)?, read(&c1)?],
+                    second: [read(&a2)?, read(&b2)?, read(&c2)?],
+                })
+            }
             _ => return Err(StepError::InvalidModel),
         };
         Ok(state)

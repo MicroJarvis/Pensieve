@@ -296,7 +296,7 @@ impl<'a> StepBoundary<'a> {
     }
 
     pub fn finish_step(&mut self) -> Result<StepReport, Rejection> {
-        let (report, _) = self.advance(false)?;
+        let (report, _, _) = self.advance(false, true)?;
         Ok(report)
     }
 
@@ -312,20 +312,44 @@ impl<'a> StepBoundary<'a> {
             })
     }
 
+    /// Finish the reserved photo step with optional scalar loss readback.
+    ///
+    /// When `read_loss` is `false`, the trainer skips the mid-step GPU->CPU
+    /// scalar loss synchronization (returning `observed_loss = None`) so
+    /// backward + selective Adam + stats accumulation execute without stalling
+    /// the Metal command pipeline.
+    pub fn finish_step_with_loss_readback(
+        &mut self,
+        read_loss: bool,
+    ) -> Result<(StepReport, Option<f32>), String> {
+        let (report, _, observed_loss) =
+            self.advance(false, read_loss)
+                .map_err(|rejection| match &self.last_error {
+                    Some(detail) => detail.clone(),
+                    None => format!("{rejection:?}"),
+                })?;
+        Ok((report, observed_loss))
+    }
+
     /// Transform, SH and opacity gradients, reduced SH square, and (only
     /// for fixed training) the three real refinement observations.
     pub fn audited_step(&mut self) -> Result<(StepReport, Vec<Plane>), Rejection> {
-        self.advance(true)
+        let (report, observed, _) = self.advance(true, true)?;
+        Ok((report, observed))
     }
 
-    fn advance(&mut self, audit: bool) -> Result<(StepReport, Vec<Plane>), Rejection> {
+    fn advance(
+        &mut self,
+        audit: bool,
+        read_loss: bool,
+    ) -> Result<(StepReport, Vec<Plane>, Option<f32>), Rejection> {
         self.last_error = None;
         let mut input = None;
         let mut photo = None;
-        let report = match (&mut self.source, &self.phase) {
+        let (report, observed_loss) = match (&mut self.source, &self.phase) {
             (Source::Fixed(f, _), Phase::Batch(id, batch)) => {
                 #[cfg(feature = "internal-training")]
-                if self.contract.split_step == Some(f.completed() + 1) {
+                let report = if self.contract.split_step == Some(f.completed() + 1) {
                     let (report, event) = split::advance(
                         f,
                         *id,
@@ -342,13 +366,15 @@ impl<'a> StepBoundary<'a> {
                             self.last_error = Some(format!("{error:?}"));
                             Self::step_error(error)
                         })?
-                }
+                };
                 #[cfg(not(feature = "internal-training"))]
-                f.advance(*id, batch.as_ref(), audit.then_some(&mut input))
+                let report = f
+                    .advance(*id, batch.as_ref(), audit.then_some(&mut input))
                     .map_err(|error| {
                         self.last_error = Some(format!("{error:?}"));
                         Self::step_error(error)
-                    })?
+                    })?;
+                (report, Some(report.loss))
             }
             (Source::Photo(p, _), Phase::View(view)) => {
                 let rates = self
@@ -357,8 +383,14 @@ impl<'a> StepBoundary<'a> {
                     .rates(p.step)
                     .map_err(|_| Rejection::Configuration)?;
                 let allow_refine = self.adaptive_photo && !audit;
-                let metrics = p
-                    .advance_photo(view, rates, audit.then_some(&mut photo), allow_refine)
+                let (metrics, observed_loss) = p
+                    .advance_photo(
+                        view,
+                        rates,
+                        audit.then_some(&mut photo),
+                        allow_refine,
+                        read_loss || audit,
+                    )
                     .map_err(|error| {
                         self.last_error = Some(error.to_string());
                         Rejection::Readback
@@ -367,13 +399,16 @@ impl<'a> StepBoundary<'a> {
                     self.contract.initial_count = u64::from(p.model.num_splats());
                     self.contract.bounds = [p.bounds.0.to_array(), p.bounds.1.to_array()];
                 }
-                StepReport {
-                    step: p.step,
-                    sample: TrainingSample(view.id().0),
-                    rates,
-                    loss: metrics.loss,
-                    visible: metrics.visible,
-                }
+                (
+                    StepReport {
+                        step: p.step,
+                        sample: TrainingSample(view.id().0),
+                        rates,
+                        loss: metrics.loss,
+                        visible: metrics.visible,
+                    },
+                    observed_loss,
+                )
             }
             _ => return Err(Rejection::NotReady),
         };
@@ -389,7 +424,7 @@ impl<'a> StepBoundary<'a> {
             observed.extend(gradients);
             observed.push(square);
         }
-        Ok((report, observed))
+        Ok((report, observed, observed_loss))
     }
 
     fn committed(&self) -> Result<(), Rejection> {
@@ -442,6 +477,15 @@ impl<'a> StepBoundary<'a> {
             self.owner
                 .wait(None)
                 .map_err(|_| Rejection::Synchronization)?;
+            if self.adaptive_photo
+                && let Source::Photo(p, _) = &mut self.source
+                && p.bounds_dirty
+            {
+                p.bounds = densify::read_bounds_from_model(&p.model, p.bounds)
+                    .map_err(|_| Rejection::Readback)?;
+                self.contract.bounds = [p.bounds.0.to_array(), p.bounds.1.to_array()];
+                p.bounds_dirty = false;
+            }
             Ok(())
         })();
         if result.is_ok() {
@@ -456,6 +500,10 @@ impl<'a> StepBoundary<'a> {
     /// budget. A failed admission or readback drops the reservation and keeps
     /// the live trainer at its last committed step.
     pub fn lock_snapshot(&mut self) -> Result<Snapshot, Rejection> {
+        if let Source::Photo(p, _) = &mut self.source {
+            // Reclaim GPU target cache before reserving editing staging budget.
+            p.clear_target_cache();
+        }
         let t = self.source.trainer();
         let [n, k, channels] = t.model.sh_coeffs.val().dims();
         if channels != 3 || t.model.transforms.val().dims() != [n, 10] {
@@ -1138,7 +1186,10 @@ mod tests {
                 let report = cont_gate.finish_step().unwrap();
                 cont_gate.flush().unwrap();
                 if step >= 7 {
-                    assert_eq!(cont_gate.preview_trainer().unwrap().target_cache.len(), 0);
+                    let cache = &cont_gate.preview_trainer().unwrap().target_cache;
+                    assert_eq!(cache.active_stage(), Some(resolution::TargetStage::Full));
+                    assert!(!cache.contains_size(11, 11));
+                    assert!(!cache.contains_size(13, 13));
                 }
                 if cuts.contains(&step) {
                     saved_cuts.push((step, cont_gate.capture().unwrap(), report));
@@ -1177,7 +1228,13 @@ mod tests {
                     );
                 }
                 let res_final = res_gate.capture().unwrap();
-                assert_eq!(res_gate.preview_trainer().unwrap().target_cache.len(), 0);
+                let res_cache = &res_gate.preview_trainer().unwrap().target_cache;
+                assert_eq!(
+                    res_cache.active_stage(),
+                    Some(resolution::TargetStage::Full)
+                );
+                assert!(!res_cache.contains_size(11, 11));
+                assert!(!res_cache.contains_size(13, 13));
                 assert_eq!(
                     res_final
                         .model
@@ -1288,7 +1345,10 @@ mod tests {
                 let report = cont_gate.finish_step().unwrap();
                 cont_gate.flush().unwrap();
                 if step >= 7 {
-                    assert_eq!(cont_gate.preview_trainer().unwrap().target_cache.len(), 0);
+                    let cache = &cont_gate.preview_trainer().unwrap().target_cache;
+                    assert_eq!(cache.active_stage(), Some(resolution::TargetStage::Full));
+                    assert!(!cache.contains_size(11, 11));
+                    assert!(!cache.contains_size(13, 13));
                 }
                 if step == 3 {
                     cut_state = Some((cont_gate.capture().unwrap(), report));
@@ -1328,7 +1388,13 @@ mod tests {
                 );
             }
             let res_final = res_gate.capture().unwrap();
-            assert_eq!(res_gate.preview_trainer().unwrap().target_cache.len(), 0);
+            let res_cache = &res_gate.preview_trainer().unwrap().target_cache;
+            assert_eq!(
+                res_cache.active_stage(),
+                Some(resolution::TargetStage::Full)
+            );
+            assert!(!res_cache.contains_size(64, 64));
+            assert!(!res_cache.contains_size(96, 96));
             for (&a, &b) in res_final
                 .model
                 .transforms()

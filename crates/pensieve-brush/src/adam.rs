@@ -3,12 +3,13 @@
 use brush_render::Splats;
 use burn::{
     module::Param,
-    tensor::{Device, Gradients, IndexingUpdateOp::Assign, Int, Tensor, TensorData, s},
+    tensor::{Device, Gradients, Int, Tensor, TensorData, s},
 };
 use pensieve_engine::retrain::{Plane, Planes};
 use pensieve_engine::{LearningRates, PackedGaussians, StepError};
 use pollster::block_on;
 
+pub(crate) mod pool;
 mod selective;
 
 pub(super) type Capture = Option<(Planes, Plane)>;
@@ -16,6 +17,8 @@ pub(super) type Capture = Option<(Planes, Plane)>;
 #[derive(Default)]
 pub(super) struct Adam {
     pub(super) updates: u32,
+    pub(super) active_len: usize,
+    pub(super) capacity: usize,
     pub(super) transform: Option<Moments<2>>,
     pub(super) color: Option<Moments<3>>,
     pub(super) opacity: Option<Moments<1>>,
@@ -146,9 +149,45 @@ impl Adam {
         if let Some(input) = capture {
             *input = Some(([read(&t)?, read(&c)?, read(&o)?], read(&sh_square)?));
         }
-        let transform = Moments::advance::<AUDIT>(self.transform.as_ref(), t, None)?;
-        let color = Moments::advance::<AUDIT>(self.color.as_ref(), c, Some(sh_square))?;
-        let opacity = Moments::advance::<AUDIT>(self.opacity.as_ref(), o, None)?;
+        let prev_t = self.transform.as_ref().map(|m| Moments {
+            first: if m.first.dims()[0] > n {
+                m.first.clone().slice(s![0..n, ..])
+            } else {
+                m.first.clone()
+            },
+            second: if m.second.dims()[0] > n {
+                m.second.clone().slice(s![0..n, ..])
+            } else {
+                m.second.clone()
+            },
+        });
+        let prev_c = self.color.as_ref().map(|m| Moments {
+            first: if m.first.dims()[0] > n {
+                m.first.clone().slice(s![0..n, .., ..])
+            } else {
+                m.first.clone()
+            },
+            second: if m.second.dims()[0] > n {
+                m.second.clone().slice(s![0..n, .., ..])
+            } else {
+                m.second.clone()
+            },
+        });
+        let prev_o = self.opacity.as_ref().map(|m| Moments {
+            first: if m.first.dims()[0] > n {
+                m.first.clone().slice(s![0..n])
+            } else {
+                m.first.clone()
+            },
+            second: if m.second.dims()[0] > n {
+                m.second.clone().slice(s![0..n])
+            } else {
+                m.second.clone()
+            },
+        });
+        let transform = Moments::advance::<AUDIT>(prev_t.as_ref(), t, None)?;
+        let color = Moments::advance::<AUDIT>(prev_c.as_ref(), c, Some(sh_square))?;
+        let opacity = Moments::advance::<AUDIT>(prev_o.as_ref(), o, None)?;
 
         let mut columns = [rates.position as f32; 10];
         columns[3..7].fill(rates.rotation as f32);
@@ -177,6 +216,8 @@ impl Adam {
             model,
             Self {
                 updates: self.updates.checked_add(1).ok_or(StepError::Finished)?,
+                active_len: n,
+                capacity: n,
                 transform: Some(transform),
                 color: Some(color),
                 opacity: Some(opacity),
@@ -283,6 +324,16 @@ impl Adam {
             first: Tensor::zeros([n], &device),
             second: Tensor::zeros([n], &device),
         });
+        let cap = prev_o.first.dims()[0];
+        if cap < n
+            || prev_o.second.dims()[0] != cap
+            || prev_t.first.dims() != [cap, 10]
+            || prev_t.second.dims() != [cap, 10]
+            || prev_c.first.dims() != [cap, k, 3]
+            || prev_c.second.dims() != [cap, 1, 1]
+        {
+            return Err(StepError::InvalidModel);
+        }
 
         let t_param = take_param(&mut model.transforms, &ad_device);
         let (t_id, t_val, t_mapper) = t_param.consume();
@@ -354,6 +405,8 @@ impl Adam {
         );
 
         self.updates = next_updates;
+        self.active_len = n;
+        self.capacity = cap;
         self.transform = Some(Moments {
             first: new_t_first,
             second: new_t_second,
@@ -369,36 +422,147 @@ impl Adam {
         Ok(())
     }
 
-    /// Synchronize Adam first/second moments with a topology refinement:
-    /// optionally gather surviving rows, zero-reset modified split parents, and
-    /// append zero-initialized moments for cloned/split children.
-    pub(super) fn remap(
-        &mut self,
-        device: &Device,
-        kept: Option<&Tensor<1, Int>>,
-        reset_positions: Option<&Tensor<1, Int>>,
-        appended: usize,
-    ) {
-        if let Some(m) = self.transform.as_mut() {
-            remap_moments_2d(m, device, kept, reset_positions, appended);
-        }
-        if let Some(m) = self.color.as_mut() {
-            remap_moments_3d(m, device, kept, reset_positions, appended);
-        }
-        if let Some(m) = self.opacity.as_mut() {
-            remap_moments_1d(m, device, kept, reset_positions, appended);
-        }
+    pub(super) fn capacity(&self) -> usize {
+        self.capacity
     }
 
-    /// Read-only view of the Adam second moment (`exp_avg_sq`) for `raw_opacities`.
-    pub(super) fn opacity_second_moment(&self) -> Option<Tensor<1>> {
-        self.opacity.as_ref().map(|m| m.second.clone())
+    pub(super) fn has_moments(&self) -> bool {
+        self.transform.is_some() || self.color.is_some() || self.opacity.is_some()
+    }
+
+    /// Synchronize Adam first/second moments with a topology refinement using
+    /// preallocated capacity (`target_capacity >= final_n`):
+    ///
+    /// - When `pruned_count == 0` and `final_n <= current_capacity == target_capacity`,
+    ///   zeros reset parents and appended tail rows strictly in-place with zero
+    ///   GPU allocation and zero copies of surviving rows.
+    /// - Otherwise runs a single fused CubeCL `remap_rows` gather/zero-fill
+    ///   pass per moment tensor directly into `[target_capacity, ...]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn remap_pooled(
+        &mut self,
+        device: &Device,
+        old_n: usize,
+        final_n: usize,
+        target_capacity: usize,
+        pruned_count: usize,
+        remap_src_indices: Option<&Tensor<1, Int>>,
+        reset_positions: Option<&Tensor<1, Int>>,
+    ) {
+        if !self.has_moments() {
+            return;
+        }
+        let target_capacity = target_capacity.max(final_n);
+        if pruned_count == 0 && final_n <= self.capacity && target_capacity == self.capacity {
+            let (reset_idx, n_reset) = match reset_positions {
+                Some(idx) if idx.dims()[0] > 0 => (idx.clone(), idx.dims()[0]),
+                _ => (Tensor::<1, Int>::zeros([1], device), 0),
+            };
+            if n_reset > 0 || final_n > old_n {
+                if let Some(m) = self.transform.take() {
+                    self.transform = Some(Moments {
+                        first: pool::reset_rows_and_tail_in_place(
+                            m.first,
+                            reset_idx.clone(),
+                            n_reset,
+                            old_n,
+                            final_n,
+                        ),
+                        second: pool::reset_rows_and_tail_in_place(
+                            m.second,
+                            reset_idx.clone(),
+                            n_reset,
+                            old_n,
+                            final_n,
+                        ),
+                    });
+                }
+                if let Some(m) = self.color.take() {
+                    self.color = Some(Moments {
+                        first: pool::reset_rows_and_tail_in_place(
+                            m.first,
+                            reset_idx.clone(),
+                            n_reset,
+                            old_n,
+                            final_n,
+                        ),
+                        second: pool::reset_rows_and_tail_in_place(
+                            m.second,
+                            reset_idx.clone(),
+                            n_reset,
+                            old_n,
+                            final_n,
+                        ),
+                    });
+                }
+                if let Some(m) = self.opacity.take() {
+                    self.opacity = Some(Moments {
+                        first: pool::reset_rows_and_tail_in_place(
+                            m.first,
+                            reset_idx.clone(),
+                            n_reset,
+                            old_n,
+                            final_n,
+                        ),
+                        second: pool::reset_rows_and_tail_in_place(
+                            m.second, reset_idx, n_reset, old_n, final_n,
+                        ),
+                    });
+                }
+            }
+            self.active_len = final_n;
+            return;
+        }
+
+        let Some(src_idx) = remap_src_indices else {
+            return;
+        };
+        if let Some(m) = self.transform.take() {
+            self.transform = Some(Moments {
+                first: pool::remap_rows(m.first, src_idx.clone(), final_n, target_capacity),
+                second: pool::remap_rows(m.second, src_idx.clone(), final_n, target_capacity),
+            });
+        }
+        if let Some(m) = self.color.take() {
+            self.color = Some(Moments {
+                first: pool::remap_rows(m.first, src_idx.clone(), final_n, target_capacity),
+                second: pool::remap_rows(m.second, src_idx.clone(), final_n, target_capacity),
+            });
+        }
+        if let Some(m) = self.opacity.take() {
+            self.opacity = Some(Moments {
+                first: pool::remap_rows(m.first, src_idx.clone(), final_n, target_capacity),
+                second: pool::remap_rows(m.second, src_idx.clone(), final_n, target_capacity),
+            });
+        }
+        self.active_len = final_n;
+        self.capacity = target_capacity;
+    }
+
+    /// Read-only view of the active Adam second moment (`exp_avg_sq`) for
+    /// `raw_opacities` (`[active_n]`).
+    pub(super) fn opacity_second_moment(&self, n: usize) -> Option<Tensor<1>> {
+        self.opacity.as_ref().map(|m| {
+            if m.second.dims()[0] > n {
+                m.second.clone().slice(s![0..n])
+            } else {
+                m.second.clone()
+            }
+        })
     }
 
     pub(super) fn reset_opacity_moments(&mut self, device: &Device, n: usize) {
-        if let Some(m) = self.opacity.as_mut() {
-            m.first = Tensor::zeros([n], device);
-            m.second = Tensor::zeros([n], device);
+        if let Some(m) = self.opacity.take() {
+            let cap = m.first.dims()[0];
+            if n <= cap && m.second.dims()[0] == cap {
+                let (first, second) = pool::zero_pair_prefix(m.first, m.second, n);
+                self.opacity = Some(Moments { first, second });
+            } else {
+                self.opacity = Some(Moments {
+                    first: Tensor::zeros([n], device),
+                    second: Tensor::zeros([n], device),
+                });
+            }
         }
     }
 }
@@ -413,104 +577,6 @@ fn take_param<const D: usize>(param: &mut Param<Tensor<D>>, device: &Device) -> 
         burn::tensor::Shape::from([1; D]),
     );
     std::mem::replace(param, placeholder)
-}
-
-fn remap_moments_1d(
-    m: &mut Moments<1>,
-    device: &Device,
-    kept: Option<&Tensor<1, Int>>,
-    reset_positions: Option<&Tensor<1, Int>>,
-    appended: usize,
-) {
-    let mut first = m.first.clone();
-    let mut second = m.second.clone();
-    if let Some(idx) = kept {
-        first = first.select(0, idx.clone());
-        second = second.select(0, idx.clone());
-    }
-    if let Some(idx) = reset_positions {
-        let count = idx.dims()[0];
-        if count > 0 {
-            let zeros = Tensor::zeros([count], device);
-            first = first.select_assign(0, idx.clone(), zeros.clone(), Assign);
-            second = second.select_assign(0, idx.clone(), zeros, Assign);
-        }
-    }
-    if appended > 0 {
-        let zeros = Tensor::zeros([appended], device);
-        first = Tensor::cat(vec![first, zeros.clone()], 0);
-        second = Tensor::cat(vec![second, zeros], 0);
-    }
-    m.first = first;
-    m.second = second;
-}
-
-fn remap_moments_2d(
-    m: &mut Moments<2>,
-    device: &Device,
-    kept: Option<&Tensor<1, Int>>,
-    reset_positions: Option<&Tensor<1, Int>>,
-    appended: usize,
-) {
-    let mut first = m.first.clone();
-    let mut second = m.second.clone();
-    if let Some(idx) = kept {
-        first = first.select(0, idx.clone());
-        second = second.select(0, idx.clone());
-    }
-    if let Some(idx) = reset_positions {
-        let count = idx.dims()[0];
-        if count > 0 {
-            let cols = first.dims()[1];
-            let zeros = Tensor::zeros([count, cols], device);
-            first = first.select_assign(0, idx.clone(), zeros.clone(), Assign);
-            second = second.select_assign(0, idx.clone(), zeros, Assign);
-        }
-    }
-    if appended > 0 {
-        let cols = first.dims()[1];
-        let zeros = Tensor::zeros([appended, cols], device);
-        first = Tensor::cat(vec![first, zeros.clone()], 0);
-        second = Tensor::cat(vec![second, zeros], 0);
-    }
-    m.first = first;
-    m.second = second;
-}
-
-fn remap_moments_3d(
-    m: &mut Moments<3>,
-    device: &Device,
-    kept: Option<&Tensor<1, Int>>,
-    reset_positions: Option<&Tensor<1, Int>>,
-    appended: usize,
-) {
-    let mut first = m.first.clone();
-    let mut second = m.second.clone();
-    if let Some(idx) = kept {
-        first = first.select(0, idx.clone());
-        second = second.select(0, idx.clone());
-    }
-    if let Some(idx) = reset_positions {
-        let count = idx.dims()[0];
-        if count > 0 {
-            let [_, d1, d2] = first.dims();
-            let [_, s1, s2] = second.dims();
-            let zeros_first = Tensor::zeros([count, d1, d2], device);
-            let zeros_second = Tensor::zeros([count, s1, s2], device);
-            first = first.select_assign(0, idx.clone(), zeros_first, Assign);
-            second = second.select_assign(0, idx.clone(), zeros_second, Assign);
-        }
-    }
-    if appended > 0 {
-        let [_, d1, d2] = first.dims();
-        let [_, s1, s2] = second.dims();
-        let zeros_first = Tensor::zeros([appended, d1, d2], device);
-        let zeros_second = Tensor::zeros([appended, s1, s2], device);
-        first = Tensor::cat(vec![first, zeros_first], 0);
-        second = Tensor::cat(vec![second, zeros_second], 0);
-    }
-    m.first = first;
-    m.second = second;
 }
 // Full readbacks are reserved for final publication and validation probes.
 pub(crate) fn checked<const D: usize>(
@@ -666,6 +732,8 @@ mod tests {
 
         let mut adam = Adam {
             updates: 4,
+            active_len: n,
+            capacity: n,
             transform: Some(Moments {
                 first: Tensor::from_data(TensorData::new(prev_tm.clone(), [n, 10]), &inner_device),
                 second: Tensor::from_data(TensorData::new(prev_tv.clone(), [n, 10]), &inner_device),
@@ -1011,9 +1079,9 @@ mod tests {
         assert!(step1_ov[0] > 0.0 && step1_ov[3] > 0.0);
 
         // Remap topology: prune row 1 (keep [0, 2, 3]), reset split parent at kept_pos=0, append 2 children -> 5 splats.
-        let kept = Tensor::<1, Int>::from_ints([0, 2, 3], &inner_device);
+        let src_idx = Tensor::<1, Int>::from_ints([-1, 2, 3, -1, -1], &inner_device);
         let reset = Tensor::<1, Int>::from_ints([0], &inner_device);
-        adam.remap(&inner_device, Some(&kept), Some(&reset), 2);
+        adam.remap_pooled(&inner_device, n, 5, 5, 1, Some(&src_idx), Some(&reset));
         assert_eq!(adam.transform.as_ref().unwrap().first.dims(), [5, 10]);
         assert_eq!(adam.color.as_ref().unwrap().first.dims(), [5, k, 3]);
         assert_eq!(adam.color.as_ref().unwrap().second.dims(), [5, 1, 1]);

@@ -5,13 +5,12 @@
 //! proportionally with zero half-pixel shift, and caches area-averaged packed
 //! target images per active stage with bounded host memory.
 use crate::live::Error;
+use burn::tensor::{Device, Int, Tensor, TensorData};
 use glam::{DVec2, UVec2};
+use pensieve_gpu::{Allocation, AllocationKind, Gpu};
 use pensieve_io::dataset::View;
 use pensieve_scene::camera::{Camera, Intrinsics};
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::Arc,
-};
+use std::collections::{HashMap, VecDeque};
 
 /// Default coarse-stage edge scale (`0.5×` edge = `0.25×` pixels).
 pub const DEFAULT_COARSE_SCALE: f32 = 0.5;
@@ -26,8 +25,9 @@ pub const MIN_PROGRESSIVE_SOURCE_EDGE: u32 = 128;
 /// Hard lower bound on either scaled image edge during progressive training.
 pub const MIN_PROGRESSIVE_SCALED_EDGE: u32 = 64;
 
-/// Maximum host memory retained by the per-stage downsampled target cache.
-pub(super) const DEFAULT_TARGET_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum GPU memory retained by the per-stage packed target image cache
+/// (`48 MiB`, dynamically capped to at most `1/8` of the registered GPU budget).
+pub(super) const DEFAULT_GPU_TARGET_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
 
 const MIN_PROGRESSIVE_TOTAL_STEPS: u32 = 200;
 const MAX_COARSE_END_STEP: u32 = 1_200;
@@ -343,31 +343,51 @@ pub(super) fn downsample_rgb_area_packed(
     Ok(packed)
 }
 
-/// Bounded per-stage host cache of packed downsampled target images.
+/// Active resolution stage key used to scope `GpuTargetCache` lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TargetStage {
+    Downsampled(u8),
+    Full,
+}
+
+struct CachedGpuTarget {
+    tensor: Tensor<2, Int>,
+    bytes: usize,
+    _charge: Option<Allocation>,
+}
+
+/// Bounded, `AllocationLedger`-accounted per-stage GPU cache of packed RGBA8
+/// target images (`Tensor<2, Int>`, `[h, w]`).
 ///
-/// Clears automatically on every resolution stage transition and when reaching
-/// full `1.0×` resolution so no stale buffers linger into late training or
-/// offline evaluation.
-pub(super) struct DownsampledTargetCache {
-    active_stage: Option<u8>,
+/// Eliminates redundant per-step disk decode, CPU area downsampling/packing,
+/// and Host->GPU uploads across both progressive downsampled stages (`0.5×`,
+/// `0.75×`) and full-resolution training (`1.0×`). Clears automatically on
+/// every resolution stage transition, config change, pause lock, memory
+/// pressure fallback, or trainer drop so zero GPU bytes linger.
+pub(super) struct GpuTargetCache {
+    active_stage: Option<TargetStage>,
     max_bytes: usize,
     used_bytes: usize,
-    entries: HashMap<(u64, u32, u32), Arc<[i32]>>,
+    hits: u64,
+    misses: u64,
+    entries: HashMap<(u64, u32, u32), CachedGpuTarget>,
     order: VecDeque<(u64, u32, u32)>,
 }
 
-impl Default for DownsampledTargetCache {
+impl Default for GpuTargetCache {
     fn default() -> Self {
-        Self::new(DEFAULT_TARGET_CACHE_MAX_BYTES)
+        Self::new(DEFAULT_GPU_TARGET_CACHE_MAX_BYTES)
     }
 }
 
-impl DownsampledTargetCache {
+impl GpuTargetCache {
     pub(super) fn new(max_bytes: usize) -> Self {
         Self {
             active_stage: None,
             max_bytes,
             used_bytes: 0,
+            hits: 0,
+            misses: 0,
             entries: HashMap::new(),
             order: VecDeque::new(),
         }
@@ -380,6 +400,15 @@ impl DownsampledTargetCache {
         self.order.clear();
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_stage(&self) -> Option<TargetStage> {
+        self.active_stage
+    }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
@@ -390,49 +419,103 @@ impl DownsampledTargetCache {
         self.used_bytes
     }
 
-    pub(super) fn get_or_downsample(
+    #[cfg(test)]
+    pub(super) fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    #[cfg(test)]
+    pub(super) fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains_size(&self, w: u32, h: u32) -> bool {
+        self.entries.keys().any(|&(_, ew, eh)| ew == w && eh == h)
+    }
+
+    fn effective_cap_bytes(&self) -> usize {
+        match Gpu::global_ledger() {
+            Some(ledger) => {
+                let budget_cap = usize::try_from(ledger.budget().bytes() / 8).unwrap_or(usize::MAX);
+                self.max_bytes.min(budget_cap)
+            }
+            None => self.max_bytes,
+        }
+    }
+
+    pub(super) fn get_or_upload(
         &mut self,
-        stage: u8,
+        stage: TargetStage,
         view: &View,
         full_size: UVec2,
-        scaled_size: UVec2,
-    ) -> Result<Arc<[i32]>, Error> {
+        target_size: UVec2,
+        device: &Device,
+    ) -> Result<Tensor<2, Int>, Error> {
         if self.active_stage != Some(stage) {
             self.clear();
             self.active_stage = Some(stage);
         }
-        let key = (view.id().0, scaled_size.x, scaled_size.y);
+        let key = (view.id().0, target_size.x, target_size.y);
         if let Some(cached) = self.entries.get(&key) {
-            return Ok(Arc::clone(cached));
+            self.hits = self.hits.saturating_add(1);
+            return Ok(cached.tensor.clone());
         }
+        self.misses = self.misses.saturating_add(1);
 
         let rgb = view.decode()?.into_rgb8();
         if rgb.width() != full_size.x || rgb.height() != full_size.y {
             return Err("decoded view dimensions do not match camera".into());
         }
-        let packed = downsample_rgb_area_packed(&rgb.into_raw(), full_size, scaled_size)?;
-        let shared: Arc<[i32]> = Arc::from(packed);
-        self.insert(key, Arc::clone(&shared));
-        Ok(shared)
+        let packed = if target_size == full_size {
+            let raw = rgb.into_raw();
+            let w = full_size.x as usize;
+            let h = full_size.y as usize;
+            if raw.len() != w * h * 3 {
+                return Err("invalid decoded RGB buffer size".into());
+            }
+            raw.as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[r, g, b]| i32::from_le_bytes([r, g, b, 255]))
+                .collect()
+        } else {
+            downsample_rgb_area_packed(&rgb.into_raw(), full_size, target_size)?
+        };
+        let w = target_size.x as usize;
+        let h = target_size.y as usize;
+        let tensor = Tensor::<2, Int>::from_data(TensorData::new(packed, [h, w]), device);
+        self.try_insert(key, tensor.clone(), w.saturating_mul(h).saturating_mul(4));
+        Ok(tensor)
     }
 
-    fn insert(&mut self, key: (u64, u32, u32), data: Arc<[i32]>) {
-        let entry_bytes = data.len().saturating_mul(std::mem::size_of::<i32>());
-        if entry_bytes == 0 || entry_bytes > self.max_bytes {
+    fn try_insert(&mut self, key: (u64, u32, u32), tensor: Tensor<2, Int>, entry_bytes: usize) {
+        let effective_cap = self.effective_cap_bytes();
+        if entry_bytes == 0 || entry_bytes > effective_cap {
             return;
         }
-        while self.used_bytes.saturating_add(entry_bytes) > self.max_bytes {
+        while self.used_bytes.saturating_add(entry_bytes) > effective_cap {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
             if let Some(removed) = self.entries.remove(&oldest) {
-                let removed_bytes = removed.len().saturating_mul(std::mem::size_of::<i32>());
-                self.used_bytes = self.used_bytes.saturating_sub(removed_bytes);
+                self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
             }
         }
-        if let Some(prev) = self.entries.insert(key, data) {
-            let prev_bytes = prev.len().saturating_mul(std::mem::size_of::<i32>());
-            self.used_bytes = self.used_bytes.saturating_sub(prev_bytes);
+        let charge = match Gpu::global_ledger() {
+            Some(ledger) => match ledger.reserve_kind(AllocationKind::Image, entry_bytes as u64) {
+                Ok(res) => Some(res.commit()),
+                Err(_) => return,
+            },
+            None => None,
+        };
+        let entry = CachedGpuTarget {
+            tensor,
+            bytes: entry_bytes,
+            _charge: charge,
+        };
+        if let Some(prev) = self.entries.insert(key, entry) {
+            self.used_bytes = self.used_bytes.saturating_sub(prev.bytes);
         } else {
             self.order.push_back(key);
         }
@@ -724,27 +807,56 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn downsampled_cache_clears_on_stage_change_and_enforces_byte_budget() {
-        let mut cache = DownsampledTargetCache::new(64);
-        cache.active_stage = Some(0);
+    fn gpu_target_cache_clears_on_stage_change_and_enforces_byte_budget() {
+        if std::env::var_os("PENSIEVE_TARGET_CACHE_UNIT_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "photo::resolution::tests::gpu_target_cache_clears_on_stage_change_and_enforces_byte_budget",
+                    "--nocapture",
+                ])
+                .env("PENSIEVE_TARGET_CACHE_UNIT_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let source =
+            pollster::block_on(pensieve_gpu::Source::request(wgpu::Backends::METAL)).unwrap();
+        let gpu = Gpu::register(pollster::block_on(source.open()).unwrap()).unwrap();
+        let (brush, preview) = crate::BrushViewer::attach(&gpu).unwrap();
+        drop(preview);
+
+        let device = Device::from(brush.device.clone());
+        let mut cache = GpuTargetCache::new(64);
+        cache.active_stage = Some(TargetStage::Downsampled(0));
+        let t1 = Tensor::<2, Int>::from_data(TensorData::new(vec![1_i32; 8], [2, 4]), &device);
+        let t2 = Tensor::<2, Int>::from_data(TensorData::new(vec![2_i32; 8], [2, 4]), &device);
+        let t3 = Tensor::<2, Int>::from_data(TensorData::new(vec![3_i32; 8], [2, 4]), &device);
         // 8 i32 = 32 bytes per entry -> capacity is 2 entries.
-        cache.insert((1, 4, 2), Arc::from(vec![1_i32; 8]));
-        cache.insert((2, 4, 2), Arc::from(vec![2_i32; 8]));
+        cache.try_insert((1, 4, 2), t1, 32);
+        cache.try_insert((2, 4, 2), t2, 32);
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.used_bytes(), 64);
 
         // Inserting a third entry evicts key 1 (FIFO) to stay <= 64 bytes.
-        cache.insert((3, 4, 2), Arc::from(vec![3_i32; 8]));
+        cache.try_insert((3, 4, 2), t3, 32);
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.used_bytes(), 64);
         assert!(!cache.entries.contains_key(&(1, 4, 2)));
         assert!(cache.entries.contains_key(&(2, 4, 2)));
         assert!(cache.entries.contains_key(&(3, 4, 2)));
 
-        // Clearing releases everything immediately.
+        // Clearing releases everything immediately and returns GPU ledger to zero.
         cache.clear();
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.used_bytes(), 0);
+        drop(cache);
+        drop(brush);
+        gpu.handles().wait(None).unwrap();
+        let dev = gpu.ledger().snapshot();
+        assert_eq!((dev.active, dev.reserved), (0, 0));
     }
 }
