@@ -124,6 +124,7 @@ struct BudgetRecoveryState {
     source: PathBuf,
     target: Option<Target>,
     bake: bool,
+    bake_mode: pensieve_ui::export::OutputMode,
     visible: bool,
     retry_locked: bool,
     photo_training: bool,
@@ -1321,12 +1322,6 @@ impl Studio {
         Ok(())
     }
 
-    pub(crate) fn bake_active_modifier_stack(&mut self) -> Result<(), String> {
-        self.bake_active_modifier_stack_with_mode(
-            pensieve_ui::export::OutputMode::CompactLogicalDeleted,
-        )
-    }
-
     pub(crate) fn bake_active_modifier_stack_with_mode(
         &mut self,
         output_mode: pensieve_ui::export::OutputMode,
@@ -1391,6 +1386,7 @@ impl Studio {
                     pensieve_application::loading::Stage::Uploading,
                     Some(target),
                     true,
+                    output_mode,
                 );
                 return Ok(());
             }
@@ -1920,6 +1916,7 @@ impl Studio {
         stage: pensieve_application::loading::Stage,
         target: Option<Target>,
         bake: bool,
+        bake_mode: pensieve_ui::export::OutputMode,
     ) {
         let source = self.path.clone().unwrap_or_default();
         if !bake
@@ -1942,6 +1939,7 @@ impl Studio {
             source,
             target,
             bake,
+            bake_mode,
             visible: true,
             retry_locked: false,
             photo_training: false,
@@ -1971,6 +1969,7 @@ impl Studio {
             source: PathBuf::new(),
             target: None,
             bake: false,
+            bake_mode: pensieve_ui::export::OutputMode::CompactLogicalDeleted,
             visible: true,
             retry_locked: false,
             photo_training: true,
@@ -2045,6 +2044,7 @@ impl Studio {
             pensieve_application::loading::Stage::Uploading,
             target,
             false,
+            pensieve_ui::export::OutputMode::CompactLogicalDeleted,
         );
     }
 
@@ -2546,6 +2546,7 @@ impl Studio {
                                 }),
                             target,
                             false,
+                            pensieve_ui::export::OutputMode::CompactLogicalDeleted,
                         );
                     } else {
                         self.finish_budget_recovery_retry(e.to_string());
@@ -2699,6 +2700,7 @@ impl Studio {
                     return;
                 }
                 let bake = recovery.bake;
+                let bake_mode = recovery.bake_mode;
                 let source = recovery.source.clone();
                 let target = recovery.target;
                 if let Some(recovery) = &mut self.budget_recovery {
@@ -2711,7 +2713,7 @@ impl Studio {
                 if bake {
                     self.budget_recovery = None;
                     self.shell.budget_recovery_seen = false;
-                    if let Err(error) = self.bake_active_modifier_stack() {
+                    if let Err(error) = self.bake_active_modifier_stack_with_mode(bake_mode) {
                         self.error = Some(error);
                     }
                     ctx.request_repaint();
@@ -5795,6 +5797,12 @@ impl Studio {
     #[allow(dead_code)]
     pub(crate) fn phase2_error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_selection_tool(&self) -> pensieve_ui::selection::SelectionTool {
+        self.selection_tool
     }
 
     #[cfg(test)]

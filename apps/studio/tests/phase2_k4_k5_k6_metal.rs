@@ -18,6 +18,9 @@ use pensieve_scene::modifiers::{
     ColorCorrection, Modifier, ModifierEvaluator, ModifierId, OpacityAdjustment, OutlierQuery,
 };
 use pensieve_scene::{AssetId, AssetPoints};
+use pensieve_ui::commands::{Command, Focus, Mode};
+use pensieve_ui::i18n::{self, Language};
+use pensieve_ui::selection::SelectionTool;
 use std::path::{Path, PathBuf};
 
 fn model() -> PackedGaussians {
@@ -59,22 +62,32 @@ fn write_model(root: &Path) -> PathBuf {
 }
 
 fn select_all(desktop: &mut app::Desktop) {
-    let node = desktop.native.app.phase2_active_node().unwrap();
-    let version = desktop.native.app.viewer.target(node).unwrap().expected;
-    let ids = desktop
+    desktop
         .native
         .app
-        .viewer
-        .resolve(version)
-        .unwrap()
-        .points()
-        .snapshot_at(version)
-        .unwrap()
-        .ids
-        .into_iter()
-        .collect();
-    desktop.native.app.phase2_restore_selection(ids);
-    desktop.draw(vec![]);
+        .phase2_execute_command(Command::Rectangle);
+    for _ in 0..3 {
+        desktop.draw(vec![]);
+    }
+    let rect = desktop.native.app.sampled.unwrap().0;
+    desktop.drag(
+        rect.left_top() + eframe::egui::vec2(8., 8.),
+        rect.right_bottom() - eframe::egui::vec2(8., 8.),
+    );
+    for _ in 0..3 {
+        desktop.draw(vec![]);
+    }
+    assert!(!desktop.has("Task failed"));
+    assert!(desktop.native.app.phase2_error().is_none());
+}
+
+fn assert_healthy(desktop: &app::Desktop) {
+    assert!(
+        !desktop.has("Task failed"),
+        "task failure labels: {:?}",
+        desktop.labels
+    );
+    assert!(desktop.native.app.phase2_error().is_none());
 }
 
 #[test]
@@ -273,16 +286,42 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
         desktop.drop_model(write_model(root));
         for _ in 0..8 {
             desktop.draw(vec![]);
-            assert!(!desktop.has("Task failed"));
-            assert!(desktop.native.app.phase2_error().is_none());
+            assert_healthy(desktop);
         }
+        let scene_row = desktop
+            .labels
+            .iter()
+            .rev()
+            .find(|(label, _)| label.starts_with("#3  phase2-k4-k5-k6.ply"))
+            .map(|(_, position)| *position)
+            .expect("imported model scene row");
+        desktop.click(scene_row);
+        desktop.draw(vec![]);
+        assert_healthy(desktop);
+        assert_eq!(
+            desktop.native.app.input.as_ref().unwrap().context.focus,
+            Focus::Tree
+        );
+        let node = desktop.native.app.phase2_active_node().unwrap();
+        assert!(desktop.native.app.viewer.eye_visible(node));
+        desktop.press(Key::V, false);
+        assert_healthy(desktop);
+        assert!(!desktop.native.app.viewer.eye_visible(node));
+        let restore_visibility = i18n::text("scene.restore_all_visibility", Language::En).unwrap();
+        desktop.label(restore_visibility);
+        desktop.click(desktop.label(restore_visibility));
+        desktop.draw(vec![]);
+        assert_healthy(desktop);
+        assert!(desktop.native.app.viewer.eye_visible(node));
+
+        select_all(desktop);
         desktop.click(desktop.label("Edit"));
         for _ in 0..5 {
             desktop.draw(vec![]);
-            assert!(!desktop.has("Task failed"));
-            assert!(desktop.native.app.phase2_error().is_none());
+            assert_healthy(desktop);
         }
         desktop.draw(vec![Event::PointerMoved(eframe::egui::pos2(1250., 800.))]);
+        assert_healthy(desktop);
         for _ in 0..8 {
             desktop.draw(vec![Event::MouseWheel {
                 unit: eframe::egui::MouseWheelUnit::Point,
@@ -290,58 +329,55 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
                 phase: eframe::egui::TouchPhase::Move,
                 modifiers: eframe::egui::Modifiers::NONE,
             }]);
+            assert_healthy(desktop);
         }
         desktop.draw(vec![]);
-        let color_add = desktop
-            .labels
-            .iter()
-            .rev()
-            .find(|(label, _)| label == "Color correction")
-            .map(|(_, position)| *position)
-            .unwrap();
-        let opacity_add = desktop
-            .labels
-            .iter()
-            .rev()
-            .find(|(label, _)| label == "Opacity adjustment")
-            .map(|(_, position)| *position)
-            .unwrap();
-        let noise_add = desktop
-            .labels
-            .iter()
-            .rev()
-            .find(|(label, _)| label == "Noise removal")
-            .map(|(_, position)| *position)
-            .unwrap();
-        select_all(desktop);
-        let mut add_events = vec![Event::PointerMoved(color_add)];
-        for position in [color_add, opacity_add, noise_add] {
-            add_events.extend([
-                Event::PointerMoved(position),
-                Event::PointerButton {
-                    pos: position,
-                    pressed: true,
-                    button: eframe::egui::PointerButton::Primary,
+        assert_healthy(desktop);
+        for label in ["Color correction", "Opacity adjustment", "Noise removal"] {
+            for _ in 0..4 {
+                desktop.draw(vec![Event::MouseWheel {
+                    unit: eframe::egui::MouseWheelUnit::Point,
+                    delta: eframe::egui::vec2(0., -640.),
+                    phase: eframe::egui::TouchPhase::Move,
                     modifiers: eframe::egui::Modifiers::NONE,
-                },
-                Event::PointerButton {
-                    pos: position,
-                    pressed: false,
-                    button: eframe::egui::PointerButton::Primary,
-                    modifiers: eframe::egui::Modifiers::NONE,
-                },
-            ]);
+                }]);
+                assert_healthy(desktop);
+            }
+            let position = desktop
+                .labels
+                .iter()
+                .rev()
+                .find(|(current, _)| current == label)
+                .map(|(_, position)| *position)
+                .unwrap_or_else(|| panic!("missing modifier entry {label}"));
+            desktop.click(position);
+            assert_healthy(desktop);
+            for _ in 0..3 {
+                desktop.draw(vec![]);
+                assert_healthy(desktop);
+            }
         }
-        desktop.draw(add_events);
-        for _ in 0..3 {
-            desktop.draw(vec![]);
-        }
-        if desktop.has("Close") && desktop.has("Task failed") {
-            desktop.click(desktop.label("Close"));
-            desktop.draw(vec![]);
-        }
-        assert!(desktop.native.app.phase2_error().is_none());
-        use pensieve_ui::i18n::{self, Language};
+        assert!(matches!(
+            desktop
+                .native
+                .app
+                .phase2_modifier_value(node, pensieve_scene::modifiers::ModifierId(1)),
+            Some(pensieve_scene::modifiers::Modifier::ColorCorrection(_))
+        ));
+        assert!(matches!(
+            desktop
+                .native
+                .app
+                .phase2_modifier_value(node, pensieve_scene::modifiers::ModifierId(2)),
+            Some(pensieve_scene::modifiers::Modifier::OpacityAdjustment(_))
+        ));
+        assert!(matches!(
+            desktop
+                .native
+                .app
+                .phase2_modifier_value(node, pensieve_scene::modifiers::ModifierId(3)),
+            Some(pensieve_scene::modifiers::Modifier::NoiseRemoval(_))
+        ));
         for key in [
             "edit.modifier_ev",
             "edit.modifier_temperature",
@@ -350,27 +386,62 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             "edit.modifier_saturation",
             "edit.modifier_opacity_scale",
             "edit.modifier_offset",
+            "scene.restore_all_visibility",
+            "scene.select_points_before_delete",
         ] {
             assert!(
                 i18n::text(key, Language::En).is_some(),
                 "missing i18n key {key}"
             );
+            assert!(
+                i18n::text(key, Language::Zh).is_some(),
+                "missing i18n key {key}"
+            );
         }
+        desktop.click(desktop.label("Clean"));
+        for _ in 0..3 {
+            desktop.draw(vec![]);
+            assert_healthy(desktop);
+        }
+        desktop.press(Key::C, false);
+        assert_healthy(desktop);
+        assert_eq!(
+            desktop.native.app.input.as_ref().unwrap().context.mode,
+            Mode::Clean
+        );
+        assert_eq!(
+            desktop.native.app.phase2_selection_tool(),
+            SelectionTool::Color
+        );
+        desktop.press(Key::Escape, false);
+        assert_healthy(desktop);
+        desktop.click(desktop.label("Edit"));
+        for _ in 0..3 {
+            desktop.draw(vec![]);
+            assert_healthy(desktop);
+        }
+        desktop.press(Key::Delete, false);
+        assert_healthy(desktop);
+        assert_eq!(
+            desktop.native.app.test_notice(),
+            Some(i18n::text("scene.select_points_before_delete", Language::En).unwrap())
+        );
         desktop.click(desktop.label("Scene"));
         for _ in 0..2 {
             desktop.draw(vec![]);
+            assert_healthy(desktop);
         }
         desktop.click(desktop.label("Export"));
         for _ in 0..2 {
             desktop.draw(vec![]);
+            assert_healthy(desktop);
         }
         desktop.label("Preserve mask");
         desktop.label("Compact export and strip logically deleted points");
         desktop.label("Logical-delete output mode");
         desktop.press(Key::Escape, false);
         desktop.draw(vec![Event::PointerMoved(eframe::egui::pos2(1250., 500.))]);
-        assert!(!desktop.has("Task failed"));
-        assert!(desktop.native.app.phase2_error().is_none());
+        assert_healthy(desktop);
         desktop
             .native
             .app

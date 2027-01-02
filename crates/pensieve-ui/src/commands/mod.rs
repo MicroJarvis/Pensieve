@@ -284,6 +284,8 @@ impl Descriptor {
                         && c.selected_nodes > 0
                     {
                         Some(Target::TreeNodes)
+                    } else if self.command == Delete && c.mode == Mode::Edit {
+                        Some(Target::Gaussians)
                     } else {
                         return Err(NoSelection);
                     }
@@ -335,7 +337,7 @@ impl Descriptor {
             if c.selected_points > set.total {
                 return Err(StaleSelection);
             }
-            if c.selected_points == set.total {
+            if c.selected_points > 0 && c.selected_points == set.total {
                 confirm_all = Some(set);
             }
         }

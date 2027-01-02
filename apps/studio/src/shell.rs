@@ -3773,6 +3773,28 @@ impl Studio {
     }
 
     fn dialogs(&mut self, ui: &Ui, frame: &eframe::Frame) {
+        if ui.input(|input| input.key_pressed(Key::Escape)) {
+            let dismissed = if self.overwrite.take().is_some() {
+                true
+            } else if self.export.take().is_some() {
+                self.close_dialog();
+                true
+            } else if self.shell.dialog != Dialog::None {
+                self.close_dialog();
+                true
+            } else {
+                false
+            };
+            if dismissed {
+                ui.ctx().memory_mut(|memory| {
+                    if let Some(id) = memory.focused() {
+                        memory.surrender_focus(id);
+                    }
+                });
+                ui.ctx().request_discard("studio modal dismissed");
+                return;
+            }
+        }
         if self.overwrite.is_some() {
             self.overwrite_modal(ui.ctx());
             return;
@@ -3860,9 +3882,6 @@ impl Studio {
                                 self.error = Some(error);
                             }
                             ui.ctx().request_repaint();
-                        }
-                        if ui.button(self.tr("action.close")).clicked() {
-                            ui.close();
                         }
                     });
                 }
@@ -3988,12 +4007,16 @@ impl Studio {
         current: &egui_wgpu::RenderState,
         frame: &eframe::Frame,
     ) {
-        let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
-        if (self.shell.dialog_active() && (self.shell.dialog != Dialog::Export || escape))
-            || self.overwrite.is_some()
-        {
-            self.dialogs(ui, frame);
-            return;
+        if ui.input(|input| input.key_pressed(Key::Escape)) {
+            if self.overwrite.take().is_some() {
+                ui.ctx().request_discard("studio overwrite dismissed");
+            } else if self.export.take().is_some() {
+                self.close_dialog();
+                ui.ctx().request_discard("studio export dismissed");
+            } else if self.shell.dialog != Dialog::None {
+                self.close_dialog();
+                ui.ctx().request_discard("studio dialog dismissed");
+            }
         }
         let initial = self.preferences.clone();
         self.shell.scene_rect = None;

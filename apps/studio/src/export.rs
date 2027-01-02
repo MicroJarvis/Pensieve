@@ -387,18 +387,24 @@ pub(crate) fn inspect(draft: &Draft, sources: Sources) -> Preflight {
                 // Validate SH independently so even an oversized SH4 scene
                 // reports both reasons, without truncation or fallback.
                 if version.validate_shape(1, sh_count).is_err() {
-                    check.errors.push(if v2 && sh_count == 25 {
-                        "export.v2_sh4"
-                    } else {
-                        "export.bad_sh"
-                    });
+                    push_error_once(
+                        &mut check,
+                        if v2 && sh_count == 25 {
+                            "export.v2_sh4"
+                        } else {
+                            "export.bad_sh"
+                        },
+                    );
                 }
                 if points > version.point_limit(sh_count) {
-                    check.errors.push(if v2 {
-                        "export.v2_limit"
-                    } else {
-                        "export.v3_limit"
-                    });
+                    push_error_once(
+                        &mut check,
+                        if v2 {
+                            "export.v2_limit"
+                        } else {
+                            "export.v3_limit"
+                        },
+                    );
                 }
                 version.estimated_bytes(points, sh_count)
             }
@@ -407,9 +413,15 @@ pub(crate) fn inspect(draft: &Draft, sources: Sources) -> Preflight {
     if !draft.path.trim().is_empty()
         && let Some(error) = destination(Path::new(&draft.path))
     {
-        check.errors.push(error);
+        push_error_once(&mut check, error);
     }
     check
+}
+
+fn push_error_once(check: &mut Preflight, error: &'static str) {
+    if !check.errors.contains(&error) {
+        check.errors.push(error);
+    }
 }
 
 #[derive(Default)]
