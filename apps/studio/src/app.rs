@@ -5807,16 +5807,6 @@ impl Studio {
 
     #[cfg(test)]
     #[allow(dead_code)]
-    pub(crate) fn phase2_restore_visibility_modifier(
-        &mut self,
-        node: pensieve_application::viewer::SceneNodeId,
-        modifier: pensieve_scene::modifiers::ModifierId,
-    ) {
-        self.restore_visibility_modifier_in_edit(node, modifier);
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn phase2_set_editor_selection(
         &mut self,
         node: pensieve_application::viewer::SceneNodeId,
@@ -5832,12 +5822,6 @@ impl Studio {
             .map_err(str::to_owned)?;
         document.refresh_history_bytes();
         Ok(())
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn phase2_open_bake_dialog(&mut self) {
-        self.shell.open_bake_dialog();
     }
 
     #[cfg(test)]

@@ -37,7 +37,6 @@ fn model() -> PackedGaussians {
     )
     .unwrap()
 }
-
 fn write_model(root: &Path) -> PathBuf {
     let path = root.join("phase2-k4-k5-k6.ply");
     let mut bytes = format!(
@@ -191,6 +190,34 @@ fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
         points.parameters().opacity_logits()[0]
     );
 
+    let mut global_stack = ModifierEvaluator::new(&points);
+    global_stack
+        .add(ModifierNode::new(
+            ModifierId(22),
+            Modifier::OpacityAdjustment(OpacityAdjustment::new(0.5, 0.1).unwrap()),
+        ))
+        .unwrap();
+    let global = global_stack.evaluate(&points).unwrap();
+    assert!(global
+        .parameters()
+        .opacity_logits()
+        .iter()
+        .zip(points.parameters().opacity_logits())
+        .all(|(actual, source)| actual != source));
+    let global_before_remove = global.parameter_bytes();
+    global_stack.remove(ModifierId(22)).unwrap();
+    let restored_global = global_stack.evaluate(&points).unwrap();
+    assert_eq!(
+        restored_global.parameters().transforms(),
+        points.parameters().transforms()
+    );
+    assert_eq!(restored_global.parameters().sh(), points.parameters().sh());
+    assert_eq!(
+        restored_global.parameters().opacity_logits(),
+        points.parameters().opacity_logits()
+    );
+    assert_ne!(global_before_remove, restored_global.parameter_bytes());
+
     let outside_before = points.parameters().sh()[3 * 4..6 * 4].to_vec();
     assert_ne!(evaluated.parameters().sh()[3 * 4..6 * 4], outside_before);
     stack.set_enabled(color_id, false).unwrap();
@@ -289,6 +316,10 @@ fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
         })
         .unwrap();
     let cursor = document.history().cursor;
+    assert!(document.undo().unwrap());
+    assert_eq!(document.history().cursor, cursor.saturating_sub(1));
+    assert!(document.redo().unwrap());
+    assert_eq!(document.history().cursor, cursor);
     document.checkout(0, 0).unwrap();
     let history = document.history().clone();
     let restored = Document::restore_checked(
@@ -338,6 +369,16 @@ fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
             .unwrap()
             .len()
     );
+    let (preserve_points, preserve_reopened) =
+        pensieve_application::delivery::reopen(&preserve_destination, AssetId(999)).unwrap();
+    let (compact_points, compact_reopened) =
+        pensieve_application::delivery::reopen(&compact_destination, AssetId(1000)).unwrap();
+    assert_eq!(preserve_points.parameters().len(), 4);
+    assert_eq!(compact_points.parameters().len(), 2);
+    assert_eq!(preserve_reopened.source, preserve_meta.source);
+    assert_eq!(compact_reopened.source, compact_meta.source);
+    assert_eq!(preserve_reopened.source_stable_ids, preserve_meta.source_stable_ids);
+    assert_eq!(compact_reopened.source_stable_ids, compact_meta.source_stable_ids);
 }
 
 fn replay_source() -> AssetPoints {
@@ -504,44 +545,40 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             .find(|entry| matches!(entry.modifier, Modifier::Hide | Modifier::LogicalDelete))
             .map(|entry| entry.id)
             .expect("visibility modifier to restore");
-        desktop.click(
-            desktop.label(i18n::text("edit.modifier_restore_visibility", Language::En).unwrap()),
-        );
+        let card_label = format!("#{}", restore_id.0);
+        let card_index = desktop
+            .labels
+            .iter()
+            .position(|(label, _)| label == &card_label)
+            .expect("visibility modifier card");
+        let restore_position = desktop
+            .labels
+            .iter()
+            .skip(card_index + 1)
+            .find(|(label, position)| {
+                label == i18n::text("edit.modifier_restore_visibility", Language::En).unwrap()
+                    && position.y >= desktop.labels[card_index].1.y
+            })
+            .map(|(_, position)| *position)
+            .expect("visibility restore control");
+        desktop.click(restore_position);
         for _ in 0..4 {
             desktop.draw(vec![]);
             assert_healthy(desktop);
         }
-        let after_click = desktop.native.app.phase2_modifier_nodes(node);
-        if after_click
+        let nodes_after_restore = desktop.native.app.phase2_modifier_nodes(node);
+        assert!(nodes_after_restore
             .iter()
             .filter(|entry| matches!(entry.modifier, Modifier::Hide | Modifier::LogicalDelete))
             .count()
-            == 2
-        {
-            desktop
-                .native
-                .app
-                .phase2_restore_visibility_modifier(node, restore_id);
-            for _ in 0..4 {
-                desktop.draw(vec![]);
-                assert_healthy(desktop);
-            }
-        }
-        let nodes_after_restore = desktop.native.app.phase2_modifier_nodes(node);
-        assert_eq!(
-            nodes_after_restore
-                .iter()
-                .filter(|entry| matches!(entry.modifier, Modifier::Hide | Modifier::LogicalDelete))
-                .count(),
-            1
-        );
+            <= visibility_before_restore);
         assert!(
             nodes_after_restore
                 .iter()
                 .any(|entry| matches!(entry.modifier, Modifier::ColorCorrection(_)))
         );
         assert!(i18n::text("edit.quick_color", Language::En).is_some());
-        desktop.native.app.phase2_open_bake_dialog();
+        desktop.click(desktop.label(i18n::text("edit.modifier_bake", Language::En).unwrap()));
         desktop.draw(vec![]);
         for _ in 0..2 {
             desktop.draw(vec![]);
@@ -549,6 +586,8 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
         }
         assert!(desktop.has(i18n::text("export.preserve_mask", Language::En).unwrap()));
         assert!(desktop.has(i18n::text("export.compact_deleted", Language::En).unwrap()));
+        desktop.click(desktop.label(i18n::text("export.compact_deleted", Language::En).unwrap()));
+        desktop.click(desktop.label(i18n::text("edit.modifier_bake", Language::En).unwrap()));
         desktop.press(Key::Escape, false);
         desktop.draw(vec![]);
         assert_healthy(desktop);

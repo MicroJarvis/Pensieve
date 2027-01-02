@@ -316,11 +316,6 @@ impl Shell {
     pub(super) fn dialog_active(&self) -> bool {
         self.dialog != Dialog::None
     }
-    #[cfg(test)]
-    pub(super) fn open_bake_dialog(&mut self) {
-        self.dialog = Dialog::Bake;
-    }
-
     pub(super) fn has_active_task(&self) -> bool {
         self.busy
     }
