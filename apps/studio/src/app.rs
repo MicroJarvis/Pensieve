@@ -1433,10 +1433,11 @@ impl Studio {
             }
             seen.clear();
             let mut picker = Picker(outcome.clone());
-            let _ = self.dialogs.pick_folder(&mut picker);
+            self.media_request = self.dialogs.pick_folder(&mut picker);
             return;
         }
-        if self.dialogs.pick_folder(&mut native).is_none() {
+        self.media_request = self.dialogs.pick_folder(&mut native);
+        if self.media_request.is_none() {
             self.media_picker = false;
             self.dialog_active = false;
         }
@@ -1486,6 +1487,9 @@ impl Studio {
             self.begin_media_picker(frame, ctx);
         }
         if cancel {
+            if let Some(request) = self.media_request.take() {
+                let _ = self.dialogs.cancel(&request);
+            }
             self.media_prompt = None;
             self.media_picker = false;
             self.dialog_active = false;
@@ -2016,8 +2020,10 @@ pub(crate) struct Studio {
     busy_prompt: Option<BusyPrompt>,
     media_prompt: Option<MediaPrompt>,
     media_picker: bool,
+    media_request: Option<pensieve_studio::dialogs::Request>,
     media_undo: Vec<MediaReconnectCommand>,
     media_redo: Vec<MediaReconnectCommand>,
+    history_timeline: HistoryTimeline,
     #[cfg(test)]
     _metal_test_lock: MetalTestLock,
 }
@@ -2116,6 +2122,71 @@ struct ModifierPreview {
     node: pensieve_application::viewer::SceneNodeId,
     modifier: pensieve_scene::modifiers::ModifierId,
     value: pensieve_scene::modifiers::Modifier,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HistoryKind {
+    Scene,
+    Editor,
+    Media,
+}
+
+#[derive(Default)]
+struct HistoryTimeline {
+    undo: Vec<HistoryKind>,
+    redo: Vec<HistoryKind>,
+}
+
+impl HistoryTimeline {
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    fn seed_editor(&mut self, count: usize) {
+        self.undo
+            .extend(std::iter::repeat_n(HistoryKind::Editor, count));
+        self.redo.clear();
+    }
+
+    fn record(&mut self, kind: HistoryKind) {
+        self.undo.push(kind);
+        self.redo.clear();
+    }
+
+    fn next(&self, undo: bool) -> Option<HistoryKind> {
+        if undo {
+            self.undo.last().copied()
+        } else {
+            self.redo.last().copied()
+        }
+    }
+
+    fn complete(&mut self, undo: bool, kind: HistoryKind) -> bool {
+        let (from, to) = if undo {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        if from.last().copied() != Some(kind) {
+            return false;
+        }
+        from.pop();
+        to.push(kind);
+        true
+    }
+
+    fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.undo.is_empty() && self.redo.is_empty()
+    }
 }
 
 impl StudioDocument {
@@ -2314,8 +2385,10 @@ impl Studio {
             busy_prompt: None,
             media_prompt: None,
             media_picker: false,
+            media_request: None,
             media_undo: Vec::new(),
             media_redo: Vec::new(),
+            history_timeline: HistoryTimeline::default(),
             #[cfg(test)]
             _metal_test_lock: metal_test_lock,
             document: Default::default(),
@@ -2763,6 +2836,7 @@ impl Studio {
         }
         let replaces_points =
             matches!(action, AssetAction::Replace(..) | AssetAction::Reimport(..));
+        let history_before = self.scene_bridge.cursor();
         let result = match action {
             AssetAction::Instantiate(version) => self
                 .scene_bridge
@@ -2789,6 +2863,9 @@ impl Studio {
                     ));
                 }),
         };
+        if result.is_ok() && self.scene_bridge.cursor() > history_before {
+            self.note_history_operation(HistoryKind::Scene);
+        }
         if let Err(error) = result {
             self.shell.warning = Some(Self::asset_error_key(&error));
         } else if replaces_points {
@@ -2967,6 +3044,7 @@ impl Studio {
             return Err(error.to_string());
         }
         document.refresh_history_bytes();
+        self.note_history_operation(HistoryKind::Editor);
         self.evaluated_instances.clear();
         self.targets.adopt_viewer_selection(&self.viewer);
         self.restore_document_selections();
@@ -3487,6 +3565,31 @@ impl Studio {
         [host.active, host.reserved, gpu.active, gpu.reserved]
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_history_counts(&self) -> (usize, usize) {
+        (
+            self.history_timeline.undo_len(),
+            self.history_timeline.redo_len(),
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_add_group_history(&mut self) -> bool {
+        match self.scene_bridge.new_group(&mut self.viewer) {
+            Ok(_id) => {
+                self.note_history_operation(HistoryKind::Scene);
+                self.targets.adopt_viewer_selection(&self.viewer);
+                true
+            }
+            Err(error) => {
+                self.scene_error(error);
+                false
+            }
+        }
+    }
+
     /// Reconnect one mounted project's external media without mutating the
     /// project until every image and mask has an exact content-hash match.
     /// The successful mapping is retained as an undoable Studio transaction.
@@ -3614,6 +3717,7 @@ impl Studio {
         };
         self.media_undo.push(command);
         self.media_redo.clear();
+        self.note_history_operation(HistoryKind::Media);
         Ok(count)
     }
 
@@ -3654,6 +3758,26 @@ impl Studio {
         mounted.workspace = project.load_scene()?;
         mounted.metadata = project.metadata().clone();
         Ok(())
+    }
+
+    pub(super) fn note_history_operation(&mut self, kind: HistoryKind) {
+        self.history_timeline.record(kind);
+    }
+
+    pub(super) fn history_kind(&self, undo: bool) -> Option<HistoryKind> {
+        self.history_timeline.next(undo)
+    }
+
+    pub(super) fn complete_history_step(&mut self, undo: bool, kind: HistoryKind) {
+        let _ = self.history_timeline.complete(undo, kind);
+    }
+
+    fn reset_history_timeline(&mut self) {
+        self.history_timeline.clear();
+        if let Some(document) = &self.editor_document {
+            self.history_timeline
+                .seed_editor(document.document.history().cursor);
+        }
     }
 
     pub(crate) fn media_history_step(&mut self, undo: bool) -> bool {
@@ -4768,6 +4892,7 @@ impl Studio {
             let Some((_, outcome)) = self.dialogs.take() else {
                 return;
             };
+            self.media_request = None;
             self.media_picker = false;
             self.dialog_active = false;
             match outcome {
@@ -7808,12 +7933,14 @@ impl Studio {
                     {
                         self.scene_error(error);
                     } else {
+                        self.note_history_operation(HistoryKind::Scene);
                         self.targets.adopt_viewer_selection(&self.viewer);
                     }
                 }
                 SceneAction::RenameCommit { id, name } => {
                     match self.scene_bridge.rename(&mut self.viewer, id, name) {
                         Ok(()) => {
+                            self.note_history_operation(HistoryKind::Scene);
                             self.shell.cancel_rename();
                             self.targets.adopt_viewer_selection(&self.viewer);
                         }
@@ -7849,10 +7976,13 @@ impl Studio {
                         let ids = self.targets.selected().iter().copied().collect::<Vec<_>>();
                         if let Err(error) = self.scene_bridge.delete_many(&mut self.viewer, ids) {
                             self.scene_error(error);
-                        } else if self.viewer.selected().is_some() {
-                            self.targets.adopt_viewer_selection(&self.viewer);
                         } else {
-                            self.targets = Default::default();
+                            self.note_history_operation(HistoryKind::Scene);
+                            if self.viewer.selected().is_some() {
+                                self.targets.adopt_viewer_selection(&self.viewer);
+                            } else {
+                                self.targets = Default::default();
+                            }
                         }
                         continue;
                     }
@@ -7869,6 +7999,7 @@ impl Studio {
                             MenuAction::NewGroup => {
                                 match self.scene_bridge.new_group(&mut self.viewer) {
                                     Ok(id) => {
+                                        self.note_history_operation(HistoryKind::Scene);
                                         self.targets.adopt_viewer_selection(&self.viewer);
                                         let node = &self.viewer.project().unwrap().nodes()[&id];
                                         self.shell.reveal_group(node.parent);

@@ -402,6 +402,11 @@ entries![
         "媒体重连失败，请按新数据集重新导入。",
         "Media reconnect failed. Import a new dataset instead."
     ),
+    (
+        "dock.history_redo_disabled",
+        "当前无法重做",
+        "Redo is currently unavailable"
+    ),
     ("project.recovery_damaged", "已损坏", "Damaged"),
     ("project.recovery_inspect", "只读检查", "Inspect read-only"),
     ("project.open_title", "打开工程", "Open project"),

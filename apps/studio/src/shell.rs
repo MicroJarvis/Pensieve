@@ -368,6 +368,7 @@ impl Studio {
         if let Some(document) = &mut self.editor_document {
             document.refresh_history_bytes();
         }
+        self.reset_history_timeline();
         Ok(())
     }
 
@@ -459,6 +460,7 @@ impl Studio {
         if let Some(document) = &mut self.editor_document {
             document.refresh_history_bytes();
         }
+        self.note_history_operation(super::HistoryKind::Editor);
         if let Err(error) = self.refresh_evaluated_instances([node]) {
             self.error = Some(error);
         }
@@ -499,6 +501,7 @@ impl Studio {
             self.error = Some(error.to_string());
             return;
         }
+        self.note_history_operation(super::HistoryKind::Editor);
         if let Err(error) = self.refresh_evaluated_instances([node]) {
             self.error = Some(error);
         }
@@ -1357,18 +1360,41 @@ impl Studio {
                 .any(|selection| selection.can_redo());
         let media_undo = !self.media_undo.is_empty();
         let media_redo = !self.media_redo.is_empty();
-        let can_undo = !read_only
-            && (self.scene_bridge.undo_len() > 0
-                || merge_undo
-                || document_undo
-                || selection_undo
-                || media_undo);
-        let can_redo = !read_only
-            && (self.scene_bridge.redo_len() > 0
-                || merge_redo
-                || document_redo
-                || selection_redo
-                || media_redo);
+        let (history_undo, history_redo) = if self.history_timeline.is_empty() {
+            (
+                self.scene_bridge.undo_len()
+                    + usize::from(merge_undo)
+                    + usize::from(document_undo)
+                    + usize::from(selection_undo)
+                    + usize::from(media_undo),
+                self.scene_bridge.redo_len()
+                    + usize::from(merge_redo)
+                    + usize::from(document_redo)
+                    + usize::from(selection_redo)
+                    + usize::from(media_redo),
+            )
+        } else {
+            (
+                self.history_timeline.undo_len(),
+                self.history_timeline.redo_len(),
+            )
+        };
+        let can_undo = !read_only && history_undo > 0;
+        let can_redo = !read_only && history_redo > 0;
+        let can_undo = can_undo
+            || (!read_only
+                && (self.scene_bridge.undo_len() > 0
+                    || merge_undo
+                    || document_undo
+                    || selection_undo
+                    || media_undo));
+        let can_redo = can_redo
+            || (!read_only
+                && (self.scene_bridge.redo_len() > 0
+                    || merge_redo
+                    || document_redo
+                    || selection_redo
+                    || media_redo));
         let point_selection = self
             .active
             .or_else(|| self.viewer.preview())
@@ -1759,13 +1785,24 @@ impl Studio {
         }
         if matches!(command, Undo | Redo) {
             self.replace_confirmation = None;
-            if self.media_history_step(command == Undo) {
+            let forced_history = self.history_kind(command == Undo);
+            if forced_history == Some(super::HistoryKind::Media)
+                && self.media_history_step(command == Undo)
+            {
+                self.complete_history_step(command == Undo, super::HistoryKind::Media);
+                return;
+            }
+            if forced_history.is_none() && self.media_history_step(command == Undo) {
+                return;
+            }
+            if forced_history == Some(super::HistoryKind::Media) {
                 return;
             }
             if self.scene_read_only() {
                 return;
             }
-            if self.shell.mode == Mode::Clean
+            if forced_history.is_none()
+                && self.shell.mode == Mode::Clean
                 && let Some(node) = self.targets.active().or(self.viewer.preview())
             {
                 let changed = if let Some(selection) = self.selections.get_mut(&node) {
@@ -1813,7 +1850,7 @@ impl Studio {
                         )
                 )
             });
-            if merge_edit {
+            if forced_history != Some(super::HistoryKind::Scene) && merge_edit {
                 let result = if command == Undo {
                     self.merge_history.undo(&mut self.viewer)
                 } else {
@@ -1842,13 +1879,16 @@ impl Studio {
                         self.targets.adopt_viewer_selection(&self.viewer);
                         self.clear_stale_point_selections();
                         self.restore_document_selections();
+                        if let Some(kind) = forced_history {
+                            self.complete_history_step(command == Undo, kind);
+                        }
                     }
                     Ok(false) => {}
                     Err(error) => self.error = Some(error.to_string()),
                 }
                 return;
             }
-            if replace_edit {
+            if forced_history != Some(super::HistoryKind::Editor) && replace_edit {
                 let result = if command == Undo {
                     self.scene_bridge.undo(&mut self.viewer)
                 } else {
@@ -1893,6 +1933,9 @@ impl Studio {
                             self.error = Some(error);
                         }
                         self.restore_document_selections();
+                        if let Some(kind) = forced_history {
+                            self.complete_history_step(command == Undo, kind);
+                        }
                     }
                     Ok(false) => {}
                     Err(error) if asset_edit => {
@@ -1902,7 +1945,9 @@ impl Studio {
                 }
                 return;
             }
-            let changed = if let Some(document) = &mut self.editor_document {
+            let changed = if forced_history != Some(super::HistoryKind::Scene)
+                && let Some(document) = &mut self.editor_document
+            {
                 if command == Undo {
                     document.document.undo().map_err(|error| error.to_string())
                 } else {
@@ -1931,6 +1976,9 @@ impl Studio {
                         .collect::<Vec<_>>();
                     let _ = self.refresh_evaluated_instances(nodes);
                     self.restore_document_selections();
+                    if let Some(kind) = forced_history {
+                        self.complete_history_step(command == Undo, kind);
+                    }
                     return;
                 }
                 Ok(false) => {}
@@ -1938,6 +1986,9 @@ impl Studio {
                     self.error = Some(error);
                     return;
                 }
+            }
+            if forced_history == Some(super::HistoryKind::Editor) {
+                return;
             }
             let result = if command == Undo {
                 self.scene_bridge.undo(&mut self.viewer)
@@ -1967,6 +2018,9 @@ impl Studio {
                         self.error = Some(error);
                     }
                     self.restore_document_selections();
+                    if let Some(kind) = forced_history {
+                        self.complete_history_step(command == Undo, kind);
+                    }
                 }
                 Ok(false) => {}
                 Err(error) if asset_edit => {
@@ -2043,8 +2097,10 @@ impl Studio {
             if let Err(error) = self.scene_bridge.delete_many(&mut self.viewer, ids) {
                 self.scene_error(error);
             } else if self.viewer.selected().is_some() {
+                self.note_history_operation(super::HistoryKind::Scene);
                 self.targets.adopt_viewer_selection(&self.viewer);
             } else {
+                self.note_history_operation(super::HistoryKind::Scene);
                 self.targets = Default::default();
             }
             self.sync_shell();
@@ -2220,6 +2276,10 @@ impl Studio {
         self.evaluated_instances.clear();
         self.media_undo.clear();
         self.media_redo.clear();
+        if let Some(request) = self.media_request.take() {
+            let _ = self.dialogs.cancel(&request);
+        }
+        self.history_timeline.clear();
         self.media_prompt = None;
         self.media_picker = false;
         self.recovery_prompt = None;
@@ -2390,6 +2450,7 @@ impl Studio {
                         .map_or(0, |items| items.len());
                     self.document.mounted = Some(mounted);
                     self.editor_document = editor_document;
+                    self.reset_history_timeline();
                     let nodes = self
                         .viewer
                         .rows()
@@ -3081,6 +3142,8 @@ impl Studio {
                         delta,
                     ) {
                         self.scene_error(error);
+                    } else {
+                        self.note_history_operation(super::HistoryKind::Scene);
                     }
                 }
                 if let Some(asset) = self.viewer.selected_asset() {
@@ -3441,7 +3504,7 @@ impl Studio {
                             ui.label(self.tr("editor.waiting_gpu"));
                         });
                     }
-                    let (cursor, branch, length, bytes, undo, redo) = self
+                    let (mut cursor, branch, mut length, bytes, mut undo, mut redo) = self
                         .editor_document
                         .as_ref()
                         .map(|document| {
@@ -3478,6 +3541,12 @@ impl Studio {
                                 self.scene_bridge.redo_len(),
                             )
                         });
+                    if !self.history_timeline.is_empty() {
+                        undo = self.history_timeline.undo_len();
+                        redo = self.history_timeline.redo_len();
+                        cursor = undo;
+                        length = undo + redo;
+                    }
                     ui.horizontal(|ui| {
                         ui.strong(
                             i18n::format(
@@ -3494,6 +3563,30 @@ impl Studio {
                             )
                             .unwrap(),
                         );
+                    });
+                    ui.horizontal(|ui| {
+                        let undo_button = ui.add_enabled(
+                            !self.scene_read_only() && undo > 0,
+                            Button::new(self.tr("edit.undo")),
+                        );
+                        if undo_button.clicked() {
+                            self.execute_shell(Command::Undo);
+                        }
+                        if !undo_button.enabled() {
+                            undo_button
+                                .on_disabled_hover_text(self.tr("dock.history_undo_disabled"));
+                        }
+                        let redo_button = ui.add_enabled(
+                            !self.scene_read_only() && redo > 0,
+                            Button::new(self.tr("edit.redo")),
+                        );
+                        if redo_button.clicked() {
+                            self.execute_shell(Command::Redo);
+                        }
+                        if !redo_button.enabled() {
+                            redo_button
+                                .on_disabled_hover_text(self.tr("dock.history_redo_disabled"));
+                        }
                     });
                     if let Some(history_snapshot) = self
                         .editor_document
@@ -3588,17 +3681,6 @@ impl Studio {
                             if self.scene_read_only() {
                                 response.on_disabled_hover_text(self.tr("dock.history_read_only"));
                             }
-                        }
-                    } else {
-                        let response = ui.add_enabled(
-                            !self.scene_read_only() && undo > 0,
-                            Button::new(self.tr("edit.undo")),
-                        );
-                        if response.clicked() {
-                            self.execute_shell(Command::Undo);
-                        }
-                        if !response.enabled() {
-                            response.on_disabled_hover_text(self.tr("dock.history_undo_disabled"));
                         }
                     }
                     if self.scene_read_only() {

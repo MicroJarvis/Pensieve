@@ -147,6 +147,14 @@ fn media_project(path: &Path, old_root: &Path, image_bytes: &[u8], mask_bytes: &
         serde_json::to_vec_pretty(&index).unwrap(),
     )
     .unwrap();
+    let mut project = Project::open(path).unwrap();
+    let mut scene = Scene {
+        id: 1,
+        ..Default::default()
+    };
+    scene.nodes.push(Node::new(1, None, "Models", Kind::Group));
+    let document = Document::new(scene, Vec::new()).unwrap();
+    project.save_scene(&document, &Workflow::default()).unwrap();
 }
 
 struct Harness {
@@ -366,7 +374,16 @@ fn phase2_p4_p5_p6_real_metal_frames() {
     // pinned reader usable after the write-side lease is released.
     assert!(h.studio.test_begin_project_save(None));
     h.settle_save();
+    let pinned_pointer: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(clone.join("project.json")).unwrap()).unwrap();
+    let pinned_generation = pinned_pointer["current"]["generation"].as_i64().unwrap();
+    let pinned_path = clone
+        .with_extension("pensieve.generations")
+        .join(format!("{pinned_generation}.pensieve"));
     let pinned = Project::open_read_only(&clone).unwrap();
+    h.studio.viewer.add_group().unwrap();
+    assert!(h.studio.test_begin_project_save(None));
+    h.settle_save();
     h.studio.viewer.add_group().unwrap();
     assert!(h.studio.test_begin_project_save(None));
     h.settle_save();
@@ -374,9 +391,13 @@ fn phase2_p4_p5_p6_real_metal_frames() {
 
     drop(writer);
     h.finish();
-    assert!(Project::collect_garbage(&clone).is_ok());
+    assert!(pinned_path.is_dir());
+    assert!(Project::collect_garbage(&clone).is_err());
+    assert!(pinned_path.is_dir());
     assert!(pinned.load_scene().unwrap().is_some());
     drop(pinned);
+    assert!(Project::collect_garbage(&clone).is_ok());
+    assert!(!pinned_path.exists());
 
     // Corrupting only the published generation yields an explicit fallback.
     // Corrupting its retained predecessor as well yields read-only refusal.
@@ -567,6 +588,62 @@ fn phase2_p4_recovery_card_verified_candidates_and_double_damage() {
 }
 
 #[test]
+fn phase2_p5_busy_dialog_cancel_and_clone_are_real_ui_paths() {
+    if std::env::var_os("PENSIEVE_P5_BUSY_CHILD").is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "phase2_p5_busy_dialog_cancel_and_clone_are_real_ui_paths",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PENSIEVE_P5_BUSY_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "isolated busy test failed\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("busy.pensieve");
+    let clone = root.path().join("busy-clone.pensieve");
+    populated_project(&project);
+    let writer = Project::open(&project).unwrap();
+    let mut h = Harness::new();
+    h.studio.test_mount_document(project.clone());
+    h.frame();
+    let output = h.draw(Vec::new());
+    assert!(output.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) => text.galley.text().contains("Project is in use"),
+        _ => false,
+    }));
+    assert!(output.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) => text.galley.text().contains("Clone writable copy"),
+        _ => false,
+    }));
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    h.frame();
+    assert!(h.studio.test_project_external().is_none());
+    assert!(Project::open(&project).is_err());
+    h.studio.test_mount_document(project.clone());
+    h.frame();
+    h.click("Clone writable copy");
+    h.frame();
+    assert!(clone.join("project.json").is_file());
+    assert!(h.studio.test_project_failure().is_none());
+    assert_eq!(h.studio.test_project_external(), Some(false));
+    assert!(h.studio.test_begin_project_save(None));
+    h.settle_save();
+    assert!(h.studio.test_project_failure().is_none());
+    drop(writer);
+    h.finish();
+}
+
+#[test]
 fn phase2_p6_real_media_dialog_cancel_wrong_hash_and_undo_redo() {
     if std::env::var_os("PENSIEVE_P6_MEDIA_CHILD").is_none() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
@@ -663,6 +740,9 @@ fn phase2_p6_real_media_dialog_cancel_wrong_hash_and_undo_redo() {
     h.frame();
     assert_eq!(h.studio.test_missing_media().unwrap(), 0);
     assert_ne!(before, tree_bytes(&project));
+    assert_eq!(h.studio.test_history_counts(), (1, 0));
+    assert!(h.studio.test_add_group_history());
+    assert_eq!(h.studio.test_history_counts(), (2, 0));
 
     h.key(
         egui::Key::Z,
@@ -672,7 +752,18 @@ fn phase2_p6_real_media_dialog_cancel_wrong_hash_and_undo_redo() {
         },
     );
     h.frame();
+    assert_eq!(h.studio.test_missing_media().unwrap(), 0);
+    assert_eq!(h.studio.test_history_counts(), (1, 1));
+    h.key(
+        egui::Key::Z,
+        egui::Modifiers {
+            command: true,
+            ..egui::Modifiers::NONE
+        },
+    );
+    h.frame();
     assert_eq!(h.studio.test_missing_media().unwrap(), 2);
+    assert_eq!(h.studio.test_history_counts(), (0, 2));
     h.key(
         egui::Key::Z,
         egui::Modifiers {
@@ -683,6 +774,17 @@ fn phase2_p6_real_media_dialog_cancel_wrong_hash_and_undo_redo() {
     );
     h.frame();
     assert_eq!(h.studio.test_missing_media().unwrap(), 0);
+    assert_eq!(h.studio.test_history_counts(), (1, 1));
+    h.key(
+        egui::Key::Z,
+        egui::Modifiers {
+            command: true,
+            shift: true,
+            ..egui::Modifiers::NONE
+        },
+    );
+    h.frame();
+    assert_eq!(h.studio.test_history_counts(), (2, 0));
     assert!(h.studio.test_project_failure().is_none());
     h.finish();
 }
