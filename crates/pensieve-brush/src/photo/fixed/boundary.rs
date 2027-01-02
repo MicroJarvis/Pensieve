@@ -57,6 +57,7 @@ pub struct StepBoundary<'a> {
     phase: Phase<'a>,
     report: Option<StepReport>,
     last_error: Option<String>,
+    adaptive_photo: bool,
     #[cfg(feature = "internal-training")]
     event: Option<pensieve_engine::refinement::Refinement>,
 }
@@ -78,6 +79,7 @@ impl FixedTrainer {
             gpu,
             binding,
             schedule,
+            false,
         )?;
         match synthetic_split {
             None => Ok(gate),
@@ -100,12 +102,14 @@ impl FixedTrainer {
             gpu,
             binding,
             schedule,
+            false,
         )
     }
 }
 
 impl PhotoTrainer {
-    /// Pass the training partition only, in pipeline order.
+    /// Fixed-topology checkpoint boundary (used by checkpoint / lock-editing
+    /// contracts). Adaptive densification is suppressed while bound here.
     pub fn step_boundary<'a>(
         &'a mut self,
         gpu: &'a Gpu,
@@ -113,7 +117,19 @@ impl PhotoTrainer {
         views: &'a [View],
         schedule: Schedule,
     ) -> Result<StepBoundary<'a>, Rejection> {
-        StepBoundary::bind(Source::Photo(self, views), gpu, binding, schedule)
+        StepBoundary::bind(Source::Photo(self, views), gpu, binding, schedule, false)
+    }
+
+    /// Adaptive photo training boundary for `Pipeline::run`: permits periodic
+    /// densification / pruning while synchronizing paused lock snapshots.
+    pub fn adaptive_step_boundary<'a>(
+        &'a mut self,
+        gpu: &'a Gpu,
+        binding: Binding,
+        views: &'a [View],
+        schedule: Schedule,
+    ) -> Result<StepBoundary<'a>, Rejection> {
+        StepBoundary::bind(Source::Photo(self, views), gpu, binding, schedule, true)
     }
 }
 
@@ -132,6 +148,7 @@ impl<'a> StepBoundary<'a> {
         gpu: &'a Gpu,
         binding: Binding,
         schedule: Schedule,
+        adaptive_photo: bool,
     ) -> Result<Self, Rejection> {
         let info = gpu.handles().adapter().get_info();
         let t = source.trainer();
@@ -183,6 +200,7 @@ impl<'a> StepBoundary<'a> {
             phase: Phase::Initial,
             report: None,
             last_error: None,
+            adaptive_photo,
             #[cfg(feature = "internal-training")]
             event: None,
         };
@@ -338,12 +356,17 @@ impl<'a> StepBoundary<'a> {
                     .schedule
                     .rates(p.step)
                     .map_err(|_| Rejection::Configuration)?;
+                let allow_refine = self.adaptive_photo && !audit;
                 let metrics = p
-                    .advance_photo(view, rates, audit.then_some(&mut photo))
+                    .advance_photo(view, rates, audit.then_some(&mut photo), allow_refine)
                     .map_err(|error| {
                         self.last_error = Some(error.to_string());
                         Rejection::Readback
                     })?;
+                if allow_refine {
+                    self.contract.initial_count = u64::from(p.model.num_splats());
+                    self.contract.bounds = [p.bounds.0.to_array(), p.bounds.1.to_array()];
+                }
                 StepReport {
                     step: p.step,
                     sample: TrainingSample(view.id().0),
@@ -402,6 +425,10 @@ impl<'a> StepBoundary<'a> {
             ];
             if let Source::Fixed(f, _) = &self.source {
                 tensors.extend(f.stats.clone().map(resolve_to_cube_float));
+            } else if let Source::Photo(p, _) = &self.source
+                && let Some(stats) = &p.densify_stats
+            {
+                tensors.extend(stats.tensors().map(resolve_to_cube_float));
             }
             let client = t.device.client();
             if tensors

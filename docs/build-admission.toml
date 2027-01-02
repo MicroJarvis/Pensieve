@@ -3,10 +3,10 @@ target = "aarch64-apple-darwin"
 bundle = false
 pose_tools_sha256 = "63ff3c05675a69c0c7547ebb6d849dcf649f34fac774b3e73a8190ea03745b57"
 revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
-brush = ["brush-async", "brush-cube", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
-# UI-P1-A4 (#203): reviewed Studio picker, integration tests and rfd edge. See docs/attribution.md.
-lock_sha256 = "76341c2c294f2ef83cf969f651ddc9b17b12424e40cc6a66db63eaa936377e1c"
-inputs_sha256 = "75379b14a0c983c683b677830e799a0978d7976f391acfb6e8587355caa2a423"
+brush = ["brush-async", "brush-cube", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
+# #294: promote Apache-2.0 brush-loss (zero LPIPS/weights) to default photo training.
+lock_sha256 = "c662a8a6da46d43a05f3808496fd3fe72e505c883114bca966ee726dbdc4fff3"
+inputs_sha256 = "33bf488d0abd5a11c5ff901d17865c83c725c2fabafeef36f5008cceb680e4c4"
 
 # UI-P1 Pack A, item 623. C7, C5 and B3 integrated inputs and regressions.
 [ui_p1_pack_a]
@@ -535,14 +535,14 @@ external = "blocked-distribution"
 installer = "blocked-bundle"
 
 [trees]
-"normal,build" = "bd2925b19d60e76f0cbdc721d66423d3eef212311e14a9d7dc2ff58eaaeebf69"
-"normal,build,dev" = "e87f021d1a644bf62ad25a60ff113591367fb0291232835a7aaecc1fac590381"
+"normal,build" = "fbf40634706eb30555ca642c34d61f0c90ffa58552e7848e19af164fc7fbee3c"
+"normal,build,dev" = "a934db2642f33b403ab420ea48e7d2ace6bf47b0d1ad4f8370dd02e17c8dc5bc"
 
 [units]
-check = "f89a45473cc981c56046c521a8215d809ba5582ca3e858df6e3fae8d6c9efe1a"
-all = "8f392097be5ac5a73279b217426c40267f823dab4b03bc76a9e76ae66539eef6"
-test = "8f392097be5ac5a73279b217426c40267f823dab4b03bc76a9e76ae66539eef6"
-clippy = "8f392097be5ac5a73279b217426c40267f823dab4b03bc76a9e76ae66539eef6"
+check = "3c71dd1db6e1df89a215d27854f20a5aca2d501b574592b99fd911fd180b131e"
+all = "0d002d398aeb4e0027d5db9ce15b62f0d6c792eb65834bfa81d757efd5e6d594"
+test = "0d002d398aeb4e0027d5db9ce15b62f0d6c792eb65834bfa81d757efd5e6d594"
+clippy = "0d002d398aeb4e0027d5db9ce15b62f0d6c792eb65834bfa81d757efd5e6d594"
 
 
 [code]
@@ -664,8 +664,8 @@ sha256 = "ddcfac42bb4ab2e94fba8d157d22c29f4b5464ac9c092e1f5cfef280f7ea3ac2"
 brush = ["brush-async", "brush-cube", "brush-dataset", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort", "brush-train", "brush-vfs", "colmap-reader", "lpips", "rrfd"]
 
 [validation.trees]
-"normal,build" = "1ebfceacfcbe3ff7c0d17451d798eef3b4430e8110ea5b53bbc48dc44b0e28a9"
-"normal,build,dev" = "e41163e297b8fdb8178b07861c99e21ad8dc838c114fae9b345d2c5fb2929037"
+"normal,build" = "6b7d6eae11f36d36f5050bca87f89351d1ea4c2f3664e845508a0054bcf46df2"
+"normal,build,dev" = "680544ea1e007eede26dd5c245284f23eebd826c8fcae491af9b2baf4e2d1b5b"
 
 [validation.units]
 check = "54dc158e9265d293dbd2c700c1211fddd9af9b735c33c16bb2f15037f1762be1"

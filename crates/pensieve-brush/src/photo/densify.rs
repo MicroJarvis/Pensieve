@@ -1,0 +1,939 @@
+//! Composite `0.8 L1 + 0.2 SSIM` RGB loss (Apache-2.0 `brush-loss`, zero LPIPS)
+//! and adaptive 3DGS densification (clone / split) + pruning for `PhotoTrainer`.
+use crate::{adam::Adam, live::Error};
+use brush_loss::{ImageLossConfig, image_loss};
+use brush_render::Splats;
+use burn::tensor::{
+    Bool, Device, IndexingUpdateOp::Assign, Int, Tensor, TensorData, activation::sigmoid, s,
+};
+use glam::{DVec3, UVec2, Vec3};
+use pensieve_gpu::{Allocation, AllocationKind, GaussianLayout, Gpu};
+use pensieve_io::dataset::View;
+use pollster::block_on;
+use std::f32::consts::FRAC_1_SQRT_2;
+
+/// Standard 3DGS SSIM weight in `(1 - w) * L1 + w * (1 - SSIM)`.
+pub const DEFAULT_SSIM_WEIGHT: f32 = 0.2;
+
+/// Minimum image dimension required for `brush-loss`'s 11-tap Gaussian SSIM
+/// window. Smaller images fall back to pure L1 to avoid boundary artifacts.
+pub const MIN_SSIM_SIDE: u32 = 11;
+
+const MIN_OPACITY_CLAMP: f32 = 1.0 / 255.0;
+const OPACITY_RESET_TAIL_STEPS: u32 = 500;
+const MAX_SAFE_LOG_SCALE: f32 = 20.0;
+const PRUNE_SCREEN_RADIUS_LIMIT: f32 = 1.5;
+
+/// Adaptive densification, pruning, and composite loss configuration for
+/// `PhotoTrainer`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DensificationConfig {
+    /// Enable periodic adaptive clone / split / prune.
+    pub enabled: bool,
+    /// First training step eligible for refinement (inclusive, 1-based).
+    pub refine_start: u32,
+    /// Step interval between refinements.
+    pub refine_every: u32,
+    /// Last training step eligible for refinement (inclusive, 1-based).
+    pub refine_stop: u32,
+    /// Threshold on average view-space gradient magnitude (`grad_sum / vis_count`).
+    pub growth_grad_threshold: f32,
+    /// World-scale threshold as a fraction of scene extent separating split
+    /// (`max_scale > extent * split_scale_fraction`) from clone.
+    pub split_scale_fraction: f32,
+    /// Fraction of eligible high-gradient splats selected per refine step.
+    pub growth_select_fraction: f32,
+    /// Minimum opacity `sigmoid(raw_opacity)` below which splats are pruned.
+    pub prune_opacity_threshold: f32,
+    /// Maximum world-space scale as a multiple of scene extent before pruning.
+    pub max_world_scale_multiplier: f32,
+    /// Maximum screen-space radius fraction before force-splitting (`0.0` disables).
+    pub max_screen_radius: f32,
+    /// Hard upper bound on total splat count (also bounded by GPU ledger).
+    pub max_splats: u32,
+    /// Guaranteed minimum surviving splats after pruning (at least 1).
+    pub min_splats: u32,
+    /// Optional opacity reset cadence (`0` disables). Never triggers within
+    /// `OPACITY_RESET_TAIL_STEPS` of `refine_stop`.
+    pub opacity_reset_every: u32,
+    /// Upper opacity cap applied during an opacity reset.
+    pub opacity_reset_value: f32,
+    /// Weight `w` in `(1 - w) * L1 + w * (1 - SSIM)`.
+    pub ssim_weight: f32,
+}
+
+impl Default for DensificationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            refine_start: 100,
+            refine_every: 100,
+            refine_stop: 15_000,
+            growth_grad_threshold: 0.002,
+            split_scale_fraction: 0.01,
+            growth_select_fraction: 0.35,
+            prune_opacity_threshold: 0.005,
+            max_world_scale_multiplier: 10.0,
+            max_screen_radius: 0.5,
+            max_splats: 1_000_000,
+            min_splats: 1,
+            opacity_reset_every: 3_000,
+            opacity_reset_value: 0.01,
+            ssim_weight: DEFAULT_SSIM_WEIGHT,
+        }
+    }
+}
+
+impl DensificationConfig {
+    /// Disable adaptive topology mutations while keeping `0.8 L1 + 0.2 SSIM`.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+
+    /// Adapt refine start/interval/stop cleanly to a job's total step budget.
+    pub fn for_total_steps(total_steps: u32) -> Self {
+        let mut config = Self::default();
+        if total_steps >= 200 {
+            config.refine_start = 100;
+            config.refine_every = 100;
+            config.refine_stop = (total_steps.saturating_mul(3) / 4).clamp(100, 15_000);
+        } else if total_steps >= 40 {
+            let every = (total_steps / 4).clamp(20, 100);
+            config.refine_start = every;
+            config.refine_every = every;
+            config.refine_stop = (total_steps.saturating_mul(3) / 4).max(every);
+            config.opacity_reset_every = 0;
+        } else {
+            // Very short smoke runs (< 40 steps) leave topology untouched unless
+            // a caller configures an explicit schedule.
+            config.refine_start = 100;
+            config.refine_every = 100;
+            config.refine_stop = 15_000;
+            config.opacity_reset_every = 0;
+        }
+        config
+    }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        if !self.ssim_weight.is_finite() || !(0.0..=1.0).contains(&self.ssim_weight) {
+            return Err("ssim_weight must be finite in [0, 1]".into());
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.refine_every == 0 {
+            return Err("refine_every must be positive".into());
+        }
+        if self.refine_start == 0 || self.refine_stop < self.refine_start {
+            return Err("invalid refine_start/refine_stop range".into());
+        }
+        if !self.growth_grad_threshold.is_finite() || self.growth_grad_threshold < 0.0 {
+            return Err("growth_grad_threshold must be finite and non-negative".into());
+        }
+        if !self.split_scale_fraction.is_finite() || self.split_scale_fraction <= 0.0 {
+            return Err("split_scale_fraction must be finite and positive".into());
+        }
+        if !self.growth_select_fraction.is_finite()
+            || !(0.0..=1.0).contains(&self.growth_select_fraction)
+        {
+            return Err("growth_select_fraction must be finite in [0, 1]".into());
+        }
+        if !self.prune_opacity_threshold.is_finite()
+            || !(0.0..1.0).contains(&self.prune_opacity_threshold)
+        {
+            return Err("prune_opacity_threshold must be finite in [0, 1)".into());
+        }
+        if !self.max_world_scale_multiplier.is_finite() || self.max_world_scale_multiplier <= 0.0 {
+            return Err("max_world_scale_multiplier must be finite and positive".into());
+        }
+        if !self.max_screen_radius.is_finite() || self.max_screen_radius < 0.0 {
+            return Err("max_screen_radius must be finite and non-negative".into());
+        }
+        if self.max_splats == 0 || self.min_splats == 0 || self.min_splats > self.max_splats {
+            return Err("invalid min_splats/max_splats bounds".into());
+        }
+        if !self.opacity_reset_value.is_finite()
+            || !(MIN_OPACITY_CLAMP..1.0 - MIN_OPACITY_CLAMP).contains(&self.opacity_reset_value)
+        {
+            return Err("opacity_reset_value out of valid range".into());
+        }
+        Ok(())
+    }
+
+    pub fn should_refine(&self, step: u32) -> bool {
+        self.enabled
+            && step >= self.refine_start
+            && step <= self.refine_stop
+            && (step - self.refine_start).is_multiple_of(self.refine_every)
+    }
+
+    pub fn should_reset_opacity(&self, step: u32) -> bool {
+        self.enabled
+            && self.opacity_reset_every > 0
+            && step >= self.opacity_reset_every
+            && step.is_multiple_of(self.opacity_reset_every)
+            && step.saturating_add(OPACITY_RESET_TAIL_STEPS) <= self.refine_stop
+    }
+}
+
+/// Telemetry emitted after each adaptive densification / pruning pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefineSummary {
+    pub step: u32,
+    pub before: usize,
+    pub pruned: usize,
+    pub non_finite_pruned: usize,
+    pub cloned: usize,
+    pub split: usize,
+    pub after: usize,
+    pub opacity_reset: bool,
+}
+
+/// Device-resident per-splat statistics accumulated across views between
+/// refinement boundaries.
+pub(super) struct DensifyStats {
+    grad_sum: Tensor<1>,
+    vis_count: Tensor<1>,
+    max_radius: Tensor<1>,
+}
+
+impl DensifyStats {
+    pub(super) fn new(n: usize, device: &Device) -> Self {
+        Self {
+            grad_sum: Tensor::zeros([n], device),
+            vis_count: Tensor::zeros([n], device),
+            max_radius: Tensor::zeros([n], device),
+        }
+    }
+
+    pub(super) fn accumulate(
+        &mut self,
+        refine_weight: Tensor<1>,
+        visible: Tensor<1>,
+        max_radius: Tensor<1>,
+    ) {
+        let clean_grad = sanitize_non_negative(refine_weight);
+        let clean_vis = sanitize_non_negative(visible);
+        let clean_rad = sanitize_non_negative(max_radius);
+        self.grad_sum = self.grad_sum.clone() + clean_grad;
+        self.vis_count = self.vis_count.clone() + clean_vis;
+        self.max_radius = self.max_radius.clone().max_pair(clean_rad);
+    }
+
+    pub(super) fn tensors(&self) -> [Tensor<1>; 3] {
+        [
+            self.grad_sum.clone(),
+            self.vis_count.clone(),
+            self.max_radius.clone(),
+        ]
+    }
+}
+
+fn sanitize_non_negative(tensor: Tensor<1>) -> Tensor<1> {
+    let invalid = tensor.clone().is_finite().bool_not();
+    tensor.mask_fill(invalid, 0.0).clamp_min(0.0)
+}
+
+/// Compute `(1 - w) * L1 + w * (1 - SSIM)` via Apache-2.0 `brush-loss`.
+///
+/// `brush_loss::image_loss` returns `mean(l1_w * L1 + ssim_w * SSIM)`. Passing
+/// `l1_weight = 1 - w` and `ssim_weight = -w` ensures gradient descent
+/// minimizes L1 and maximizes SSIM; adding `+w` restores the non-negative
+/// standard 3DGS objective `(1 - w) * L1 + w * (1 - SSIM)`.
+///
+/// Images smaller than `MIN_SSIM_SIDE` (11px) fall back to pure L1 so the
+/// 11-tap SSIM Gaussian window never triggers OOB artifacts or NaNs.
+pub(super) fn photo_rgb_loss(
+    pred: Tensor<3>,
+    view: &View,
+    size: UVec2,
+    ssim_weight: f32,
+) -> Result<Tensor<1>, Error> {
+    if size.x == 0 || size.y == 0 {
+        return Err("empty view image".into());
+    }
+    let rgb = view.decode()?.into_rgb8();
+    if rgb.width() != size.x || rgb.height() != size.y {
+        return Err("decoded view dimensions do not match camera".into());
+    }
+    let raw = rgb.into_raw();
+    let w = size.x as usize;
+    let h = size.y as usize;
+    if raw.len() != w * h * 3 {
+        return Err("invalid decoded RGB buffer size".into());
+    }
+    let effective_ssim = if size.x >= MIN_SSIM_SIDE && size.y >= MIN_SSIM_SIDE {
+        ssim_weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if effective_ssim == 0.0 && (size.x < MIN_SSIM_SIDE || size.y < MIN_SSIM_SIDE) {
+        let pixels: Vec<f32> = raw.into_iter().map(|b| f32::from(b) / 255.0).collect();
+        let target = Tensor::<3>::from_data(TensorData::new(pixels, [h, w, 3]), &pred.device());
+        return Ok((pred.slice(s![.., .., 0..3]) - target).abs().mean());
+    }
+    let packed: Vec<i32> = raw
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[r, g, b]| i32::from_le_bytes([r, g, b, 255]))
+        .collect();
+    let gt_packed =
+        Tensor::<2, Int>::from_data(TensorData::new(packed, [h, w]), &pred.device().inner());
+    Ok(composite_rgb_loss_from_packed(
+        pred,
+        gt_packed,
+        size,
+        effective_ssim,
+    ))
+}
+
+pub(super) fn composite_rgb_loss_from_packed(
+    pred: Tensor<3>,
+    gt_packed: Tensor<2, Int>,
+    size: UVec2,
+    ssim_weight: f32,
+) -> Tensor<1> {
+    let effective_ssim = if size.x >= MIN_SSIM_SIDE && size.y >= MIN_SSIM_SIDE {
+        ssim_weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let l1_weight = 1.0 - effective_ssim;
+    let raw = image_loss(
+        pred,
+        gt_packed,
+        ImageLossConfig {
+            l1_weight,
+            ssim_weight: -effective_ssim,
+            composite_bg: None,
+            mask: false,
+            alpha_weight: 0.0,
+        },
+    );
+    if effective_ssim > 0.0 {
+        raw.add_scalar(effective_ssim)
+    } else {
+        raw
+    }
+}
+
+fn read_vec(tensor: &Tensor<1>) -> Result<Vec<f32>, Error> {
+    let data =
+        block_on(tensor.clone().into_data_async()).map_err(|e| format!("readback: {e:?}"))?;
+    data.try_to_vec::<f32>()
+        .map_err(|e| format!("readback vec: {e:?}").into())
+}
+
+fn read_vec_2d(tensor: &Tensor<2>) -> Result<Vec<f32>, Error> {
+    let data =
+        block_on(tensor.clone().into_data_async()).map_err(|e| format!("readback: {e:?}"))?;
+    data.try_to_vec::<f32>()
+        .map_err(|e| format!("readback vec: {e:?}").into())
+}
+
+fn row_non_finite_2d(t: &Tensor<2>) -> Tensor<1, Bool> {
+    t.clone().is_finite().bool_not().any_dim(1).squeeze_dim(1)
+}
+
+fn inv_sigmoid_tensor(x: Tensor<1>) -> Tensor<1> {
+    (x.clone() / (1.0f32 - x)).log()
+}
+
+fn inv_sigmoid_scalar(x: f32) -> f32 {
+    let clamped = x.clamp(MIN_OPACITY_CLAMP, 1.0 - MIN_OPACITY_CLAMP);
+    (clamped / (1.0 - clamped)).ln()
+}
+
+fn sigmoid_scalar(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Hamilton quaternion rotation `q * v * q^-1` for `[N, 4]` WXYZ unit
+/// quaternions and `[N, 3]` local vectors.
+pub(super) fn quaternion_vec_multiply(quaternions: Tensor<2>, vectors: Tensor<2>) -> Tensor<2> {
+    let n = quaternions.dims()[0];
+    let qw = quaternions.clone().slice([0..n, 0..1]);
+    let qx = quaternions.clone().slice([0..n, 1..2]);
+    let qy = quaternions.clone().slice([0..n, 2..3]);
+    let qz = quaternions.slice([0..n, 3..4]);
+
+    let vx = vectors.clone().slice([0..n, 0..1]);
+    let vy = vectors.clone().slice([0..n, 1..2]);
+    let vz = vectors.slice([0..n, 2..3]);
+
+    let qw2 = qw.clone().powi_scalar(2);
+    let qx2 = qx.clone().powi_scalar(2);
+    let qy2 = qy.clone().powi_scalar(2);
+    let qz2 = qz.clone().powi_scalar(2);
+
+    let xy = qx.clone() * qy.clone();
+    let xz = qx.clone() * qz.clone();
+    let yz = qy.clone() * qz.clone();
+    let wx = qw.clone() * qx;
+    let wy = qw.clone() * qy;
+    let wz = qw * qz;
+
+    let x = (qw2.clone() + qx2.clone() - qy2.clone() - qz2.clone()) * vx.clone()
+        + (xy.clone() * vy.clone() + xz.clone() * vz.clone() + wy.clone() * vz.clone()
+            - wz.clone() * vy.clone())
+            * 2.0;
+    let y = (qw2.clone() - qx2.clone() + qy2.clone() - qz2.clone()) * vy.clone()
+        + (xy * vx.clone() + yz.clone() * vz.clone() + wz * vx.clone() - wx.clone() * vz.clone())
+            * 2.0;
+    let z = (qw2 - qx2 - qy2 + qz2) * vz
+        + (xz * vx.clone() + yz * vy.clone() + wx * vy - wy * vx) * 2.0;
+
+    Tensor::cat(vec![x, y, z], 1)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GrowthCandidate {
+    kept_pos: usize,
+    avg_grad: f32,
+    is_split: bool,
+    oversized_screen: bool,
+    screen_radius: f32,
+}
+
+/// Compute maximum splat count that can safely fit in the remaining GPU budget
+/// alongside transient copy headroom during densification.
+fn max_splats_for_vram_budget(current_n: usize, degree: u32, config_max: usize) -> usize {
+    let Some(ledger) = Gpu::global_ledger() else {
+        return current_n.min(config_max);
+    };
+    let budget_bytes = ledger.budget().bytes();
+    let snap = ledger.snapshot();
+    let available = budget_bytes.saturating_sub(snap.active.saturating_add(snap.reserved));
+    let Some(unit) = GaussianLayout::estimate(1, degree) else {
+        return current_n.min(config_max);
+    };
+    // During refine, we reserve new Parameters + transient Densification + new
+    // Gradients stats while the old Parameters remain resident until swap.
+    let per_splat = unit.total.saturating_mul(2).saturating_add(12).max(1);
+    let max_fit = (available / per_splat) as usize;
+    max_fit.min(config_max)
+}
+
+fn scene_center_and_extent(transforms: &[f32], fallback: (DVec3, DVec3)) -> (Vec3, f32) {
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    let mut zs = Vec::new();
+    for row in transforms.as_chunks::<10>().0 {
+        if row[0].is_finite() && row[1].is_finite() && row[2].is_finite() {
+            xs.push(row[0]);
+            ys.push(row[1]);
+            zs.push(row[2]);
+        }
+    }
+    if xs.is_empty() {
+        let (lo, hi) = fallback;
+        let center = ((lo + hi) * 0.5).as_vec3();
+        let extent = (hi - lo).max_element().max(1e-3) as f32;
+        return (center, extent);
+    }
+    let axis_span = |vals: &mut [f32]| -> (f32, f32) {
+        vals.sort_by(f32::total_cmp);
+        let n = vals.len();
+        if n < 10 {
+            return (vals[0], vals[n - 1]);
+        }
+        let lo = (n as f32 * 0.1) as usize;
+        let hi = ((n as f32 * 0.9) as usize).min(n - 1);
+        (vals[lo], vals[hi])
+    };
+    let (x0, x1) = axis_span(&mut xs);
+    let (y0, y1) = axis_span(&mut ys);
+    let (z0, z1) = axis_span(&mut zs);
+    let center = Vec3::new((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5);
+    let extent = (x1 - x0).max(y1 - y0).max(z1 - z0).max(0.1);
+    (center, extent)
+}
+
+fn compute_bounds_from_transforms(transforms: &[f32], fallback: (DVec3, DVec3)) -> (DVec3, DVec3) {
+    let mut lo = DVec3::splat(f64::INFINITY);
+    let mut hi = DVec3::splat(f64::NEG_INFINITY);
+    for row in transforms.as_chunks::<10>().0 {
+        if !row.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let p = Vec3::new(row[0], row[1], row[2]).as_dvec3();
+        let max_log = row[7].max(row[8]).max(row[9]).min(MAX_SAFE_LOG_SCALE);
+        let radius = 2.0 * f64::from(max_log).exp();
+        if !radius.is_finite() {
+            continue;
+        }
+        lo = lo.min(p - radius);
+        hi = hi.max(p + radius);
+    }
+    if lo.is_finite() && hi.is_finite() && lo.cmple(hi).all() {
+        (lo, hi)
+    } else {
+        fallback
+    }
+}
+
+pub(super) struct RefineContext<'a> {
+    pub step: u32,
+    pub config: DensificationConfig,
+    pub model: &'a mut Splats,
+    pub adam: &'a mut Adam,
+    pub stats: &'a mut Option<DensifyStats>,
+    pub bounds: &'a mut (DVec3, DVec3),
+    pub param_charge: &'a mut Allocation,
+    pub stats_charge: &'a mut Option<Allocation>,
+}
+
+/// Execute one adaptive prune + clone + split pass with synchronized Adam
+/// moment remapping and GPU ledger accounting.
+pub(super) fn refine_photo_model(ctx: RefineContext<'_>) -> Result<Option<RefineSummary>, Error> {
+    let Some(stats) = ctx.stats.take() else {
+        return Ok(None);
+    };
+    let inner_device = ctx.model.device().inner();
+    let [n, sh_count, _] = ctx.model.sh_coeffs.val().dims();
+    if n == 0 {
+        return Ok(None);
+    }
+    let degree = sh_count.isqrt().saturating_sub(1) as u32;
+
+    let transforms_inner = ctx.model.transforms.val().inner();
+    let sh_inner = ctx.model.sh_coeffs.val().inner();
+    let opacities_inner = ctx.model.raw_opacities.val().inner();
+
+    // Detect non-finite parameters across all three tensors on GPU without
+    // reading back SH coefficients.
+    let non_finite_mask = row_non_finite_2d(&transforms_inner)
+        .bool_or(row_non_finite_2d(&sh_inner.clone().flatten(1, 2)))
+        .bool_or(row_non_finite_2d(&opacities_inner.clone().unsqueeze_dim(1)));
+    let non_finite_vals = read_vec(&non_finite_mask.float())?;
+    let grad_sum = read_vec(&stats.grad_sum)?;
+    let vis_count = read_vec(&stats.vis_count)?;
+    let max_radius = read_vec(&stats.max_radius)?;
+    let raw_opacities = read_vec(&opacities_inner)?;
+    let transforms_host = read_vec_2d(&transforms_inner)?;
+    drop(stats);
+
+    if non_finite_vals.len() != n
+        || grad_sum.len() != n
+        || vis_count.len() != n
+        || max_radius.len() != n
+        || raw_opacities.len() != n
+        || transforms_host.len() != n * 10
+    {
+        return Err("inconsistent densification readback dimensions".into());
+    }
+
+    let (center, extent) = scene_center_and_extent(&transforms_host, *ctx.bounds);
+    let max_world_scale = extent * ctx.config.max_world_scale_multiplier;
+    let max_world_dist = extent * 100.0;
+    let split_scale_threshold = (extent * ctx.config.split_scale_fraction).max(1e-4);
+
+    // 1. Prune mask: non-finite, low opacity, oversized world scale, out-of-bounds,
+    // or screen-filling floaters.
+    let mut prune = vec![false; n];
+    let mut non_finite_flags = vec![false; n];
+    let mut non_finite_pruned = 0usize;
+    for i in 0..n {
+        let is_non_finite = non_finite_vals[i] > 0.5;
+        non_finite_flags[i] = is_non_finite;
+        if is_non_finite {
+            prune[i] = true;
+            non_finite_pruned += 1;
+            continue;
+        }
+        let opacity = sigmoid_scalar(raw_opacities[i]);
+        let row = &transforms_host[i * 10..(i + 1) * 10];
+        let max_log_scale = row[7].max(row[8]).max(row[9]);
+        let scale_too_big =
+            max_log_scale > MAX_SAFE_LOG_SCALE || max_log_scale.exp() > max_world_scale;
+        let dist_too_big = (row[0] - center.x).abs() > max_world_dist
+            || (row[1] - center.y).abs() > max_world_dist
+            || (row[2] - center.z).abs() > max_world_dist;
+        let screen_too_big = max_radius[i].is_finite() && max_radius[i] > PRUNE_SCREEN_RADIUS_LIMIT;
+        if !opacity.is_finite()
+            || opacity < ctx.config.prune_opacity_threshold
+            || scale_too_big
+            || dist_too_big
+            || screen_too_big
+        {
+            prune[i] = true;
+        }
+    }
+
+    // Guarantee non-empty floor (`min_splats >= 1`).
+    let min_keep = (ctx.config.min_splats as usize).clamp(1, n);
+    let mut survivors: Vec<usize> = (0..n).filter(|&i| !prune[i]).collect();
+    if survivors.len() < min_keep {
+        let mut rescue: Vec<usize> = (0..n)
+            .filter(|&i| prune[i] && !non_finite_flags[i])
+            .collect();
+        rescue.sort_by(|&a, &b| {
+            raw_opacities[b]
+                .total_cmp(&raw_opacities[a])
+                .then_with(|| a.cmp(&b))
+        });
+        for idx in rescue {
+            if survivors.len() >= min_keep {
+                break;
+            }
+            prune[idx] = false;
+            survivors.push(idx);
+        }
+        survivors.sort_unstable();
+    }
+    let sanitize_single_fallback = survivors.is_empty();
+    if sanitize_single_fallback {
+        // Every splat was non-finite: keep slot 0 and replace with a clean
+        // finite Gaussian below so the scene can never collapse to 0 splats.
+        survivors.push(0);
+        non_finite_pruned = non_finite_pruned.saturating_sub(1);
+    }
+
+    let kept_n = survivors.len();
+    let pruned_count = n - kept_n;
+
+    // 2. Classify surviving splats for clone vs split.
+    let mut candidates = Vec::new();
+    if !sanitize_single_fallback {
+        for (kept_pos, &orig) in survivors.iter().enumerate() {
+            let vis = vis_count[orig];
+            if !vis.is_finite() || vis <= 0.0 {
+                continue;
+            }
+            let avg_grad = grad_sum[orig] / vis;
+            if !avg_grad.is_finite() {
+                continue;
+            }
+            let screen_rad = if max_radius[orig].is_finite() {
+                max_radius[orig]
+            } else {
+                0.0
+            };
+            let oversized_screen =
+                ctx.config.max_screen_radius > 0.0 && screen_rad > ctx.config.max_screen_radius;
+            if avg_grad < ctx.config.growth_grad_threshold && !oversized_screen {
+                continue;
+            }
+            let row = &transforms_host[orig * 10..(orig + 1) * 10];
+            let max_scale = row[7].max(row[8]).max(row[9]).min(MAX_SAFE_LOG_SCALE).exp();
+            let is_split = oversized_screen || max_scale > split_scale_threshold;
+            candidates.push(GrowthCandidate {
+                kept_pos,
+                avg_grad,
+                is_split,
+                oversized_screen,
+                screen_radius: screen_rad,
+            });
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.oversized_screen
+            .cmp(&a.oversized_screen)
+            .then_with(|| b.avg_grad.total_cmp(&a.avg_grad))
+            .then_with(|| a.kept_pos.cmp(&b.kept_pos))
+    });
+
+    let max_allowed = max_splats_for_vram_budget(n, degree, ctx.config.max_splats as usize);
+    let headroom = max_allowed.saturating_sub(kept_n);
+    let select_limit = if candidates.is_empty() || ctx.config.growth_select_fraction <= 0.0 {
+        0
+    } else {
+        ((candidates.len() as f32) * ctx.config.growth_select_fraction)
+            .ceil()
+            .max(1.0) as usize
+    };
+    let mut growth_target = candidates.len().min(select_limit).min(headroom);
+
+    // Reserve new GPU ledger allocations before creating replacement tensors.
+    // If VRAM pressure prevents growth, fall back gracefully to prune-only.
+    let ledger = Gpu::global_ledger().ok_or("no GPU")?;
+    let (new_param_charge, new_stats_charge, transient_densify) = loop {
+        let planned_n = kept_n + growth_target;
+        let param_bytes = GaussianLayout::estimate(planned_n as u64, degree)
+            .ok_or("model too large")?
+            .total;
+        let stats_bytes = (planned_n as u64).saturating_mul(12);
+        let reserved = (|| -> Option<(Allocation, Allocation, Allocation)> {
+            let p = ledger
+                .reserve_kind(AllocationKind::Parameters, param_bytes)
+                .ok()?;
+            let s = ledger
+                .reserve_kind(AllocationKind::Gradients, stats_bytes)
+                .ok()?;
+            let d = ledger
+                .reserve_kind(AllocationKind::Densification, param_bytes)
+                .ok()?;
+            Some((p.commit(), s.commit(), d.commit()))
+        })();
+        if let Some(bundle) = reserved {
+            break bundle;
+        }
+        if growth_target > 0 {
+            growth_target /= 2;
+        } else {
+            // Even prune-only transient reservation could not fit: keep current
+            // model intact and reset stats cleanly without OOM.
+            *ctx.stats = Some(DensifyStats::new(n, &inner_device));
+            return Ok(Some(RefineSummary {
+                step: ctx.step,
+                before: n,
+                pruned: 0,
+                non_finite_pruned: 0,
+                cloned: 0,
+                split: 0,
+                after: n,
+                opacity_reset: false,
+            }));
+        }
+    };
+
+    let selected = &candidates[..growth_target];
+    let mut clone_positions: Vec<i32> = Vec::new();
+    let mut split_positions: Vec<i32> = Vec::new();
+    let mut split_screen_radii: Vec<f32> = Vec::new();
+    for c in selected {
+        if c.is_split {
+            split_positions.push(c.kept_pos as i32);
+            split_screen_radii.push(c.screen_radius);
+        } else {
+            clone_positions.push(c.kept_pos as i32);
+        }
+    }
+
+    let opacity_reset = ctx.config.should_reset_opacity(ctx.step);
+
+    // 3. Apply prune + split + clone on inner tensors and synchronize Adam.
+    let mut transforms = transforms_inner;
+    let mut sh_coeffs = sh_inner;
+    let mut opacities = opacities_inner;
+
+    let kept_tensor = if pruned_count > 0 {
+        let kept_i32: Vec<i32> = survivors.iter().map(|&i| i as i32).collect();
+        let idx = Tensor::<1, Int>::from_data(TensorData::new(kept_i32, [kept_n]), &inner_device);
+        transforms = transforms.select(0, idx.clone());
+        sh_coeffs = sh_coeffs.select(0, idx.clone());
+        opacities = opacities.select(0, idx.clone());
+        Some(idx)
+    } else {
+        None
+    };
+
+    if sanitize_single_fallback {
+        let clean_scale = (extent * 0.05).max(1e-3).ln();
+        transforms = Tensor::<2>::from_data(
+            TensorData::new(
+                vec![
+                    center.x,
+                    center.y,
+                    center.z,
+                    1.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    clean_scale,
+                    clean_scale,
+                    clean_scale,
+                ],
+                [1, 10],
+            ),
+            &inner_device,
+        );
+        sh_coeffs = Tensor::<3>::zeros([1, sh_count, 3], &inner_device);
+        opacities = Tensor::<1>::from_floats([0.0], &inner_device);
+    }
+
+    let mut append_transforms: Vec<Tensor<2>> = Vec::new();
+    let mut append_sh: Vec<Tensor<3>> = Vec::new();
+    let mut append_opac: Vec<Tensor<1>> = Vec::new();
+
+    // Split: shrink scales along principal axis, move parent to -offset,
+    // spawn child at +offset, and preserve transmittance.
+    let split_tensor = if !split_positions.is_empty() {
+        let n_split = split_positions.len();
+        let split_idx = Tensor::<1, Int>::from_data(
+            TensorData::new(split_positions.clone(), [n_split]),
+            &inner_device,
+        );
+        let cur_t = transforms.clone().select(0, split_idx.clone());
+        let cur_means = cur_t.clone().slice(s![.., 0..3]);
+        let cur_rots_raw = cur_t.clone().slice(s![.., 3..7]);
+        let rot_norm = cur_rots_raw
+            .clone()
+            .powi_scalar(2)
+            .sum_dim(1)
+            .sqrt()
+            .clamp_min(1e-32);
+        let cur_rots = cur_rots_raw.clone() / rot_norm;
+        let cur_log_scales = cur_t.slice(s![.., 7..10]);
+        let cur_scales = cur_log_scales.clone().clamp_max(MAX_SAFE_LOG_SCALE).exp();
+        let cur_sh = sh_coeffs.clone().select(0, split_idx.clone());
+        let cur_raw_opac = opacities.clone().select(0, split_idx.clone());
+
+        let cur_opac = sigmoid(cur_raw_opac);
+        let inv_opac: Tensor<1> = 1.0 - cur_opac;
+        let new_opac: Tensor<1> = 1.0 - inv_opac.powf_scalar(FRAC_1_SQRT_2);
+        let new_raw_opac =
+            inv_sigmoid_tensor(new_opac.clamp(MIN_OPACITY_CLAMP, 1.0 - MIN_OPACITY_CLAMP));
+
+        let cur_scales_sq = cur_scales.clone().powi_scalar(2);
+        let max_scale_sq = cur_scales_sq.clone().max_dim(1).clamp_min(1e-30);
+        let ratio = cur_scales_sq / max_scale_sq;
+        let k_per_axis = if ctx.config.max_screen_radius > 0.0 {
+            let screen = Tensor::<1>::from_data(
+                TensorData::new(split_screen_radii, [n_split]),
+                &inner_device,
+            )
+            .unsqueeze_dim::<2>(1)
+            .clamp_min(1e-6);
+            let k_max = screen
+                .recip()
+                .mul_scalar(ctx.config.max_screen_radius)
+                .clamp_max(FRAC_1_SQRT_2);
+            -(ratio * (-k_max + 1.0)) + 1.0
+        } else {
+            -(ratio * (1.0_f32 - FRAC_1_SQRT_2)) + 1.0
+        };
+        let k_safe = k_per_axis.clamp(0.1, 1.0);
+        let offset_factor = (-k_safe.clone().powi_scalar(2) + 1.0).clamp_min(0.0).sqrt();
+        let offset_local = offset_factor * cur_scales;
+        let offset_world = quaternion_vec_multiply(cur_rots.clone(), offset_local);
+        let new_log_scales = cur_log_scales + k_safe.log();
+
+        let parent_t = Tensor::cat(
+            vec![
+                cur_means.clone() - offset_world.clone(),
+                cur_rots_raw,
+                new_log_scales.clone(),
+            ],
+            1,
+        );
+        transforms = transforms.select_assign(0, split_idx.clone(), parent_t, Assign);
+        opacities = opacities.select_assign(0, split_idx.clone(), new_raw_opac.clone(), Assign);
+
+        let child_t = Tensor::cat(vec![cur_means + offset_world, cur_rots, new_log_scales], 1);
+        append_transforms.push(child_t);
+        append_sh.push(cur_sh);
+        append_opac.push(new_raw_opac);
+        Some(split_idx)
+    } else {
+        None
+    };
+
+    // Clone: duplicate small high-gradient Gaussians with a small deterministic
+    // local offset so parent and clone diverge cleanly on the next step.
+    if !clone_positions.is_empty() {
+        let n_clone = clone_positions.len();
+        let clone_idx = Tensor::<1, Int>::from_data(
+            TensorData::new(clone_positions.clone(), [n_clone]),
+            &inner_device,
+        );
+        let cur_t = transforms.clone().select(0, clone_idx.clone());
+        let cur_means = cur_t.clone().slice(s![.., 0..3]);
+        let cur_rots_raw = cur_t.clone().slice(s![.., 3..7]);
+        let rot_norm = cur_rots_raw
+            .clone()
+            .powi_scalar(2)
+            .sum_dim(1)
+            .sqrt()
+            .clamp_min(1e-32);
+        let cur_rots = cur_rots_raw / rot_norm;
+        let cur_log_scales = cur_t.slice(s![.., 7..10]);
+        let cur_scales = cur_log_scales.clone().clamp_max(MAX_SAFE_LOG_SCALE).exp();
+        let nudge_world = quaternion_vec_multiply(cur_rots.clone(), cur_scales.mul_scalar(0.15));
+        let cloned_t = Tensor::cat(vec![cur_means + nudge_world, cur_rots, cur_log_scales], 1);
+        let cloned_sh = sh_coeffs.clone().select(0, clone_idx.clone());
+        let cloned_opac = opacities.clone().select(0, clone_idx);
+        append_transforms.push(cloned_t);
+        append_sh.push(cloned_sh);
+        append_opac.push(cloned_opac);
+    }
+
+    let appended = split_positions.len() + clone_positions.len();
+    if appended > 0 {
+        let mut all_t = Vec::with_capacity(1 + append_transforms.len());
+        all_t.push(transforms);
+        all_t.extend(append_transforms);
+        transforms = Tensor::cat(all_t, 0);
+
+        let mut all_sh = Vec::with_capacity(1 + append_sh.len());
+        all_sh.push(sh_coeffs);
+        all_sh.extend(append_sh);
+        sh_coeffs = Tensor::cat(all_sh, 0);
+
+        let mut all_o = Vec::with_capacity(1 + append_opac.len());
+        all_o.push(opacities);
+        all_o.extend(append_opac);
+        opacities = Tensor::cat(all_o, 0);
+    }
+
+    let final_n = kept_n + appended;
+    if opacity_reset {
+        let cap = inv_sigmoid_scalar(ctx.config.opacity_reset_value);
+        opacities = opacities.clamp_max(cap);
+    }
+
+    // Remap Adam moments to stay strictly dimension-aligned with the new splats.
+    if sanitize_single_fallback {
+        let zero_idx = Tensor::<1, Int>::from_data(TensorData::new(vec![0i32], [1]), &inner_device);
+        ctx.adam.remap(
+            &inner_device,
+            kept_tensor.as_ref(),
+            Some(&zero_idx),
+            appended,
+        );
+    } else {
+        ctx.adam.remap(
+            &inner_device,
+            kept_tensor.as_ref(),
+            split_tensor.as_ref(),
+            appended,
+        );
+    }
+    if opacity_reset {
+        ctx.adam.reset_opacity_moments(&inner_device, final_n);
+    }
+
+    let updated_transforms_host = read_vec_2d(&transforms)?;
+    *ctx.bounds = compute_bounds_from_transforms(&updated_transforms_host, *ctx.bounds);
+
+    ctx.model.transforms = ctx
+        .model
+        .transforms
+        .clone()
+        .map(|_| Tensor::from_inner(transforms).require_grad());
+    ctx.model.sh_coeffs = ctx
+        .model
+        .sh_coeffs
+        .clone()
+        .map(|_| Tensor::from_inner(sh_coeffs).require_grad());
+    ctx.model.raw_opacities = ctx
+        .model
+        .raw_opacities
+        .clone()
+        .map(|_| Tensor::from_inner(opacities).require_grad());
+
+    *ctx.param_charge = new_param_charge;
+    *ctx.stats_charge = Some(new_stats_charge);
+    *ctx.stats = Some(DensifyStats::new(final_n, &inner_device));
+    drop(transient_densify);
+    inner_device.memory_cleanup();
+
+    Ok(Some(RefineSummary {
+        step: ctx.step,
+        before: n,
+        pruned: pruned_count,
+        non_finite_pruned,
+        cloned: clone_positions.len(),
+        split: split_positions.len(),
+        after: final_n,
+        opacity_reset,
+    }))
+}
+
+#[cfg(test)]
+mod tests;

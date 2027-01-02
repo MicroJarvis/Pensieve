@@ -1,5 +1,6 @@
-//! Fixed topology RGB training with Brush's differentiable rasterizer. No
-//! brush-train, perceptual model or external weights in the default build.
+//! RGB 3DGS photo training with Brush's differentiable rasterizer, Apache-2.0
+//! `brush-loss` (`0.8 L1 + 0.2 SSIM`), and adaptive densification / pruning.
+//! No brush-train, LPIPS perceptual model, or external weights in the default build.
 use crate::{
     BrushViewer, RenderCamera, SplatFields, adam,
     live::{Error, encode_splats},
@@ -17,6 +18,9 @@ use pensieve_io::dataset::View;
 use pensieve_viewport::{NativeImage, live::Request};
 use pollster::block_on;
 
+mod densify;
+pub use densify::{DEFAULT_SSIM_WEIGHT, DensificationConfig, MIN_SSIM_SIDE, RefineSummary};
+
 pub struct PhotoTrainer {
     session: u64,
     device: CubeDevice,
@@ -24,7 +28,12 @@ pub struct PhotoTrainer {
     adam: adam::Adam,
     step: u32,
     bounds: (DVec3, DVec3),
+    densification: DensificationConfig,
+    densify_stats: Option<densify::DensifyStats>,
+    last_refine: Option<RefineSummary>,
+    refine_count: u32,
     _charge: Allocation,
+    _densify_charge: Option<Allocation>,
 }
 
 impl BrushViewer {
@@ -98,14 +107,65 @@ impl BrushViewer {
             adam: Default::default(),
             step: 0,
             bounds: (lo, hi),
+            densification: DensificationConfig::default(),
+            densify_stats: None,
+            last_refine: None,
+            refine_count: 0,
             _charge: charge.commit(),
+            _densify_charge: None,
         })
     }
 }
 
 impl PhotoTrainer {
+    pub fn with_densification(mut self, config: DensificationConfig) -> Result<Self, Error> {
+        self.set_densification(config)?;
+        Ok(self)
+    }
+
+    pub fn set_densification(&mut self, config: DensificationConfig) -> Result<(), Error> {
+        config.validate()?;
+        self.densification = config;
+        if !config.enabled {
+            self.densify_stats = None;
+            self._densify_charge = None;
+        }
+        Ok(())
+    }
+
+    pub fn densification_config(&self) -> DensificationConfig {
+        self.densification
+    }
+
+    pub fn num_splats(&self) -> usize {
+        self.model.num_splats() as usize
+    }
+
+    pub fn last_refine(&self) -> Option<RefineSummary> {
+        self.last_refine
+    }
+
+    pub fn refine_count(&self) -> u32 {
+        self.refine_count
+    }
+
     pub fn step(&mut self, view: &View, rates: LearningRates) -> Result<StepMetrics, Error> {
-        self.advance_photo(view, rates, None)
+        self.advance_photo(view, rates, None, true)
+    }
+
+    fn ensure_densify_stats(&mut self) -> Result<(), Error> {
+        if self.densify_stats.is_some() {
+            return Ok(());
+        }
+        let n = self.model.num_splats() as usize;
+        let bytes = (n as u64).saturating_mul(12);
+        let charge = Gpu::global_ledger()
+            .ok_or("no GPU")?
+            .reserve_kind(AllocationKind::Gradients, bytes)?;
+        let inner_device = self.model.device().inner();
+        self.densify_stats = Some(densify::DensifyStats::new(n, &inner_device));
+        self._densify_charge = Some(charge.commit());
+        Ok(())
     }
 
     fn advance_photo(
@@ -113,29 +173,36 @@ impl PhotoTrainer {
         view: &View,
         rates: LearningRates,
         capture: Option<&mut adam::Capture>,
+        allow_refine: bool,
     ) -> Result<StepMetrics, Error> {
         rates.validate().map_err(|e| format!("{e:?}"))?;
         let scene = view.camera();
         let camera = RenderCamera::try_from(scene)?;
         let size = scene.intrinsics.size();
-        let pixels = view.decode()?.into_rgb32f().into_raw();
-        let target = Tensor::<3>::from_data(
-            TensorData::new(pixels, [size.y as usize, size.x as usize, 3]),
-            &self.model.device(),
-        );
         let output = block_on(render_splats(
             self.model.clone(),
             &camera.raw,
             size,
             Vec3::ZERO,
         ));
-        let objective = (output.img.slice(s![.., .., 0..3]) - target).abs().mean();
+        let objective =
+            densify::photo_rgb_loss(output.img, view, size, self.densification.ssim_weight)?;
         let scalar = objective.clone().inner();
         let mut gradients = block_on(self.model.bwd_validate(objective));
-        let loss: f32 = scalar.try_into_scalar()?;
-        if !loss.is_finite() {
+        let raw_loss: f32 = scalar.try_into_scalar()?;
+        if !raw_loss.is_finite() {
             return Err("non-finite RGB loss".into());
         }
+        // Clamp tiny negative floating-point rounding near exact-match (0.0).
+        let loss = if raw_loss < 0.0 && raw_loss > -1e-4 {
+            0.0
+        } else {
+            raw_loss
+        };
+        let refine_weight = output
+            .refine_weight_holder
+            .grad_remove(&mut gradients)
+            .map(Tensor::without_autodiff);
         let square = output
             .coeffs_grad_sq_holder
             .grad_remove(&mut gradients)
@@ -149,6 +216,34 @@ impl PhotoTrainer {
         self.model = model;
         self.adam = adam;
         self.step = step;
+
+        let track_densify =
+            allow_refine && self.densification.enabled && step <= self.densification.refine_stop;
+        if track_densify && let Some(weight) = refine_weight {
+            self.ensure_densify_stats()?;
+            if let Some(stats) = self.densify_stats.as_mut() {
+                stats.accumulate(weight, output.visible, output.max_radius);
+            }
+            if self.densification.should_refine(step)
+                && let Some(summary) = densify::refine_photo_model(densify::RefineContext {
+                    step,
+                    config: self.densification,
+                    model: &mut self.model,
+                    adam: &mut self.adam,
+                    stats: &mut self.densify_stats,
+                    bounds: &mut self.bounds,
+                    param_charge: &mut self._charge,
+                    stats_charge: &mut self._densify_charge,
+                })?
+            {
+                self.last_refine = Some(summary);
+                self.refine_count = self.refine_count.saturating_add(1);
+            }
+        } else if step > self.densification.refine_stop {
+            self.densify_stats = None;
+            self._densify_charge = None;
+        }
+
         Ok(StepMetrics {
             revision: ModelRevision(step.into()),
             loss,

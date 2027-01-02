@@ -11,7 +11,7 @@ use crate::{
     scheduling::TrainingScheduler,
 };
 pub use config::{BatchConfig, JobConfig, read_config};
-use pensieve_brush::{BrushViewer, PhotoTrainer, SplatFields};
+use pensieve_brush::{BrushViewer, DensificationConfig, PhotoTrainer, SplatFields};
 use pensieve_core::Cancellation;
 use pensieve_engine::{
     ModelRevision,
@@ -423,7 +423,9 @@ fn train(
 ) -> Result<(Queue, PhotoTrainer), Error> {
     let mut session = TrainingSession::new(config, ())?;
     let id = session.session_id();
-    let mut trainer = brush.photo_trainer(id, seed(&data.model))?;
+    let mut trainer = brush
+        .photo_trainer(id, seed(&data.model))?
+        .with_densification(DensificationConfig::for_total_steps(config.max_steps))?;
     session.start()?;
     let mut queue = Queue::new(session);
     let (train_views, _) = split_training_validation(&data.views)?;
@@ -439,7 +441,7 @@ fn train(
         lineage: None,
     };
     let mut boundary = trainer
-        .step_boundary(gpu, binding, train_views, schedule)
+        .adaptive_step_boundary(gpu, binding, train_views, schedule)
         .map_err(|error| format!("photo boundary: {error:?}"))?;
     let mut locked_snapshot: Option<Snapshot> = None;
     let started = Instant::now();
@@ -1153,6 +1155,27 @@ mod tests {
         assert!(commit_export(tmp, &target, &token).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"previous");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn photo_pipeline_densification_schedule_matches_step_budget() {
+        let smoke = DensificationConfig::for_total_steps(3);
+        smoke.validate().unwrap();
+        assert!((smoke.ssim_weight - pensieve_brush::DEFAULT_SSIM_WEIGHT).abs() < 1e-6);
+        assert!(!smoke.should_refine(3));
+
+        let medium = DensificationConfig::for_total_steps(80);
+        medium.validate().unwrap();
+        assert!(medium.should_refine(20));
+        assert!(medium.should_refine(40));
+        assert!(medium.should_refine(60));
+        assert!(!medium.should_refine(80));
+
+        let full = DensificationConfig::for_total_steps(30_000);
+        full.validate().unwrap();
+        assert!(full.should_refine(100));
+        assert!(full.should_refine(15_000));
+        assert!(!full.should_refine(15_100));
     }
 
     #[test]

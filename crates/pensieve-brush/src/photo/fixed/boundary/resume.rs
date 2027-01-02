@@ -269,6 +269,7 @@ impl<'a> StepBoundary<'a> {
             phase: Phase::Pending,
             report: Some(report),
             last_error: None,
+            adaptive_photo: self.adaptive_photo,
             #[cfg(feature = "internal-training")]
             event,
         };
