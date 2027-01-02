@@ -303,6 +303,27 @@ struct Mounted {
     workspace: Option<Workspace>,
 }
 
+/// A run row is a verified metadata view.  It never owns a trainer or a
+/// checkpoint payload, which keeps the default dark-room shell read-only while
+/// the user inspects lineage and checkpoint health.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunCard {
+    pub id: String,
+    pub branch: String,
+    pub parent: Option<String>,
+    pub checkpoints: Vec<u32>,
+    pub damaged: bool,
+    pub archived: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReleasedAsset {
+    pub version: pensieve_scene::PointVersion,
+    pub points: usize,
+    pub sh_degree: usize,
+    pub parent: Option<pensieve_scene::PointVersion>,
+}
+
 impl Mounted {
     /// Read a verified disk catalog once per mounted generation. These versions
     /// have no Viewer binding until GPU remount support is available.
@@ -989,7 +1010,13 @@ impl Studio {
             }
         }
         for version in versions {
-            let asset = project.gaussian_asset(version)?;
+            let asset = match project.gaussian_asset(version) {
+                Ok(asset) => asset,
+                Err(ProjectError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ProjectError::Invalid("remount source missing"));
+                }
+                Err(error) => return Err(error),
+            };
             names
                 .entry(version.asset)
                 .or_insert_with(|| format!("asset-{}", version.asset.0));
@@ -1200,6 +1227,53 @@ impl Studio {
             || self.document.untitled
             || self.document.source.is_some()
             || self.populated()
+    }
+
+    /// Return the complete verified run catalog for the dark-room shell.
+    /// Checkpoint validation is deliberately performed for every run so a
+    /// damaged record is shown as damaged and can never be treated as a
+    /// resumable checkpoint.
+    pub(crate) fn training_run_cards(&self) -> Result<Vec<RunCard>, ProjectError> {
+        let mounted = self
+            .document
+            .mounted
+            .as_ref()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        let lease = mounted
+            .lease
+            .as_ref()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        let mut cards = Vec::new();
+        for id in lease.run_ids()? {
+            let run = lease.run(&id)?;
+            let (checkpoints, damaged) = match lease.checkpoint_steps(&id) {
+                Ok(steps) => (steps, false),
+                Err(_) => (Vec::new(), true),
+            };
+            let archived = run
+                .metrics
+                .last()
+                .is_some_and(|metric| metric.step >= run.config.max_steps);
+            cards.push(RunCard {
+                id,
+                branch: run.config.branch,
+                parent: run.config.parent_run,
+                checkpoints,
+                damaged,
+                archived,
+            });
+        }
+        cards.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(cards)
+    }
+
+    pub(crate) fn exact_resume_active(&self) -> bool {
+        self.document
+            .mounted
+            .as_ref()
+            .and_then(|mounted| mounted.workspace.as_ref())
+            .and_then(|workspace| workspace.workflow.retrain.as_ref())
+            .is_some()
     }
 
     fn project_path(&self) -> Option<&Path> {
@@ -1944,6 +2018,8 @@ pub(crate) struct Studio {
     actions: Option<pensieve_studio::project_actions::Panel>,
     project: Option<pensieve_ui::project::Desktop<pensieve_project::Project>>,
     pub(crate) asset_panel: pensieve_ui::AssetPanel,
+    released_assets: Vec<ReleasedAsset>,
+    run_selected: Option<String>,
     replace_confirmation: Option<(Target, pensieve_application::viewer::PointVersion)>,
     shared_toast: Option<(String, Instant)>,
     reimport_picker: Option<Target>,
@@ -2312,6 +2388,8 @@ impl Studio {
                 .find(|p| p.extension().is_some_and(|ext| ext == "pensieve"))
                 .map(|p| pensieve_ui::project::Desktop::startup(&p)),
             asset_panel: Default::default(),
+            released_assets: Vec::new(),
+            run_selected: None,
             replace_confirmation: None,
             shared_toast: None,
             reimport_picker: None,
@@ -3397,6 +3475,12 @@ impl Studio {
 
     #[cfg(test)]
     #[allow(dead_code)]
+    pub(crate) fn test_warning(&self) -> Option<&'static str> {
+        self.shell.warning
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn test_error_is_none(&self) -> bool {
         self.error.is_none()
     }
@@ -3507,6 +3591,12 @@ impl Studio {
 
     #[cfg(test)]
     #[allow(dead_code)]
+    pub(crate) fn test_remount_current(&mut self, path: PathBuf) {
+        self.mount_loaded(path);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn test_begin_project_save(&mut self, path: Option<PathBuf>) -> bool {
         self.begin_save(path, false, SaveSource::Manual)
     }
@@ -3543,6 +3633,30 @@ impl Studio {
             .mounted
             .as_ref()
             .map(|mounted| mounted.external)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_training_run_cards(&self) -> Result<Vec<RunCard>, String> {
+        self.training_run_cards().map_err(|error| error.to_string())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_released_asset_count(&self) -> usize {
+        self.released_assets.len()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_viewer_asset_count(&self) -> usize {
+        self.viewer.asset_cards().len()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_exact_resume_active(&self) -> bool {
+        self.exact_resume_active()
     }
 
     #[cfg(test)]

@@ -268,7 +268,18 @@ impl Project {
         self.check_lineage(&run.config)?;
         self.save_record(RUNS, id, &[CONFIG, DB], |project, old, dir| {
             if let Some(old) = old {
-                let previous = read(old, id)?.config;
+                let previous_run = read(old, id)?;
+                if previous_run
+                    .metrics
+                    .last()
+                    .is_some_and(|metric| metric.step >= previous_run.config.max_steps)
+                    && previous_run != *run
+                {
+                    return Err(ProjectError::Invalid(
+                        "archived run requires a derived branch",
+                    ));
+                }
+                let previous = previous_run.config;
                 if run.config.max_steps < previous.max_steps {
                     project.validate_run_update(run)?;
                 }

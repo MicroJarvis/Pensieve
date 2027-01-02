@@ -403,6 +403,41 @@ entries![
         "Media reconnect failed. Import a new dataset instead."
     ),
     (
+        "project.remount_source_missing",
+        "重新挂载前未找到源模型或版本。当前场景、节点和历史保持不变。",
+        "The source model or version is missing. The current scene, nodes, and history were left unchanged."
+    ),
+    ("runs.title", "训练运行与分支", "Training runs and branches"),
+    ("runs.id", "运行 {id}", "Run {id}"),
+    (
+        "runs.empty",
+        "当前工程没有训练运行。",
+        "This project has no training runs."
+    ),
+    ("runs.branch", "分支 {branch}", "Branch {branch}"),
+    ("runs.parent", "父 Run {parent}", "Parent run {parent}"),
+    ("runs.checkpoints", "检查点 {steps}", "Checkpoints {steps}"),
+    ("runs.fixed_topology", "固定拓扑", "Fixed topology"),
+    ("runs.exact_resume", "精确续训", "Exact resume"),
+    ("runs.damaged", "已损坏", "Damaged"),
+    (
+        "runs.archived",
+        "已封存，只能派生分支",
+        "Archived, derive branches only"
+    ),
+    ("runs.active", "可继续训练", "Available for training"),
+    ("runs.inspect", "只读检查", "Inspect read-only"),
+    (
+        "runs.read_only",
+        "Run 检查不会修改场景。",
+        "Run inspection never edits the scene."
+    ),
+    (
+        "export.exact_resume_blocked",
+        "精确续训工程不能导出为 PLY/SOG。请保存 .pensieve 检查点以保留优化器状态。",
+        "Exact-resume projects cannot export to PLY/SOG. Save the .pensieve checkpoint to preserve optimizer state."
+    ),
+    (
         "dock.history_redo_disabled",
         "当前无法重做",
         "Redo is currently unavailable"
@@ -779,6 +814,11 @@ entries![
     ("training.stop", "停止", "Stop"),
     ("training.cancel", "取消", "Cancel"),
     ("training.close", "关闭", "Close"),
+    (
+        "training.close_blocked",
+        "训练仍在进行，已保留当前进度。请先停止并安全关闭。",
+        "Training is still running. Current progress is retained. Stop it before closing safely."
+    ),
     (
         "training.browse",
         "返回浏览 / 最小化",

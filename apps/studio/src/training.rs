@@ -512,7 +512,17 @@ impl Workspace {
             language,
         ) {
             match action {
-                Action::Close => return Err(()),
+                Action::Close => {
+                    if pending || matches!(status, RunState::Running | RunState::Paused) {
+                        self.error = Some(
+                            pensieve_ui::i18n::text("training.close_blocked", language)
+                                .unwrap()
+                                .to_owned(),
+                        );
+                    } else {
+                        return Err(());
+                    }
+                }
                 Action::BackToBrowse => self.hide_requested = true,
                 Action::StopAndClose => {
                     if let Some(worker) = &self.worker {

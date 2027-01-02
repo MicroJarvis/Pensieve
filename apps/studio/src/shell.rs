@@ -1238,6 +1238,10 @@ impl Studio {
     }
 
     pub(super) fn open_export(&mut self, scope: Scope) {
+        if self.exact_resume_active() {
+            self.notice = Some(self.tr("export.exact_resume_blocked").into());
+            return;
+        }
         if self.export_active()
             || self.export_sources().scene.points == 0
             || self.shell.dialog != Dialog::None
@@ -2256,6 +2260,20 @@ impl Studio {
     }
 
     fn clear_document_state(&mut self, close_viewer: bool) -> bool {
+        if close_viewer {
+            let cards = self.viewer.asset_cards();
+            if !cards.is_empty() {
+                self.released_assets = cards
+                    .into_iter()
+                    .map(|card| super::ReleasedAsset {
+                        version: card.version,
+                        points: card.points,
+                        sh_degree: card.sh_degree,
+                        parent: card.parent,
+                    })
+                    .collect();
+            }
+        }
         if close_viewer && self.viewer.close_scene().is_err() {
             self.shell.warning = Some("error.generic");
             return false;
@@ -2293,6 +2311,7 @@ impl Studio {
         self.path = None;
         self.toast = None;
         self.result = None;
+        self.run_selected = None;
         self.document = Default::default();
         self.read_only_override = false;
         self.last_dispatched_read_only = false;
@@ -2408,7 +2427,71 @@ impl Studio {
         self.mount_loaded(requested_path);
     }
 
-    fn mount_loaded(&mut self, requested_path: PathBuf) {
+    fn disk_scene_has_missing_source(path: &std::path::Path) -> bool {
+        let mut roots = vec![path.to_owned()];
+        if let Some(pointer) = std::fs::read(path.join("project.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            && let Some(generation) = pointer
+                .get("current")
+                .and_then(|current| current.get("generation"))
+                .and_then(serde_json::Value::as_i64)
+            && generation > 0
+        {
+            roots.push(
+                path.with_extension("pensieve.generations")
+                    .join(format!("{generation}.pensieve")),
+            );
+        }
+        fn versions(value: &serde_json::Value, out: &mut std::collections::BTreeSet<u64>) {
+            if let Some(asset) = value
+                .get("version")
+                .and_then(|version| version.get("asset"))
+                .and_then(serde_json::Value::as_u64)
+            {
+                out.insert(asset);
+            }
+            match value {
+                serde_json::Value::Array(values) => {
+                    for value in values {
+                        versions(value, out);
+                    }
+                }
+                serde_json::Value::Object(values) => {
+                    for value in values.values() {
+                        versions(value, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        roots.into_iter().any(|root| {
+            let Ok(bytes) = std::fs::read(root.join("scenes/main.json")) else {
+                return false;
+            };
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return false;
+            };
+            let mut assets = std::collections::BTreeSet::new();
+            versions(&value, &mut assets);
+            !assets.is_empty()
+                && assets.iter().any(|asset| {
+                    std::fs::read_dir(root.join("assets"))
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Result::ok)
+                        .all(|entry| {
+                            !entry
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with(&format!("gaussian-{asset}-"))
+                        })
+                })
+        })
+    }
+
+    pub(super) fn mount_loaded(&mut self, requested_path: PathBuf) {
         let result = super::Mounted::open(requested_path.clone());
         match result {
             Ok(mounted) => self.finish_mount(mounted),
@@ -2421,6 +2504,11 @@ impl Studio {
                 self.recent_relocation = None;
                 self.migration_candidate = Some(requested_path);
                 self.notice = Some(self.tr("project.migration_required").into());
+            }
+            Err(_) if Self::disk_scene_has_missing_source(&requested_path) => {
+                self.recent_relocation = None;
+                self.shell.warning = Some("project.remount_source_missing");
+                self.notice = None;
             }
             Err(_) => {
                 self.recent_relocation = None;
@@ -2500,7 +2588,15 @@ impl Studio {
             }
             Err(error) => {
                 self.recent_relocation = None;
-                self.notice = Some(error.to_string());
+                if matches!(
+                    error,
+                    pensieve_project::ProjectError::Invalid("remount source missing")
+                ) {
+                    self.shell.warning = Some("project.remount_source_missing");
+                    self.notice = None;
+                } else {
+                    self.notice = Some(error.to_string());
+                }
             }
         }
     }
@@ -3468,6 +3564,22 @@ impl Studio {
                     let blocked = self.asset_blocked();
                     let target = self.asset_target();
                     let session = self.viewer.asset_cards();
+                    let released = self
+                        .released_assets
+                        .iter()
+                        .map(|asset| pensieve_application::viewer::AssetCard {
+                            version: asset.version,
+                            name: format!("#{}", asset.version.asset.0),
+                            points: asset.points,
+                            sh_degree: asset.sh_degree,
+                            bytes: 0,
+                            instances: 0,
+                            state: pensieve_application::viewer::AssetState::Metadata,
+                            parent: asset.parent,
+                            sources: asset.parent.into_iter().collect(),
+                            source: None,
+                        })
+                        .collect::<Vec<_>>();
                     let cards = if let Some(mounted) =
                         self.document.mounted.as_mut().filter(|m| m.external)
                     {
@@ -3487,6 +3599,8 @@ impl Studio {
                                 return;
                             }
                         }
+                    } else if session.is_empty() && !released.is_empty() {
+                        &released
                     } else {
                         &session
                     };
@@ -3745,6 +3859,7 @@ impl Studio {
                     {
                         self.open_editor();
                     }
+                    self.training_runs_dock(ui, language);
                 }
             });
     }
@@ -3763,6 +3878,99 @@ impl Studio {
                 ui.ctx().request_repaint();
             }
         });
+    }
+
+    fn training_runs_dock(&mut self, ui: &mut Ui, language: Language) {
+        ui.separator();
+        ui.heading(self.tr("runs.title"));
+        ui.label(self.tr("runs.read_only"));
+        let cards = match self.training_run_cards() {
+            Ok(cards) => cards,
+            Err(_) => {
+                ui.weak(self.tr("runs.empty"));
+                return;
+            }
+        };
+        if cards.is_empty() {
+            ui.weak(self.tr("runs.empty"));
+            return;
+        }
+        for card in cards {
+            let selected = self.run_selected.as_deref() == Some(card.id.as_str());
+            let status = if card.damaged {
+                self.tr("runs.damaged")
+            } else if card.archived {
+                self.tr("runs.archived")
+            } else {
+                self.tr("runs.active")
+            };
+            let topology = if card.parent.is_some() {
+                self.tr("runs.exact_resume")
+            } else {
+                self.tr("runs.fixed_topology")
+            };
+            let mut clicked = false;
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let inspect = ui.selectable_label(
+                        selected,
+                        i18n::format("runs.id", language, [("id", card.id.as_str())].as_slice())
+                            .unwrap(),
+                    );
+                    if inspect.clicked() {
+                        clicked = true;
+                    }
+                    ui.label(status);
+                    ui.label(topology);
+                });
+                ui.label(
+                    i18n::format(
+                        "runs.branch",
+                        language,
+                        [("branch", card.branch.as_str())].as_slice(),
+                    )
+                    .unwrap(),
+                );
+                if let Some(parent) = &card.parent {
+                    ui.label(
+                        i18n::format(
+                            "runs.parent",
+                            language,
+                            [("parent", parent.as_str())].as_slice(),
+                        )
+                        .unwrap(),
+                    );
+                }
+                let steps = if card.damaged {
+                    self.tr("runs.damaged").to_owned()
+                } else if card.checkpoints.is_empty() {
+                    "—".to_owned()
+                } else {
+                    card.checkpoints
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                ui.label(
+                    i18n::format(
+                        "runs.checkpoints",
+                        language,
+                        [("steps", steps.as_str())].as_slice(),
+                    )
+                    .unwrap(),
+                );
+                if selected {
+                    let inspect = ui
+                        .add_enabled(false, Button::new(self.tr("runs.inspect")))
+                        .on_disabled_hover_text(self.tr("runs.read_only"));
+                    let _ = inspect;
+                }
+            });
+            if clicked {
+                self.run_selected = Some(card.id);
+            }
+        }
     }
 
     fn tray(&mut self, ui: &mut Ui, tab: Drawer) {
@@ -4172,14 +4380,19 @@ impl Studio {
                         ui.text_edit_singleline(&mut self.save_as);
                         ui.label(self.tr("menu.sog_path"));
                         ui.text_edit_singleline(&mut self.save_sog_as);
-                        let ready = !self.export_active();
+                        let ready = !self.export_active() && !self.exact_resume_active();
+                        let disabled_hint = if self.exact_resume_active() {
+                            self.tr("export.exact_resume_blocked")
+                        } else {
+                            self.tr("export.busy_hint")
+                        };
                         let ply = ui
                             .add_enabled(ready, Button::new(self.tr("menu.export_ply")))
-                            .on_disabled_hover_text(self.tr("export.busy_hint"))
+                            .on_disabled_hover_text(disabled_hint)
                             .clicked();
                         if ui
                             .add_enabled(ready, Button::new(self.tr("menu.export_sog")))
-                            .on_disabled_hover_text(self.tr("export.busy_hint"))
+                            .on_disabled_hover_text(disabled_hint)
                             .clicked()
                             || ply
                         {

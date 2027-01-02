@@ -93,6 +93,11 @@ impl Studio {
     }
 
     pub(super) fn direct_export(&mut self, version: PointVersion, ply: bool, ctx: &egui::Context) {
+        if self.exact_resume_active() {
+            self.notice = Some(self.tr("export.exact_resume_blocked").into());
+            ctx.request_repaint();
+            return;
+        }
         let draft = Draft {
             path: if ply {
                 self.save_as.clone()
@@ -189,6 +194,11 @@ impl Studio {
         identity: Option<DestinationIdentity>,
         ctx: &egui::Context,
     ) {
+        if self.exact_resume_active() {
+            self.notice = Some(self.tr("export.exact_resume_blocked").into());
+            ctx.request_repaint();
+            return;
+        }
         if self.export_active() {
             return;
         }
