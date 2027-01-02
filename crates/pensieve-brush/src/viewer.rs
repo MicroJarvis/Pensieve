@@ -54,12 +54,25 @@ pub(super) struct SceneParameterKey {
 struct CachedPreview {
     model: Model,
     parameters: Arc<PackedGaussians>,
+    // The parameter tensors are created outside Gpu::create_buffer, so keep
+    // their logical GPU and host charges with the cache entry itself.  An
+    // in-flight submission retains the Arc until completion even when a
+    // newer key evicts this entry.
+    _gpu_allocation: Allocation,
+    _cpu_allocation: Allocation,
+}
+
+struct CachedSceneParameters {
+    cpu: Arc<PackedGaussians>,
+    gpu: [CubeTensor; 3],
+    _gpu_allocation: Allocation,
+    _cpu_allocation: Allocation,
 }
 
 #[derive(Default)]
 struct PreviewCache {
     entries: HashMap<PreviewKey, Arc<CachedPreview>>,
-    scene_parameters: HashMap<SceneParameterKey, Arc<PackedGaussians>>,
+    scene_parameters: HashMap<SceneParameterKey, Arc<CachedSceneParameters>>,
 }
 
 mod overlay;
@@ -293,14 +306,6 @@ impl BrushViewer {
                         local: local.matrix().to_cols_array().map(f32::to_bits),
                     };
                     let bytes = model.n as u64 * (11 + 3 * model.k as u64) * 4;
-                    let charge = gpu
-                        .ledger()
-                        .reserve_kind(pensieve_gpu::AllocationKind::Sorting, bytes * 2)?;
-                    let _order = store.cpu_ledger().reserve_kind(
-                        pensieve_gpu::AllocationKind::Sorting,
-                        model.n as u64 * 4 + if transformed { bytes } else { 0 },
-                    )?;
-                    let charge = charge.commit_checked()?;
                     let cached = self
                         .preview_cache
                         .lock()
@@ -311,6 +316,12 @@ impl BrushViewer {
                     let cached = if let Some(cached) = cached {
                         cached
                     } else {
+                        let gpu_pending = gpu
+                            .ledger()
+                            .reserve_kind(pensieve_gpu::AllocationKind::Editing, bytes)?;
+                        let cpu_pending = store
+                            .cpu_ledger()
+                            .reserve_kind(pensieve_gpu::AllocationKind::Editing, bytes)?;
                         let source = evaluated
                             .map_or_else(|| host.points().parameters(), |s| s.parameters());
                         let mut parameters = source.clone();
@@ -335,6 +346,8 @@ impl BrushViewer {
                         let cached = Arc::new(CachedPreview {
                             model: preview,
                             parameters,
+                            _gpu_allocation: gpu_pending.commit(),
+                            _cpu_allocation: cpu_pending.commit(),
                         });
                         let mut cache = self.preview_cache.lock().unwrap();
                         // A new source revision supersedes older transient
@@ -354,7 +367,7 @@ impl BrushViewer {
                         &cached.parameters,
                         &center_pipelines,
                     )?;
-                    command.on_submitted_work_done(move || drop((cached, charge)));
+                    command.on_submitted_work_done(move || drop(cached));
                     (command, scene)
                 } else {
                     model.encode(

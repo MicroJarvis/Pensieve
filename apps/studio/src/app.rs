@@ -1979,6 +1979,7 @@ pub(crate) struct Studio {
         pensieve_application::viewer::SceneNodeId,
         Arc<pensieve_scene::EvaluatedScene>,
     >,
+    evaluation_fence: Option<(usize, pensieve_editor::document::Scene)>,
     training: Option<training::Workspace>,
     pub(crate) input: Option<pensieve_studio::input::Dispatcher>,
     read_only_override: bool,
@@ -2089,6 +2090,7 @@ enum ViewportDrag {
     Gizmo {
         node: pensieve_application::viewer::SceneNodeId,
         sequence: u64,
+        generation: u64,
         modifier: pensieve_scene::modifiers::ModifierId,
         handle: pensieve_viewport::gizmo::Handle,
         space: pensieve_viewport::gizmo::GizmoSpace,
@@ -2102,6 +2104,7 @@ enum ViewportDrag {
     Crop {
         node: pensieve_application::viewer::SceneNodeId,
         sequence: u64,
+        generation: u64,
         modifier: pensieve_scene::modifiers::ModifierId,
         handle: pensieve_viewport::crop::CropHandle,
         start: pensieve_viewport::Ray,
@@ -2130,6 +2133,7 @@ struct ModifierPreview {
     modifier: pensieve_scene::modifiers::ModifierId,
     value: pensieve_scene::modifiers::Modifier,
     sequence: u64,
+    generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2382,6 +2386,7 @@ impl Studio {
             gizmo_space: pensieve_viewport::gizmo::GizmoSpace::World,
             editor_escape: false,
             evaluated_instances: Default::default(),
+            evaluation_fence: None,
             training: None,
             input: None,
             read_only_override: false,
@@ -2584,7 +2589,7 @@ impl Studio {
             .editor_document
             .as_mut()
             .ok_or("Studio document is unavailable")?;
-        let replacement = bridge.sync_viewer(scene, points)?;
+        let replacement = bridge.sync_viewer(scene.clone(), points)?;
         if replacement.cleared_modifiers > 0 || replacement.cleared_selection > 0 {
             self.notice = Some(
                 pensieve_ui::i18n::format(
@@ -2624,7 +2629,19 @@ impl Studio {
                 self.evaluated_instances.insert(node, scene);
             }
         }
+        let cursor = bridge.document.history().cursor;
+        self.evaluation_fence = Some((cursor, scene));
         Ok(())
+    }
+
+    fn evaluations_current(&self) -> bool {
+        let Some(document) = &self.editor_document else {
+            return false;
+        };
+        let Some((cursor, scene)) = &self.evaluation_fence else {
+            return false;
+        };
+        *cursor == document.document.history().cursor && *scene == self.viewer_scene()
     }
 
     pub(crate) fn bake_active_modifier_stack_with_mode(
@@ -2766,6 +2783,11 @@ impl Studio {
             self.preview_generation,
             Instant::now(),
         )
+    }
+
+    fn invalidate_preview_stamp(&mut self) {
+        self.preview_sequence = self.preview_sequence.saturating_add(1);
+        self.preview_generation = self.preview_generation.saturating_add(1);
     }
 
     fn sync_editor_selection(
@@ -6717,7 +6739,7 @@ impl Studio {
         let Some(hit) = self.pointer_hit(position) else {
             return;
         };
-        let (sequence, _, _) = self.next_preview_stamp();
+        let (sequence, generation, _) = self.next_preview_stamp();
         match hit {
             PointerHit::Gizmo {
                 modifier,
@@ -6732,6 +6754,7 @@ impl Studio {
                 self.viewport_drag = Some(ViewportDrag::Gizmo {
                     node,
                     sequence,
+                    generation,
                     modifier,
                     handle,
                     space: self.gizmo_space,
@@ -6751,6 +6774,7 @@ impl Studio {
                 self.viewport_drag = Some(ViewportDrag::Crop {
                     node,
                     sequence,
+                    generation,
                     modifier,
                     handle,
                     start,
@@ -6773,6 +6797,7 @@ impl Studio {
             ViewportDrag::Gizmo {
                 node,
                 sequence,
+                generation,
                 modifier,
                 handle,
                 space,
@@ -6796,7 +6821,7 @@ impl Studio {
                 ) else {
                     return;
                 };
-                if sequence != self.preview_sequence {
+                if sequence != self.preview_sequence || generation != self.preview_generation {
                     self.preview_feedback.stale_rejected =
                         self.preview_feedback.stale_rejected.saturating_add(1);
                     return;
@@ -6811,6 +6836,7 @@ impl Studio {
             ViewportDrag::Crop {
                 node,
                 sequence,
+                generation,
                 modifier,
                 handle,
                 start,
@@ -6831,7 +6857,7 @@ impl Studio {
                     else {
                         return;
                     };
-                    if sequence != self.preview_sequence {
+                    if sequence != self.preview_sequence || generation != self.preview_generation {
                         self.preview_feedback.stale_rejected =
                             self.preview_feedback.stale_rejected.saturating_add(1);
                         return;
@@ -6914,7 +6940,7 @@ impl Studio {
         let Some(drag) = self.viewport_drag.take() else {
             return;
         };
-        self.preview_sequence = self.preview_sequence.saturating_add(1);
+        self.invalidate_preview_stamp();
         let (node, modifier, initial, current) = match drag {
             ViewportDrag::Gizmo {
                 node,
@@ -6933,6 +6959,7 @@ impl Studio {
         };
         if initial == current {
             let _ = self.refresh_evaluated_instances([node]);
+            self.brush.clear_preview_cache();
             return;
         }
         let Some(target) = self
@@ -6940,6 +6967,7 @@ impl Studio {
             .as_ref()
             .and_then(|document| document.document.target(node.0).ok())
         else {
+            self.brush.clear_preview_cache();
             return;
         };
         self.commit_modifier_adjustment(
@@ -6951,19 +6979,21 @@ impl Studio {
                 merge_key: None,
             },
         );
+        self.brush.clear_preview_cache();
     }
 
     fn cancel_viewport_drag(&mut self) {
         let Some(drag) = self.viewport_drag.take() else {
             return;
         };
-        self.preview_sequence = self.preview_sequence.saturating_add(1);
+        self.invalidate_preview_stamp();
         let node = match drag {
             ViewportDrag::Gizmo { node, .. } | ViewportDrag::Crop { node, .. } => node,
         };
         if let Err(error) = self.refresh_evaluated_instances([node]) {
             self.error = Some(error);
         }
+        self.brush.clear_preview_cache();
         if let Some(dispatch) = &mut self.input
             && dispatch.capture == Some(pensieve_studio::input::Capture::Gizmo)
         {
@@ -7261,16 +7291,17 @@ impl Studio {
             let request_result = if local_tool {
                 Ok(self.viewer.request(size))
             } else {
-                self.refresh_evaluated_instances(nodes.iter().copied())
-                    .and_then(|()| {
-                        self.apply_active_preview_instances();
-                        self.viewer
-                            .scene_request_with_evaluated_map_strict(
-                                size,
-                                &self.evaluated_instances,
-                            )
-                            .map_err(|error| error.to_string())
-                    })
+                let refresh = if self.evaluations_current() {
+                    Ok(())
+                } else {
+                    self.refresh_evaluated_instances(nodes.iter().copied())
+                };
+                refresh.and_then(|()| {
+                    self.apply_active_preview_instances();
+                    self.viewer
+                        .scene_request_with_evaluated_map_strict(size, &self.evaluated_instances)
+                        .map_err(|error| error.to_string())
+                })
             };
             let request = match request_result {
                 Ok(Some(request)) => request,

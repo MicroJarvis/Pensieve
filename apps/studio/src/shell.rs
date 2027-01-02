@@ -587,7 +587,7 @@ impl Studio {
         if self.scene_read_only() {
             return;
         }
-        let (sequence, _, started) = self.next_preview_stamp();
+        let (sequence, generation, started) = self.next_preview_stamp();
         let Some(document) = self.editor_document.as_ref() else {
             return;
         };
@@ -610,7 +610,7 @@ impl Studio {
         }
         match evaluator.evaluate(points) {
             Ok(scene) => {
-                if sequence != self.preview_sequence {
+                if sequence != self.preview_sequence || generation != self.preview_generation {
                     self.preview_feedback.stale_rejected =
                         self.preview_feedback.stale_rejected.saturating_add(1);
                     return;
@@ -622,6 +622,7 @@ impl Studio {
                     modifier,
                     value,
                     sequence,
+                    generation,
                 });
                 self.preview_feedback.record(started);
             }
@@ -633,20 +634,25 @@ impl Studio {
         let Some(preview) = self.modifier_preview.take() else {
             return;
         };
-        if preview.sequence == self.preview_sequence {
-            self.preview_sequence = self.preview_sequence.saturating_add(1);
+        if preview.sequence == self.preview_sequence
+            && preview.generation == self.preview_generation
+        {
+            self.invalidate_preview_stamp();
         }
         if let Err(error) = self.refresh_evaluated_instances([preview.node]) {
             self.error = Some(error);
         }
+        self.brush.clear_preview_cache();
     }
 
     fn commit_modifier_preview(&mut self) {
         let Some(preview) = self.modifier_preview.take() else {
             return;
         };
-        if preview.sequence == self.preview_sequence {
-            self.preview_sequence = self.preview_sequence.saturating_add(1);
+        if preview.sequence == self.preview_sequence
+            && preview.generation == self.preview_generation
+        {
+            self.invalidate_preview_stamp();
         }
         self.commit_modifier_adjustment(
             preview.node,
@@ -664,6 +670,7 @@ impl Studio {
                 merge_key: None,
             },
         );
+        self.brush.clear_preview_cache();
     }
 
     fn modifier_stack_inspector(&mut self, ui: &mut Ui) {
@@ -1308,6 +1315,21 @@ impl Studio {
             }
             if bake.clicked() {
                 bake_requested = true;
+            }
+            let retrain = ui.add_enabled(
+                !self.scene_read_only(),
+                egui::Button::new(self.tr("modifier.retrain")),
+            );
+            if !retrain.enabled() {
+                retrain
+                    .clone()
+                    .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+            }
+            if retrain.clicked() {
+                // The Edit Run worker owns the RunStore lease and uses the
+                // fixed StepBoundary branch path. Opening it here preserves
+                // the current edited or baked document as the source state.
+                self.open_editor();
             }
             for (key, modifier) in [
                 (

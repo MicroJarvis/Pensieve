@@ -24,7 +24,7 @@ struct Prepared<'a> {
 impl Batch<'_> {
     fn pack(&self, i: usize, camera: Camera, ortho: OrthographicProjection) -> Vec<f32> {
         super::project_orthographic(
-            &self.world,
+            &self.world.cpu,
             &[self.rows[i]],
             camera,
             ortho,
@@ -37,7 +37,7 @@ impl Batch<'_> {
 struct Batch<'a> {
     instance: &'a SceneInstance,
     host: Arc<HostPoints>,
-    world: Arc<PackedGaussians>,
+    world: Arc<CachedSceneParameters>,
     rows: Vec<u32>,
     ranks: Vec<u32>,
 }
@@ -129,9 +129,9 @@ impl BrushViewer {
                 }),
                 local: local.matrix().to_cols_array().map(f32::to_bits),
             };
-            let world = self.scene_parameters(key, evaluated, points, local)?;
+            let world = self.scene_parameters(gpu, key, evaluated, points, local)?;
             total = total
-                .checked_add(world.len())
+                .checked_add(world.cpu.len())
                 .ok_or("scene size overflow")?;
             batches.push(Batch {
                 instance,
@@ -154,6 +154,7 @@ impl BrushViewer {
         for batch in &mut batches {
             for (row, t) in batch
                 .world
+                .cpu
                 .transforms()
                 .as_chunks::<10>()
                 .0
@@ -205,7 +206,7 @@ impl BrushViewer {
         let mut order = Vec::with_capacity(total);
         for (source, batch) in batches.iter_mut().enumerate() {
             let points = batch.host.points();
-            let transforms = batch.world.transforms().as_chunks::<10>().0;
+            let transforms = batch.world.cpu.transforms().as_chunks::<10>().0;
             batch.rows.retain(|&row| {
                 camera
                     .clip
@@ -267,11 +268,12 @@ impl BrushViewer {
 
     fn scene_parameters(
         &self,
+        gpu: &Gpu,
         key: SceneParameterKey,
         evaluated: Option<&pensieve_scene::EvaluatedScene>,
         points: &pensieve_scene::AssetPoints,
         local: pensieve_scene::LocalTransform,
-    ) -> Result<Arc<PackedGaussians>, Failure> {
+    ) -> Result<Arc<CachedSceneParameters>, Failure> {
         if let Some(world) = self
             .preview_cache
             .lock()
@@ -287,7 +289,29 @@ impl BrushViewer {
         if local != Default::default() {
             local.transform_preview(&mut world)?;
         }
-        let world = Arc::new(world);
+        let bytes = (world.transforms().len() + world.sh().len() + world.opacity_logits().len())
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or("scene parameter size overflow")? as u64;
+        let gpu_pending = gpu
+            .ledger()
+            .reserve_kind(pensieve_gpu::AllocationKind::Editing, bytes)?;
+        let cpu_pending = gpu
+            .asset_store()
+            .cpu_ledger()
+            .reserve_kind(pensieve_gpu::AllocationKind::Editing, bytes)?;
+        let float = serde_json::from_str(r#""F32""#)?;
+        let parameters = [
+            create_tensor_from_slice(world.transforms(), &self.device, float),
+            create_tensor_from_slice(world.sh(), &self.device, float),
+            create_tensor_from_slice(world.opacity_logits(), &self.device, float),
+        ];
+        PREVIEW_UPLOADS.fetch_add(1, Ordering::Relaxed);
+        let world = Arc::new(CachedSceneParameters {
+            cpu: Arc::new(world),
+            gpu: parameters,
+            _gpu_allocation: gpu_pending.commit(),
+            _cpu_allocation: cpu_pending.commit(),
+        });
         let mut cache = self.preview_cache.lock().unwrap();
         cache.scene_parameters.retain(|candidate, _| {
             candidate.asset != key.asset
@@ -443,7 +467,8 @@ impl BrushViewer {
         for &(id, source, index) in &prepared.order {
             let batch = &prepared.batches[source];
             let row = batch.rows[index] as usize;
-            let world = glam::Vec3::from_slice(&batch.world.transforms()[row * 10..]).as_dvec3();
+            let world =
+                glam::Vec3::from_slice(&batch.world.cpu.transforms()[row * 10..]).as_dvec3();
             let Ok(center) = ortho.project_point(world) else {
                 continue;
             };
@@ -551,28 +576,15 @@ impl BrushViewer {
         let limit = device.limits().max_compute_workgroups_per_dimension;
         let groups = count.div_ceil(64);
         let y = groups.div_ceil(limit);
-        fn fields(p: &PackedGaussians) -> [&[f32]; 3] {
-            [p.transforms(), p.sh(), p.opacity_logits()]
-        }
-        let source = fields(batch.host.points().parameters());
-        let overrides = fields(&batch.world);
-        let bytes = overrides
-            .iter()
-            .zip(source)
-            .filter(|(field, ptr)| !std::ptr::eq(**field, *ptr))
-            .map(|(field, _)| std::mem::size_of_val(*field) as u64)
-            .sum::<u64>();
-        let charge = gpu.ledger().reserve_kind(
-            pensieve_gpu::AllocationKind::Editing,
-            bytes + 40 * u64::from(count),
-        )?;
+        let overrides = &batch.world.gpu;
+        let charge = gpu
+            .ledger()
+            .reserve_kind(pensieve_gpu::AllocationKind::Editing, 40 * u64::from(count))?;
         let float = serde_json::from_str(r#""F32""#)?;
         let uint = serde_json::from_str(r#""U32""#)?;
         let mut params = model.params.clone();
-        for (i, field) in overrides.into_iter().enumerate() {
-            if !std::ptr::eq(field, source[i]) {
-                params[i] = create_tensor_from_slice(field, &self.device, float);
-            }
+        for (i, field) in overrides.iter().enumerate() {
+            params[i] = field.clone();
         }
         // Never reuse an asset's mutable projection across instances.
         let scratch = Model {
@@ -677,7 +689,7 @@ fn upload_centers(
     for &(identity, source, index) in order {
         let batch = &batches[source];
         let row = batch.rows[index] as usize;
-        let transform = batch.world.transforms().as_chunks::<10>().0[row];
+        let transform = batch.world.cpu.transforms().as_chunks::<10>().0[row];
         let world = glam::Vec3::from_slice(&transform).as_dvec3();
         let projected = ortho
             .map(|projection| projection.project_unbounded(world))

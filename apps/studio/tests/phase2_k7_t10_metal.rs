@@ -192,8 +192,6 @@ fn phase2_k7_t10_studio_default_darkroom_offscreen_metal() {
             Some(before_history)
         );
         assert_eq!(desktop.native.app.phase2_ledgers().1, 0);
-        desktop.native.app.phase2_clear_preview_cache();
-
         for language in [Language::En, Language::Zh] {
             assert!(i18n::text("modifier.retrain", language).is_some());
             assert!(i18n::text("editor.branch_started", language).is_some());
