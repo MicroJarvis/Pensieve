@@ -575,22 +575,43 @@ impl Desktop {
             "Train photos / video",
             "Edit Run",
             "Replay Edit Script",
-            "Training",
             "Scene diagnostics",
         ] {
             self.label(name);
         }
-        self.click(self.label("Training"));
-        self.draw(vec![]);
-        self.label("Configured");
-        self.label("Start");
-        self.label("Pensieve");
-        self.label("Assets");
-        assert!(self.native.app.training.is_some());
-        assert_eq!(self.shell().mode, Mode::Inspect);
-        assert!(self.native.app.sampled_training.is_none());
-        self.click(self.label("Close"));
-        assert!(self.native.app.training.is_none());
+        if Studio::synthetic_training_available() {
+            self.click(self.label("Training"));
+            self.draw(vec![]);
+            self.label("Configured");
+            self.label("Start");
+            self.label("Pensieve");
+            self.label("Assets");
+            assert!(self.native.app.training.is_some());
+            assert_eq!(self.shell().mode, Mode::Inspect);
+            assert!(self.native.app.sampled_training.is_none());
+            self.click(self.label("Close"));
+            assert!(self.native.app.training.is_none());
+        } else {
+            assert!(!self.has("Training"));
+            self.press(Key::Escape, false);
+            self.draw(vec![]);
+            self.native
+                .app
+                .open_work_panel(super::super::WorkPanel::Training);
+            self.draw(vec![]);
+            assert_eq!(
+                self.native.app.work_panel,
+                Some(super::super::WorkPanel::Photos)
+            );
+            assert!(self.native.app.training.is_none());
+            assert!(self.native.app.photos.is_some());
+            self.label("Train from photos / video");
+            assert!(!self.has(i18n::text("training.unavailable", Language::En).unwrap()));
+            assert!(!self.has(i18n::text("training.unavailable", Language::Zh).unwrap()));
+            self.click(self.label("Close"));
+            assert_eq!(self.native.app.work_panel, None);
+            assert!(self.native.app.training.is_none());
+        }
 
         self.click(self.label("Pensieve"));
         self.draw(vec![]);
@@ -714,7 +735,18 @@ impl Desktop {
             self.draw(vec![]);
         }
         assert_eq!(self.shell().mode, Mode::Train);
-        self.press(Key::Num1, false);
+        if !Studio::synthetic_training_available() {
+            assert_eq!(
+                self.native.app.work_panel,
+                Some(super::super::WorkPanel::Photos)
+            );
+            assert!(self.native.app.training.is_none());
+            self.label("Train from photos / video");
+            assert!(!self.has(i18n::text("training.unavailable", Language::En).unwrap()));
+        }
+        self.tool("Inspect");
+        assert_eq!(self.shell().mode, Mode::Inspect);
+        assert_eq!(self.native.app.work_panel, None);
         println!("ENTRY history=Project palette=Train modalTab=blocked");
     }
 
@@ -825,15 +857,29 @@ impl Desktop {
         assert_eq!(confirmed.len(), 1);
         for (a, from) in MODES.iter().enumerate() {
             for (b, to) in MODES.iter().enumerate() {
-                self.press(keys[a], false);
+                if self.native.app.active_work_panel() {
+                    self.tool(from.2);
+                } else {
+                    self.press(keys[a], false);
+                }
                 assert_eq!(self.shell().mode, from.0);
                 if a == 4 && !self.shell().playing {
                     self.press(Key::Space, false);
                 }
                 assert_eq!(self.shell().playing, a == 4);
                 let frame = self.shell().playhead;
-                self.press(keys[b], false);
-                self.sample();
+                if self.native.app.active_work_panel() {
+                    self.tool(to.2);
+                } else {
+                    self.press(keys[b], false);
+                }
+                let redirects_to_photos =
+                    to.0 == Mode::Train && !Studio::synthetic_training_available();
+                if redirects_to_photos {
+                    self.draw(vec![]);
+                } else {
+                    self.sample();
+                }
                 assert_eq!(self.shell().mode, to.0);
                 assert_eq!(self.shell().playing, a == 4 && b == 4);
                 if a == 4 && b != 4 {
@@ -843,10 +889,16 @@ impl Desktop {
                 let studio = &self.native.app;
                 assert_eq!(studio.viewer.selected(), Some(selected));
                 assert_eq!(ids(studio), confirmed);
-                assert_eq!(
-                    studio.sampled_request.as_ref().unwrap().navigation(),
-                    camera
-                );
+                if redirects_to_photos {
+                    assert_eq!(studio.work_panel, Some(super::super::WorkPanel::Photos));
+                    assert!(studio.training.is_none());
+                    assert_eq!(studio.input.as_ref().unwrap().camera(), camera);
+                } else {
+                    assert_eq!(
+                        studio.sampled_request.as_ref().unwrap().navigation(),
+                        camera
+                    );
+                }
                 assert_eq!(studio.input.as_ref().unwrap().context.mode, to.0);
                 println!(
                     "MODE {}x{} @{} {} -> {} camera=preserved selected={confirmed:?} playing={} frame={}",
@@ -860,7 +912,11 @@ impl Desktop {
                 );
             }
         }
-        self.press(Key::Num1, false);
+        if self.native.app.active_work_panel() {
+            self.tool("Inspect");
+        } else {
+            self.press(Key::Num1, false);
+        }
     }
 
     fn zoom_and_resize(&mut self) {
@@ -1572,6 +1628,130 @@ pub(crate) fn exercise_scene_multiselect(check: impl FnOnce(&mut Desktop, &str, 
     );
     drop(d);
     h.wait(None).unwrap();
+}
+
+pub(super) fn exercise_unify_training_entry() {
+    if Studio::synthetic_training_available() {
+        return;
+    }
+    let source = pollster::block_on(Source::request(Backends::METAL)).unwrap();
+    let h = pollster::block_on(source.open()).unwrap();
+    assert_eq!(h.adapter().get_info().backend, Backend::Metal);
+    let mut d = Desktop::new(h.clone());
+    let cpu = d.native.app.assets.cpu_ledger().clone();
+    let gpu = d.native.app.viewer.gpu().ledger().clone();
+    let root = tempfile::tempdir().unwrap();
+    d.scene_fixture(root.path());
+    d.size = vec2(1440., 1200.);
+    d.sample();
+
+    let unavailable_en = i18n::text("training.unavailable", Language::En).unwrap();
+    let unavailable_zh = i18n::text("training.unavailable", Language::Zh).unwrap();
+
+    for language in [Language::En, Language::Zh] {
+        d.language(language);
+        d.draw(vec![]);
+        let photos_menu = i18n::text("menu.photos", language).unwrap();
+        let training_menu = i18n::text("menu.training", language).unwrap();
+        let close_label = i18n::text("photos.close", language).unwrap();
+        let solve_label = i18n::text("photos.solve", language).unwrap();
+
+        // Brand menu omits duplicate synthetic menu.training and opens WorkPanel::Photos via menu.photos.
+        d.main_menu();
+        let popup = d.shell().popup_rect(&d.ctx).expect("main menu popup");
+        assert!(
+            !d.labels
+                .iter()
+                .any(|(label, pos)| label == training_menu && popup.contains(*pos)),
+            "menu.training must be hidden in default build ({language:?})"
+        );
+        let photos_pos = d
+            .labels
+            .iter()
+            .find(|(label, pos)| label == photos_menu && popup.contains(*pos))
+            .expect("menu.photos must be visible in brand menu")
+            .1;
+        d.click(photos_pos);
+        d.draw(vec![]);
+        assert_eq!(
+            d.native.app.work_panel,
+            Some(super::super::WorkPanel::Photos)
+        );
+        assert!(d.native.app.photos.is_some());
+        assert!(d.native.app.training.is_none());
+        d.label(solve_label);
+        assert!(!d.has(unavailable_en));
+        assert!(!d.has(unavailable_zh));
+        d.click(d.label(close_label));
+        d.draw(vec![]);
+        assert_eq!(d.native.app.work_panel, None);
+
+        // Switching to Mode::Train opens WorkPanel::Photos directly and never synthetic Training.
+        d.press(Key::Num4, false);
+        d.draw(vec![]);
+        assert_eq!(d.shell().mode, Mode::Train);
+        assert_eq!(
+            d.native.app.work_panel,
+            Some(super::super::WorkPanel::Photos)
+        );
+        assert!(d.native.app.photos.is_some());
+        assert!(d.native.app.training.is_none());
+        d.label(solve_label);
+        assert!(!d.has(unavailable_en));
+        assert!(!d.has(unavailable_zh));
+
+        // Closing the work panel keeps Mode::Train; right sidebar exposes menu.photos without menu.training.
+        d.click(d.label(close_label));
+        d.draw(vec![]);
+        assert_eq!(d.shell().mode, Mode::Train);
+        assert_eq!(d.native.app.work_panel, None);
+        let right_dock = d.panel(Id::new(("studio.dock", Some(1usize))));
+        assert!(
+            d.labels
+                .iter()
+                .any(|(label, pos)| label == photos_menu && right_dock.contains(*pos)),
+            "Mode::Train sidebar must expose menu.photos ({language:?})"
+        );
+        let expected_training_labels_in_dock = usize::from(language == Language::Zh);
+        let actual_training_labels_in_dock = d
+            .labels
+            .iter()
+            .filter(|(label, pos)| label == training_menu && right_dock.contains(*pos))
+            .count();
+        assert_eq!(
+            actual_training_labels_in_dock, expected_training_labels_in_dock,
+            "Mode::Train sidebar must not render duplicate menu.training button ({language:?})"
+        );
+
+        // Direct open_work_panel(WorkPanel::Training) redirects to WorkPanel::Photos.
+        d.native
+            .app
+            .open_work_panel(super::super::WorkPanel::Training);
+        d.draw(vec![]);
+        assert_eq!(
+            d.native.app.work_panel,
+            Some(super::super::WorkPanel::Photos)
+        );
+        assert!(d.native.app.photos.is_some());
+        assert!(d.native.app.training.is_none());
+        d.label(solve_label);
+        assert!(!d.has(unavailable_en));
+        assert!(!d.has(unavailable_zh));
+
+        // Switching back to Inspect closes WorkPanel::Photos cleanly.
+        d.native.app.execute_shell_for_test(Command::Inspect);
+        d.draw(vec![]);
+        assert_eq!(d.shell().mode, Mode::Inspect);
+        assert_eq!(d.native.app.work_panel, None);
+    }
+
+    drop(d);
+    h.wait(None).unwrap();
+    let (host, gpu) = (cpu.snapshot(), gpu.snapshot());
+    assert_eq!(
+        (host.active, host.reserved, gpu.active, gpu.reserved),
+        (0, 0, 0, 0)
+    );
 }
 
 pub(super) fn exercise() {

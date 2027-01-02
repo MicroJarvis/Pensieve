@@ -205,16 +205,36 @@ pub fn run() -> eframe::Result {
     ui.draw(vec![]);
     ui.click("Pensieve");
     ui.draw(vec![]);
-    ui.click("Training");
-    ui.click("Start");
     if pensieve_brush::capabilities().training.is_err() {
+        assert!(
+            !ui.labels.contains_key("Training"),
+            "default build must hide synthetic menu.training entry"
+        );
+        ui.click("Train photos / video");
         assert!(ui.draw(vec![]).is_none());
-        assert!(ui.labels.contains_key("Configured"));
+        assert!(ui.labels.contains_key("Train from photos / video"));
+        assert!(
+            !ui.labels.contains_key(
+                pensieve_ui::i18n::text("training.unavailable", pensieve_ui::i18n::Language::En)
+                    .unwrap()
+            )
+        );
+        assert!(ui.studio.is_photos_panel_open_for_test());
+        assert!(!ui.studio.is_synthetic_training_open_for_test());
+        ui.click("Close");
+        ui.draw(vec![]);
+        ui.studio.open_training_panel_for_test();
+        assert!(ui.draw(vec![]).is_none());
+        assert!(ui.labels.contains_key("Train from photos / video"));
+        assert!(ui.studio.is_photos_panel_open_for_test());
+        assert!(!ui.studio.is_synthetic_training_open_for_test());
         eprintln!("PASS disabled training");
         drop(ui);
         super::verify_zero_ledgers(&owner, "training");
         return Ok(());
     }
+    ui.click("Training");
+    ui.click("Start");
     let first = ui.wait(|_| true);
     let initial_patch = ui.patch();
     let first_step = first.sample().step;
