@@ -3776,10 +3776,7 @@ impl Studio {
         if ui.input(|input| input.key_pressed(Key::Escape)) {
             let dismissed = if self.overwrite.take().is_some() {
                 true
-            } else if self.export.take().is_some() {
-                self.close_dialog();
-                true
-            } else if self.shell.dialog != Dialog::None {
+            } else if self.export.take().is_some() || self.shell.dialog != Dialog::None {
                 self.close_dialog();
                 true
             } else {
