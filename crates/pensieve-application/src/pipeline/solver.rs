@@ -48,6 +48,44 @@ pub trait Solver {
 
 pub struct LocalSolver;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoopMapDevice {
+    Auto,
+    Mps,
+    Cuda,
+    Cpu,
+}
+
+impl LoopMapDevice {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Mps => "mps",
+            Self::Cuda => "cuda",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
+fn parse_loopmap_device(value: Option<&std::ffi::OsStr>) -> Result<LoopMapDevice, Error> {
+    let Some(raw) = value else {
+        return Ok(LoopMapDevice::Auto);
+    };
+    let text = raw
+        .to_str()
+        .ok_or("PENSIEVE_LOOPMAP_DEVICE must be valid UTF-8 (auto, mps, cuda, or cpu)")?;
+    match text.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(LoopMapDevice::Auto),
+        "mps" => Ok(LoopMapDevice::Mps),
+        "cuda" => Ok(LoopMapDevice::Cuda),
+        "cpu" => Ok(LoopMapDevice::Cpu),
+        _ => Err(format!(
+            "invalid PENSIEVE_LOOPMAP_DEVICE {text:?}: expected one of auto, mps, cuda, cpu"
+        )
+        .into()),
+    }
+}
+
 /// Read-only admission and readiness check for the sole supported solver.
 /// This function deliberately does not execute a solver and never selects a
 /// fallback implementation.
@@ -122,12 +160,16 @@ impl Solver for LocalSolver {
         use std::process::Command;
         let work = tempfile::tempdir()?;
         let out = work.path().join("samples.json");
-        let mut command = if let Some(path) = std::env::var_os("PENSIEVE_LOOPMAP_SOLVER") {
+        let (mut command, device_arg) = if let Some(path) =
+            std::env::var_os("PENSIEVE_LOOPMAP_SOLVER")
+        {
             if !Path::new(&path).is_absolute() {
                 return Err("PENSIEVE_LOOPMAP_SOLVER must be absolute".into());
             }
-            Command::new(path)
+            (Command::new(path), None)
         } else {
+            let device =
+                parse_loopmap_device(std::env::var_os("PENSIEVE_LOOPMAP_DEVICE").as_deref())?;
             let base = match std::env::var_os("PENSIEVE_LOOPMAP_HOME") {
                 Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
                 Some(_) => return Err("PENSIEVE_LOOPMAP_HOME must be an absolute path".into()),
@@ -147,9 +189,12 @@ impl Solver for LocalSolver {
             let mut cmd = Command::new(python);
             cmd.args(["-I", "-B", "-c", include_str!("loopmap_local.py")])
                 .arg(base);
-            cmd
+            (cmd, Some(device))
         };
         command.current_dir(work.path()).arg(images).arg(&out);
+        if let Some(device) = device_arg {
+            command.arg(device.as_str());
+        }
         crate::external::monitor_solver(&mut command, cancel).map_err(|(problem, stderr)| {
             if stderr.is_empty() {
                 format!("loopmap-local: {problem:?}")
@@ -727,5 +772,257 @@ else:
             .unwrap_or_else(|e| panic!("{case} failed Rust LoopMap import: {e}"));
             assert_eq!(imported.model().manifest().images.len(), 4);
         }
+    }
+
+    #[test]
+    fn parse_loopmap_device_accepts_default_overrides_and_rejects_invalid() {
+        use std::ffi::OsStr;
+
+        assert_eq!(parse_loopmap_device(None).unwrap(), LoopMapDevice::Auto);
+        assert_eq!(LoopMapDevice::Auto.as_str(), "auto");
+
+        for (raw, expected, label) in [
+            ("auto", LoopMapDevice::Auto, "auto"),
+            ("  AUTO\t", LoopMapDevice::Auto, "auto"),
+            ("mps", LoopMapDevice::Mps, "mps"),
+            ("MPS", LoopMapDevice::Mps, "mps"),
+            ("cuda", LoopMapDevice::Cuda, "cuda"),
+            ("cpu", LoopMapDevice::Cpu, "cpu"),
+            (" Cpu ", LoopMapDevice::Cpu, "cpu"),
+        ] {
+            let parsed = parse_loopmap_device(Some(OsStr::new(raw))).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), label);
+        }
+
+        for bad in ["", "   ", "metal", "gpu", "mlx", "mps:0"] {
+            let err = parse_loopmap_device(Some(OsStr::new(bad))).unwrap_err();
+            assert!(
+                err.to_string().contains("PENSIEVE_LOOPMAP_DEVICE"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loopmap_local_device_priority_cache_cleanup_and_cli_compatibility() {
+        use std::process::Command;
+
+        let script = include_str!("loopmap_local.py");
+        let check = Command::new("python3")
+            .args(["-B", "-c", "import numpy, PIL"])
+            .status();
+        if !check.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("loopmap_local.py");
+        fs::write(&script_path, script).unwrap();
+        let images_dir = dir.path().join("images");
+        fs::create_dir(&images_dir).unwrap();
+        for i in 0..3 {
+            image::RgbImage::new(64, 48)
+                .save(images_dir.join(format!("{i:03}.png")))
+                .unwrap();
+        }
+
+        let driver = r#"
+import importlib.util, json, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+import numpy as np
+
+spec = importlib.util.spec_from_file_location("loopmap_local", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+def fake_torch(mps_ok, cuda_ok):
+    calls = []
+    mps_ns = SimpleNamespace(
+        synchronize=lambda: calls.append("mps.sync"),
+        empty_cache=lambda: calls.append("mps.empty"),
+    )
+    cuda_ns = SimpleNamespace(
+        is_available=lambda: cuda_ok,
+        synchronize=lambda: calls.append("cuda.sync"),
+        empty_cache=lambda: calls.append("cuda.empty"),
+    )
+    backends_ns = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: mps_ok))
+    return SimpleNamespace(backends=backends_ns, mps=mps_ns, cuda=cuda_ns, calls=calls)
+
+# 1. Auto resolution priority: mps -> cuda -> cpu
+t_both = fake_torch(True, True)
+t_cuda = fake_torch(False, True)
+t_none = fake_torch(False, False)
+assert mod.resolve_device("auto", torch_module=t_both) == "mps"
+assert mod.resolve_device("auto", torch_module=t_cuda) == "cuda"
+assert mod.resolve_device("auto", torch_module=t_none) == "cpu"
+assert mod.resolve_device("auto", torch_module=None) == "cpu"
+
+# 2. Explicit overrides & availability checks
+assert mod.resolve_device("mps", torch_module=t_both) == "mps"
+assert mod.resolve_device("cuda", torch_module=t_both) == "cuda"
+assert mod.resolve_device("cpu", torch_module=t_both) == "cpu"
+assert mod.resolve_device("CPU", torch_module=t_none) == "cpu"
+for req, tm in [("mps", t_none), ("cuda", t_none)]:
+    try:
+        mod.resolve_device(req, torch_module=tm)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError(f"expected RuntimeError for unavailable {req}")
+
+# 3. Invalid value guard
+for bad in ["", "metal", "mlx", "tpu", 123]:
+    try:
+        mod.resolve_device(bad, torch_module=t_both)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for {bad!r}")
+
+# 4. Environment fallback when requested=None
+os.environ["PENSIEVE_LOOPMAP_DEVICE"] = "cpu"
+assert mod.resolve_device(None, torch_module=t_both) == "cpu"
+os.environ["PENSIEVE_LOOPMAP_DEVICE"] = "auto"
+assert mod.resolve_device(None, torch_module=t_both) == "mps"
+os.environ.pop("PENSIEVE_LOOPMAP_DEVICE", None)
+
+# 5. Inference options per device
+assert mod.inference_options("cpu") == {"accelerate": "off", "memory_efficient": "off"}
+assert mod.inference_options("mps") == {"accelerate": "auto", "memory_efficient": "auto"}
+assert mod.inference_options("cuda") == {"accelerate": "auto", "memory_efficient": "auto"}
+
+# 6. Cache cleanup invokes synchronize + empty_cache cleanly
+mod.release_device_cache("mps", torch_module=t_both)
+assert t_both.calls == ["mps.sync", "mps.empty"], t_both.calls
+mod.release_device_cache("cuda", torch_module=t_cuda)
+assert t_cuda.calls == ["cuda.sync", "cuda.empty"], t_cuda.calls
+mod.release_device_cache("cpu", torch_module=t_none)
+assert t_none.calls == []
+
+# 7. Depth guard in samples() when optional depth key is present
+images_dir = Path(sys.argv[2])
+paths = sorted(images_dir.glob("*.png"))
+w, h = 64, 48
+fx, fy, cx, cy = 50.0, 50.0, 32.0, 24.0
+K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+poses = np.repeat(np.eye(4, dtype=np.float64)[None], 3, axis=0)
+poses[:, 0, 3] = [0.0, 0.5, 1.0]
+ks = np.repeat(K[None], 3, axis=0)
+ys, xs_grid = np.mgrid[0:h, 0:w]
+z = 8.0
+points = np.zeros((3, h, w, 3), dtype=np.float64)
+for i, x0 in enumerate([0.0, 0.5, 1.0]):
+    points[i, :, :, 0] = x0 + (xs_grid - cx) * z / fx
+    points[i, :, :, 1] = (ys - cy) * z / fy
+    points[i, :, :, 2] = z
+good_depth = np.full((3, h, w), z, dtype=np.float32)
+res = mod.samples(paths, {"camera_to_world": poses, "intrinsics": ks, "points": points, "depth": good_depth}, w, h)
+assert len(res["tracks"]) >= 32
+for bad_val in [0.0, -1.0, float("nan"), float("inf")]:
+    bad_depth = good_depth.copy()
+    bad_depth[0, 0, 0] = bad_val
+    try:
+        mod.samples(paths, {"camera_to_world": poses, "intrinsics": ks, "points": points, "depth": bad_depth}, w, h)
+    except ValueError as exc:
+        assert "depth" in str(exc)
+    else:
+        raise AssertionError(f"expected ValueError for bad depth {bad_val}")
+
+# 8. CLI argument compatibility (both 3-arg legacy and 4-arg explicit device)
+work = Path(sys.argv[3])
+base = work / "stub_base"
+pkg = base / "repo" / "loopmap"
+pkg.mkdir(parents=True)
+(base / "model.safetensors").write_bytes(b"")
+(pkg / "__init__.py").write_text("")
+recorded = work / "recorded.jsonl"
+(pkg / "inference.py").write_text(f"""
+import json, os
+from types import SimpleNamespace
+import numpy as np
+
+def load_images(paths, *, long_side, resize_policy):
+    assert len(paths) == 3 and long_side == 64 and resize_policy == "strict"
+    return paths
+
+class LoopMapper:
+    @classmethod
+    def from_checkpoint(cls, path, *, device, accelerate, memory_efficient):
+        with open({str(recorded)!r}, "a") as fh:
+            fh.write(json.dumps({{
+                "device": device,
+                "accelerate": accelerate,
+                "memory_efficient": memory_efficient,
+                "mps_fallback": os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK"),
+                "hf_offline": os.environ.get("HF_HUB_OFFLINE"),
+                "tf_offline": os.environ.get("TRANSFORMERS_OFFLINE"),
+            }}) + "\\n")
+        return cls()
+
+    def loop(self, paths, *, max_steps, adaptive_stopping):
+        assert max_steps == 8 and adaptive_stopping is False
+        w, h = 64, 48
+        fx, fy, cx, cy = 50.0, 50.0, 32.0, 24.0
+        K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+        poses = np.repeat(np.eye(4, dtype=np.float64)[None], 3, axis=0)
+        poses[:, 0, 3] = [0.0, 0.5, 1.0]
+        ks = np.repeat(K[None], 3, axis=0)
+        ys, xs_grid = np.mgrid[0:h, 0:w]
+        z = 8.0
+        points = np.zeros((3, h, w, 3), dtype=np.float64)
+        for i, x0 in enumerate([0.0, 0.5, 1.0]):
+            points[i, :, :, 0] = x0 + (xs_grid - cx) * z / fx
+            points[i, :, :, 1] = (ys - cy) * z / fy
+            points[i, :, :, 2] = z
+        depth = np.full((3, h, w), z, dtype=np.float32)
+        return SimpleNamespace(primary=SimpleNamespace(to_numpy=lambda: {{
+            "camera_to_world": poses, "intrinsics": ks, "points": points, "depth": depth
+        }}))
+""")
+
+out3 = work / "out3.json"
+out4 = work / "out4.json"
+os.environ["PENSIEVE_LOOPMAP_DEVICE"] = "cpu"
+mod._cli([str(base), str(images_dir), str(out3)])
+os.environ.pop("PENSIEVE_LOOPMAP_DEVICE", None)
+mod._cli([str(base), str(images_dir), str(out4), "cpu"])
+
+entries = [json.loads(line) for line in recorded.read_text().splitlines()]
+assert len(entries) == 2
+for entry in entries:
+    assert entry == {
+        "device": "cpu",
+        "accelerate": "off",
+        "memory_efficient": "off",
+        "mps_fallback": "1",
+        "hf_offline": "1",
+        "tf_offline": "1",
+    }, entry
+assert out3.is_file() and out4.is_file()
+
+try:
+    mod._cli([str(base), str(images_dir)])
+except ValueError:
+    pass
+else:
+    raise AssertionError("expected ValueError for 2 args")
+"#;
+
+        let output = Command::new("python3")
+            .args(["-B", "-c", driver])
+            .arg(&script_path)
+            .arg(&images_dir)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "python check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
