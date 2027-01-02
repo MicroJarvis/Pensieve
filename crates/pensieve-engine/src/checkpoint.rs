@@ -255,8 +255,6 @@ impl Contract {
         if self.schedule.rates(0).is_err()
             || self.schedule.steps > i32::MAX as u32
             || self.seed.is_none() != (self.path == Path::Photo)
-            || (self.path == Path::Photo
-                && self.schedule.initial.position != self.schedule.position_end)
             || (self.path == Path::Replacement && self.split_step.is_none())
             || self.split_step.is_some_and(|s| {
                 !matches!(self.path, Path::Internal | Path::Replacement)
@@ -455,5 +453,120 @@ impl Contract {
                 .then(|| rates(m.step))
                 .transpose()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::retrain::Plane;
+
+    #[test]
+    fn photo_contract_accepts_decaying_schedule_and_computes_exact_resume_rates() {
+        let initial = LearningRates {
+            position: 1e-4,
+            rotation: 1e-3,
+            scale: 5e-3,
+            color_dc: 2e-3,
+            color_rest: 2e-4,
+            opacity: 1.2e-2,
+        };
+        let schedule =
+            Schedule::with_position_decay(initial, 1_000, Schedule::DEFAULT_POSITION_DECAY_RATIO);
+        let contract = Contract {
+            engine: ENGINE.into(),
+            backend: "Metal/test".into(),
+            binding: Binding {
+                dataset: [0x5a; 32],
+                run: 7,
+                asset: 11,
+                lineage: None,
+            },
+            split: vec![1, 2, 3],
+            seed: None,
+            schedule,
+            path: Path::Photo,
+            split_step: None,
+            degree: 0,
+            initial_count: 1,
+            bounds: [[-1.0; 3], [1.0; 3]],
+        };
+        assert_eq!(contract.check(), Ok(()));
+
+        let step = 37_u32;
+        let model = PackedGaussians::from_parts(
+            1,
+            1,
+            vec![0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, -2.0, -2.0, -2.0],
+            vec![0.1, 0.2, 0.3],
+            vec![0.0],
+        )
+        .unwrap();
+        let adam = AdamState {
+            first: [
+                Plane {
+                    shape: vec![1, 10],
+                    values: vec![0.0; 10],
+                },
+                Plane {
+                    shape: vec![1, 1, 3],
+                    values: vec![0.0; 3],
+                },
+                Plane {
+                    shape: vec![1],
+                    values: vec![0.0],
+                },
+            ],
+            second: [
+                Plane {
+                    shape: vec![1, 10],
+                    values: vec![0.0; 10],
+                },
+                Plane {
+                    shape: vec![1, 1, 1],
+                    values: vec![0.0],
+                },
+                Plane {
+                    shape: vec![1],
+                    values: vec![0.0],
+                },
+            ],
+        };
+        let snapshot = Snapshot {
+            manifest: Manifest {
+                version: VERSION,
+                contract: contract.clone(),
+                fields: contract.fields(),
+                dtype: Dtype::F32,
+                step,
+                cursor: u64::from(step),
+                adam_count: step,
+                split_parent: None,
+                topology: 0,
+                data: u64::from(step),
+                ids: vec![1],
+                last_issued: 1,
+            },
+            model,
+            adam,
+            statistics: None,
+        };
+        let progress = contract.optimizer_progress(&snapshot).unwrap();
+        assert_eq!(
+            progress.applied.position.to_bits(),
+            schedule.rates(step - 1).unwrap().position.to_bits()
+        );
+        assert_eq!(
+            progress.next.unwrap().position.to_bits(),
+            schedule.rates(step).unwrap().position.to_bits()
+        );
+        assert!(progress.next.unwrap().position < progress.applied.position);
+
+        let mut mismatched = snapshot.clone();
+        mismatched.manifest.contract.schedule.position_end = initial.position;
+        assert_eq!(
+            contract.optimizer_progress(&mismatched),
+            Err(Rejection::Configuration)
+        );
     }
 }

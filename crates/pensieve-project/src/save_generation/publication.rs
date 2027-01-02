@@ -506,7 +506,7 @@ impl SaveSession {
         self.publish_stamped(receipt, None, observe)
     }
 
-    fn publish_stamped(
+    pub fn publish_stamped(
         &mut self,
         receipt: &Generation,
         stamp: Option<Stamp>,

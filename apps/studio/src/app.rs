@@ -5,22 +5,27 @@ use pensieve_application::viewer::SceneNodeId;
 use pensieve_application::{
     export::{DestinationIdentity, Source},
     loading::Load,
+    save_generation::{Candidate, Recovery, SaveMonitor, Source as SaveSource, Stamp},
     scheduling::{Scheduler, Work},
-    viewer::{AssetAction, AssetCard, AssetState, MergeHistory, NodeKind, Target, Viewer},
+    viewer::{
+        AssetAction, AssetCard, AssetState, MergeHistory, NodeKind, PersistedAsset, Target, Viewer,
+    },
 };
 use pensieve_brush::{BrushPly, BrushViewer, Preview};
 use pensieve_core::AssetId;
 use pensieve_editor::{EditCommandHistory, EditCommandTarget};
 #[cfg(test)]
 use pensieve_engine::PackedGaussians;
-use pensieve_gpu::{Budget, Gpu, Handles};
+use pensieve_gpu::{AllocationKind, Budget, Gpu, Handles};
 use pensieve_ui::exit::{ExitAction, ExitIntent, GuardDecision, SaveAvailability};
 use pensieve_viewport::{DoubleBuffer, ModelRequest, Navigation, ReadFrame};
 use std::collections::VecDeque;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+#[cfg(test)]
+use std::sync::{Mutex, OnceLock};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -279,7 +284,11 @@ type Renderer = Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>;
 type WorldBounds = ([f64; 3], [f64; 3]);
 
 use pensieve_editor::document::{Document, Instance, Kind, Node, ReplaceReport, Scene};
-use pensieve_project::{Project, ProjectError, Workflow};
+use pensieve_project::{GaussianAsset, MediaKind, Project, ProjectError, Workflow, Workspace};
+use pensieve_scene::{
+    InstanceState, LocalTransform, NodeKind as SceneNodeKind, Project as SceneProject, SceneId,
+    SceneNode,
+};
 use pensieve_ui::chrome::ProjectStatus;
 use std::path::Path;
 
@@ -293,6 +302,7 @@ struct Mounted {
     // model viewer cannot reconstruct. Never overwrite it with a viewer snapshot.
     external: bool,
     catalog: Option<Result<Vec<AssetCard>, ProjectError>>,
+    workspace: Option<Workspace>,
 }
 
 impl Mounted {
@@ -363,25 +373,56 @@ impl Mounted {
             .collect()
     }
 
-    fn open(path: PathBuf) -> Result<Self, ProjectError> {
-        let (lease, reader) = match Project::open(&path) {
-            Ok(project) => (project, false),
-            Err(ProjectError::Busy) => (Project::open_read_only(&path)?, true),
-            Err(e) => return Err(e),
-        };
+    fn from_open(
+        path: PathBuf,
+        lease: Project,
+        workspace: Option<Workspace>,
+        reader: bool,
+    ) -> Result<Self, ProjectError> {
         if lease.metadata().format_version != pensieve_project::FORMAT_VERSION {
             return Err(ProjectError::UnsupportedVersion(
                 lease.metadata().format_version,
             ));
         }
+        let assembled = workspace
+            .as_ref()
+            .map(|workspace| {
+                workspace
+                    .document
+                    .live()
+                    .scene()
+                    .versions()
+                    .collect::<std::collections::BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let external = !lease.dataset_ids()?.is_empty()
+            || !lease.run_ids()?.is_empty()
+            || workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.workflow.dataset.is_some())
+            || lease
+                .gaussian_versions()?
+                .into_iter()
+                .any(|version| !assembled.contains(&version));
         Ok(Self {
             path,
             metadata: lease.metadata().clone(),
             lease: Some(Arc::new(lease)),
             reader,
-            external: true,
+            external,
             catalog: None,
+            workspace,
         })
+    }
+
+    fn open(path: PathBuf) -> Result<Self, ProjectError> {
+        let (lease, workspace) = Project::open_workspace(&path)?;
+        Self::from_open(path, lease, workspace, false)
+    }
+
+    fn open_read_only(path: PathBuf) -> Result<Self, ProjectError> {
+        let (lease, workspace) = Project::open_workspace_read_only(&path)?;
+        Self::from_open(path, lease, workspace, true)
     }
 }
 
@@ -392,8 +433,67 @@ struct ProjectState {
     source: Option<PathBuf>,
     saved: Option<Scene>,
     announced: bool,
-    saving: Option<std::thread::JoinHandle<Result<(Mounted, Scene), ProjectError>>>,
+    saving: Option<std::thread::JoinHandle<Result<SaveResult, ProjectError>>>,
     failure: Option<&'static str>,
+    save_serial: u64,
+    save_cancel: Option<Arc<AtomicBool>>,
+    save_monitor: Option<SaveMonitor<SaveProgress>>,
+    save_progress: Option<SaveProgress>,
+    save_source: Option<SaveSource>,
+    autosave_scene: Option<Scene>,
+    autosave_last: Option<Instant>,
+    committed_generation: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SavePhase {
+    Staging,
+    Committing,
+    Published,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SaveProgress {
+    phase: SavePhase,
+    completed_units: usize,
+    total_units: usize,
+}
+
+struct SaveResult {
+    mounted: Mounted,
+    scene: Scene,
+    /// A published generation is the only receipt allowed to clear its
+    /// matching frozen scene. Save As has no prior generation and uses zero.
+    generation: i64,
+    serial: u64,
+    source: SaveSource,
+}
+
+#[derive(Clone)]
+struct RecoveryPrompt {
+    path: PathBuf,
+    candidates: Vec<Candidate>,
+    read_only: bool,
+}
+
+struct BusyPrompt {
+    path: PathBuf,
+}
+
+struct MediaPrompt {
+    missing: usize,
+}
+
+#[derive(Clone)]
+struct MediaDatasetState {
+    id: String,
+    root: PathBuf,
+    mappings: std::collections::BTreeMap<(u64, MediaKind), String>,
+}
+
+struct MediaReconnectCommand {
+    before: Vec<MediaDatasetState>,
+    after: Vec<MediaDatasetState>,
 }
 
 // Immutable host versions stay pinned for the duration of the background write.
@@ -401,23 +501,73 @@ struct ProjectState {
 struct FrozenScene {
     scene: Scene,
     assets: Vec<Arc<pensieve_gpu::HostPoints>>,
+    document_snapshot: Option<Document>,
+    source_path: Option<PathBuf>,
 }
 
 impl FrozenScene {
-    fn document(&self, project: &Project) -> Result<Document, ProjectError> {
+    fn document(&self) -> Result<Document, ProjectError> {
+        if let Some(document) = &self.document_snapshot {
+            return Ok(document.clone());
+        }
         let points = self
             .assets
             .iter()
             .map(|host| {
-                project
-                    .gaussian_asset(host.points().version())
-                    .map(|asset| Arc::new(asset.points))
+                host.points()
+                    .snapshot_at(host.points().version())
+                    .map_err(|_| ProjectError::Invalid("Gaussian asset history missing"))
+                    .and_then(|snapshot| {
+                        pensieve_scene::AssetPoints::restore(snapshot)
+                            .map(Arc::new)
+                            .map_err(|_| ProjectError::Invalid("Gaussian asset snapshot invalid"))
+                    })
             })
             .collect::<Result<Vec<_>, _>>()?;
         Document::new(self.scene.clone(), points).map_err(ProjectError::Invalid)
     }
 
-    fn create(&self, path: &Path, original: Option<&Project>) -> Result<Project, ProjectError> {
+    fn write_missing_assets(&self, project: &mut Project) -> Result<(), ProjectError> {
+        let mut versions = project.gaussian_versions()?;
+        for host in &self.assets {
+            let version = host.points().version();
+            if versions.contains(&version) {
+                continue;
+            }
+            let parent_version = versions
+                .iter()
+                .copied()
+                .filter(|candidate| {
+                    candidate.asset == version.asset && candidate.data < version.data
+                })
+                .max_by_key(|candidate| candidate.data);
+            project.save_gaussian_asset(
+                host.points(),
+                pensieve_project::AssetLineage {
+                    parent_version,
+                    sources: Vec::new(),
+                },
+                65_536,
+            )?;
+            versions.push(version);
+        }
+        Ok(())
+    }
+
+    fn create(
+        &self,
+        path: &Path,
+        original: Option<&Project>,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Project, ProjectError> {
+        let check_cancel = || {
+            cancel
+                .load(Ordering::Acquire)
+                .then_some(ProjectError::Invalid("save cancelled"))
+        };
+        if let Some(error) = check_cancel() {
+            return Err(error);
+        }
         let id = format!(
             "studio-{}-{}",
             std::process::id(),
@@ -430,47 +580,579 @@ impl FrozenScene {
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or(ProjectError::Invalid("name"))?;
-        Project::create_populated(path, &id, name, |p| {
-            if let Some(source) = original {
-                // Never silently drop training data or reconstruct lineage from guessed IDs.
-                if !source.dataset_ids()?.is_empty() || !source.run_ids()?.is_empty() {
-                    return Err(ProjectError::Invalid("project tools required"));
-                }
-                for version in source.gaussian_versions()? {
-                    let asset = source.gaussian_asset(version)?;
-                    p.save_gaussian_asset(
-                        &asset.points,
-                        asset.index.lineage,
-                        asset.index.chunk_size,
-                    )?;
-                }
-                if let Some(ws) = source.load_scene()? {
-                    p.save_scene(&ws.document, &ws.workflow)?;
-                }
-            } else {
-                for host in &self.assets {
-                    p.save_gaussian_asset(host.points(), Default::default(), 65536)?;
-                }
-                p.save_scene(&self.document(p)?, &Workflow::default())?;
+        let parent = path
+            .parent()
+            .ok_or(ProjectError::Invalid("save-as parent"))?;
+        let temporary = parent.join(format!(
+            ".pensieve-save-as-{}-{}.pensieve",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let created = match self.create_copy(&temporary, name, original, cancel, &id) {
+            Ok(project) => project,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&temporary);
+                return Err(error);
             }
-            Ok(())
-        })
+        };
+        drop(created);
+        if let Some(error) = check_cancel() {
+            let _ = std::fs::remove_dir_all(&temporary);
+            return Err(error);
+        }
+        if path.exists() {
+            Project::replace_staged(&temporary, path)?;
+        } else if let Err(error) = std::fs::rename(&temporary, path) {
+            let _ = std::fs::remove_dir_all(&temporary);
+            return Err(error.into());
+        }
+        std::fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(ProjectError::PublishedSyncFailed)?;
+        Project::open(path)
     }
 
-    fn publish(&self, project: Project, external: bool) -> Result<(), ProjectError> {
-        let (doc, workflow) = if external && let Some(ws) = project.load_scene()? {
-            (ws.document, ws.workflow)
+    fn create_copy(
+        &self,
+        path: &Path,
+        name: &str,
+        original: Option<&Project>,
+        cancel: &Arc<AtomicBool>,
+        id: &str,
+    ) -> Result<Project, ProjectError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ProjectError::Invalid("save cancelled"));
+        }
+        let mut project =
+            if let (Some(_source), Some(source_path)) = (original, self.source_path.as_deref()) {
+                let mut copy = Project::restore(source_path, path)?;
+                // Restore retains the source identity and name.  Save As owns a
+                // fresh project identity while preserving all datasets, runs,
+                // history and assets copied from the source tree.
+                copy.rename(name)?;
+                copy
+            } else {
+                Project::create(path, id, name)?
+            };
+        if cancel.load(Ordering::Acquire) {
+            return Err(ProjectError::Invalid("save cancelled"));
+        }
+        if original.is_some() {
+            self.write_missing_assets(&mut project)?;
+            let workflow = original
+                .and_then(|source| source.load_scene().ok().flatten())
+                .map_or_else(Workflow::default, |workspace| workspace.workflow);
+            if cancel.load(Ordering::Acquire) {
+                return Err(ProjectError::Invalid("save cancelled"));
+            }
+            project.save_scene(&self.document()?, &workflow)?;
         } else {
-            (self.document(&project)?, Workflow::default())
+            self.write_missing_assets(&mut project)?;
+            project.save_scene(&self.document()?, &Workflow::default())?;
+        }
+        Ok(project)
+    }
+
+    fn publish(
+        &self,
+        project: Project,
+        external: bool,
+        save_source: SaveSource,
+        cancel: Arc<AtomicBool>,
+        monitor: SaveMonitor<SaveProgress>,
+        mut report: impl FnMut(SaveProgress) -> bool + Send + 'static,
+    ) -> Result<i64, ProjectError> {
+        let existing_versions = project.gaussian_versions()?;
+        let workflow = if external {
+            project
+                .load_scene()?
+                .map_or_else(Workflow::default, |workspace| workspace.workflow)
+        } else {
+            Workflow::default()
         };
+        let doc = self.document()?;
         let mut writer = project.into_save_session(doc, workflow)?;
-        writer.start(4096, |_| true)?;
+        for host in &self.assets {
+            let version = host.points().version();
+            if existing_versions.contains(&version) {
+                continue;
+            }
+            let points = pensieve_scene::AssetPoints::restore(
+                host.points()
+                    .snapshot_at(version)
+                    .map_err(|_| ProjectError::Invalid("Gaussian asset history missing"))?,
+            )
+            .map_err(|_| ProjectError::Invalid("Gaussian asset snapshot invalid"))?;
+            let parent_version = existing_versions
+                .iter()
+                .copied()
+                .filter(|candidate| {
+                    candidate.asset == version.asset && candidate.data < version.data
+                })
+                .max_by_key(|candidate| candidate.data);
+            writer.queue_asset(
+                Arc::new(points),
+                pensieve_project::AssetLineage {
+                    parent_version,
+                    sources: Vec::new(),
+                },
+                65_536,
+            )?;
+        }
+        let initial = SaveProgress {
+            phase: SavePhase::Staging,
+            completed_units: 0,
+            total_units: 0,
+        };
+        if !report(initial) {
+            writer.cancel();
+            return Err(ProjectError::Invalid("save cancelled"));
+        }
+        let worker_cancel = cancel.clone();
+        if let Err(error) = writer.start(32, move |progress| {
+            let completed_units = progress.completed_units;
+            let reported = report(SaveProgress {
+                phase: SavePhase::Staging,
+                completed_units,
+                total_units: 0,
+            });
+            reported && !worker_cancel.load(Ordering::Acquire)
+        }) {
+            writer.cancel();
+            return Err(error);
+        }
+        if cancel.load(Ordering::Acquire) {
+            writer.cancel();
+            return Err(ProjectError::Invalid("save cancelled"));
+        }
+        while !writer.is_finished() {
+            if cancel.load(Ordering::Acquire) {
+                writer.cancel();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if cancel.load(Ordering::Acquire) {
+            writer.cancel();
+        }
         let receipt = writer.finish()?;
-        writer.publish(&receipt)
+        if cancel.load(Ordering::Acquire) {
+            return Err(ProjectError::Invalid("save cancelled"));
+        }
+        let generation = receipt.progress.generation;
+        monitor.report(SaveProgress {
+            phase: SavePhase::Committing,
+            completed_units: 1,
+            total_units: 1,
+        });
+        writer.publish_stamped(
+            &receipt,
+            Some(Stamp {
+                source: save_source,
+                unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+            }),
+            |_, _| Ok(()),
+        )?;
+        monitor.report(SaveProgress {
+            phase: SavePhase::Published,
+            completed_units: 1,
+            total_units: 1,
+        });
+        Ok(generation)
     }
 }
 
 impl Studio {
+    #[allow(clippy::type_complexity)]
+    fn scene_graph(
+        scene: &Scene,
+        asset_names: &std::collections::BTreeMap<AssetId, String>,
+    ) -> Result<
+        (
+            SceneProject,
+            Option<pensieve_application::viewer::SceneNodeId>,
+            Option<pensieve_application::viewer::SceneNodeId>,
+            std::collections::BTreeSet<pensieve_application::viewer::SceneNodeId>,
+            std::collections::BTreeMap<pensieve_application::viewer::SceneNodeId, String>,
+            std::collections::BTreeMap<pensieve_application::viewer::SceneNodeId, LocalTransform>,
+            u64,
+        ),
+        ProjectError,
+    > {
+        let mut graph = SceneProject::new(SceneId(scene.id));
+        let mut hidden = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeMap::new();
+        let mut transforms = std::collections::BTreeMap::new();
+        let mut next_node = 3;
+        for (&asset, name) in asset_names {
+            graph
+                .add_asset(asset, name.clone())
+                .map_err(|_| ProjectError::Invalid("duplicate persisted asset"))?;
+        }
+        for node in &scene.nodes {
+            let id = pensieve_application::viewer::SceneNodeId(node.id);
+            next_node = next_node.max(node.id.saturating_add(1));
+            let parent = node.parent.map(pensieve_application::viewer::SceneNodeId);
+            let kind = match &node.kind {
+                Kind::Group => SceneNodeKind::Group,
+                Kind::Instance(instance) => {
+                    if !asset_names.contains_key(&instance.version.asset) {
+                        return Err(ProjectError::Invalid(
+                            "scene references missing Gaussian asset",
+                        ));
+                    }
+                    SceneNodeKind::Instance(instance.version.asset)
+                }
+                Kind::Camera(_) | Kind::CropVolume => {
+                    return Err(ProjectError::Invalid("unsupported persisted scene node"));
+                }
+            };
+            graph
+                .add_node(
+                    id,
+                    SceneNode {
+                        name: node.name.clone(),
+                        parent,
+                        kind,
+                    },
+                )
+                .map_err(|_| ProjectError::Invalid("invalid persisted scene graph"))?;
+            names.insert(id, node.name.clone());
+            let local = LocalTransform::from_trs(
+                node.local.translation,
+                node.local.rotation_xyzw,
+                node.local.scale,
+            )
+            .ok_or(ProjectError::Invalid("invalid persisted node transform"))?;
+            if kind == SceneNodeKind::Group {
+                transforms.insert(id, local);
+                if !node.visible {
+                    hidden.insert(id);
+                }
+            } else if let Kind::Instance(instance) = &node.kind {
+                graph
+                    .set_instance(
+                        id,
+                        InstanceState {
+                            local,
+                            visible: node.visible,
+                            tint: instance.tint,
+                            opacity: instance.opacity,
+                        },
+                    )
+                    .map_err(|_| ProjectError::Invalid("invalid persisted instance"))?;
+            }
+        }
+        Ok((
+            graph,
+            scene
+                .selected
+                .map(pensieve_application::viewer::SceneNodeId),
+            scene.preview.map(pensieve_application::viewer::SceneNodeId),
+            hidden,
+            names,
+            transforms,
+            next_node,
+        ))
+    }
+
+    fn upload_persisted_snapshot(
+        &self,
+        version: pensieve_application::viewer::PointVersion,
+        snapshot: pensieve_scene::PointSnapshot,
+    ) -> Result<(), ProjectError> {
+        let points = snapshot.parameters();
+        if points.is_empty() {
+            return Err(ProjectError::Invalid("empty Gaussian asset"));
+        }
+        let batch = points.len().min(65_536);
+        let mut upload = self
+            .assets
+            .begin(version.asset, points.len(), points.sh_count(), batch)
+            .map_err(|_| ProjectError::Invalid("GPU asset admission failed"))?;
+        for start in (0..points.len()).step_by(batch) {
+            let end = (start + batch).min(points.len());
+            let rows = points
+                .gather(&(start..end).collect::<Vec<_>>())
+                .map_err(|_| ProjectError::Invalid("Gaussian asset copy failed"))?;
+            upload
+                .write(&rows, || {})
+                .map_err(|_| ProjectError::Invalid("GPU asset upload failed"))?;
+        }
+        upload
+            .finish_snapshot(snapshot)
+            .map_err(|_| ProjectError::Invalid("Gaussian asset snapshot invalid"))?
+            .publish()
+            .map_err(|_| ProjectError::Invalid("GPU asset publication failed"))?;
+        Ok(())
+    }
+
+    fn preflight_persisted_assets(
+        &self,
+        assets: &[GaussianAsset],
+    ) -> Result<Vec<pensieve_scene::PointSnapshot>, ProjectError> {
+        let mut snapshots = Vec::with_capacity(assets.len());
+        let mut reservations = Vec::with_capacity(assets.len());
+        for asset in assets {
+            let snapshot = asset
+                .points
+                .snapshot_at(asset.index.version)
+                .map_err(|_| ProjectError::Invalid("Gaussian asset history missing"))?;
+            let parameters = snapshot.parameters();
+            if parameters.is_empty() {
+                return Err(ProjectError::Invalid("empty Gaussian asset"));
+            }
+            let count = parameters.len() as u64;
+            let stride = (11 + 3 * parameters.sh_count()) as u64 * 4;
+            let size = count
+                .checked_mul(stride)
+                .ok_or(ProjectError::Invalid("Gaussian asset size overflow"))?;
+            let staging = u64::from(parameters.len().min(32) as u32) * stride;
+            let host_bytes = size
+                .checked_add(64 * count)
+                .and_then(|bytes| bytes.checked_add(8 * count.div_ceil(32)))
+                .ok_or(ProjectError::Invalid("Gaussian asset budget overflow"))?;
+            let host = self
+                .assets
+                .cpu_ledger()
+                .reserve_kind(AllocationKind::Parameters, host_bytes)
+                .map_err(|_| ProjectError::Invalid("GPU asset budget preflight failed"))?;
+            let device = Gpu::global_ledger()
+                .ok_or(ProjectError::Invalid("GPU ledger unavailable"))?
+                .reserve_model_kind(
+                    AllocationKind::Parameters,
+                    size.checked_add(staging)
+                        .ok_or(ProjectError::Invalid("GPU asset budget overflow"))?,
+                    count,
+                )
+                .map_err(|_| ProjectError::Invalid("GPU asset budget preflight failed"))?;
+            reservations.push((host, device));
+            snapshots.push(snapshot);
+        }
+        drop(reservations);
+        Ok(snapshots)
+    }
+
+    fn restore_scene_backup(
+        &mut self,
+        state: pensieve_application::viewer::SceneState,
+        old_assets: Vec<(PersistedAsset, pensieve_scene::PointSnapshot)>,
+    ) -> Result<(), ProjectError> {
+        let old_records = old_assets
+            .iter()
+            .map(|(record, _)| record.clone())
+            .collect::<Vec<_>>();
+        for (record, snapshot) in old_assets {
+            self.upload_persisted_snapshot(record.version, snapshot)?;
+        }
+        self.viewer
+            .mount_persisted(
+                state.project,
+                old_records,
+                state.selected,
+                state.preview,
+                state.hidden_groups,
+                state.names,
+                state.node_transforms,
+                state.next_node,
+            )
+            .map_err(|_| ProjectError::Changed)
+    }
+
+    fn mount_workspace(
+        &mut self,
+        mounted: &Mounted,
+    ) -> Result<Option<StudioDocument>, ProjectError> {
+        let Some(workspace) = mounted.workspace.as_ref() else {
+            return Ok(None);
+        };
+        let project = mounted
+            .lease
+            .as_ref()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        let scene = workspace.document.live().scene().clone();
+        let versions = scene.versions().collect::<std::collections::BTreeSet<_>>();
+        let mut records = Vec::new();
+        let mut names = std::collections::BTreeMap::new();
+        let mut disk_assets = Vec::new();
+        // Node names are the persisted Studio asset labels.  Seed them before
+        // adding fallback catalog names so opening a project cannot rename an
+        // asset to an implementation-derived `asset-*` label.
+        for node in &scene.nodes {
+            if let Some(instance) = node.instance() {
+                names
+                    .entry(instance.version.asset)
+                    .or_insert_with(|| node.name.clone());
+            }
+        }
+        for version in versions {
+            let asset = project.gaussian_asset(version)?;
+            names
+                .entry(version.asset)
+                .or_insert_with(|| format!("asset-{}", version.asset.0));
+            records.push(PersistedAsset {
+                version,
+                parent: asset.index.lineage.parent_version,
+                sources: asset
+                    .index
+                    .lineage
+                    .sources
+                    .iter()
+                    .map(|source| source.version)
+                    .collect(),
+            });
+            disk_assets.push(asset);
+        }
+        let (graph, selected, preview, hidden, node_names, transforms, next_node) =
+            Self::scene_graph(&scene, &names)?;
+
+        let backup = self.viewer.scene_state().map(|state| {
+            // Metadata-only versions remain in the asset library after their
+            // last scene reference is released. They have no GPU payload to
+            // preserve, so the rollback snapshot must follow the live scene
+            // references instead of iterating every catalog card.
+            let assets = state
+                .project
+                .referenced_assets()
+                .map(|asset| {
+                    let record = self
+                        .viewer
+                        .versions()
+                        .get(&asset)
+                        .ok_or(ProjectError::Invalid("current GPU asset missing"))?;
+                    let snapshot = self
+                        .viewer
+                        .resolve(record.version)
+                        .map_err(|_| ProjectError::Invalid("current GPU asset missing"))?
+                        .points()
+                        .snapshot_at(record.version)
+                        .map_err(|_| ProjectError::Invalid("current GPU history missing"))?;
+                    Ok((
+                        PersistedAsset {
+                            version: record.version,
+                            parent: record.parent_version,
+                            sources: self.viewer.asset_lineage(record.version).map_err(|_| {
+                                ProjectError::Invalid("current asset lineage missing")
+                            })?,
+                        },
+                        snapshot,
+                    ))
+                })
+                .collect::<Result<Vec<_>, ProjectError>>();
+            assets.map(|assets| (state, assets))
+        });
+        let mut backup = match backup {
+            Some(Ok(backup)) => Some(backup),
+            Some(Err(error)) => return Err(error),
+            None => None,
+        };
+        let snapshots = self.preflight_persisted_assets(&disk_assets)?;
+        let mut preflight_document = workspace.document.clone();
+        let instance_ids = preflight_document
+            .live()
+            .scene()
+            .nodes
+            .iter()
+            .filter_map(|node| node.instance().map(|_| node.id))
+            .collect::<Vec<_>>();
+        preflight_document
+            .evaluate_instances(instance_ids)
+            .map_err(|_| ProjectError::Invalid("scene evaluation failed"))?;
+        let current_project_id = self
+            .document
+            .mounted
+            .as_ref()
+            .map(|mounted| mounted.metadata.project_id.as_str());
+        let can_reuse = current_project_id == Some(mounted.metadata.project_id.as_str())
+            && self.viewer.project().is_some()
+            && disk_assets.iter().all(|asset| {
+                self.viewer
+                    .gpu()
+                    .asset_store()
+                    .get(asset.index.version.asset)
+                    .is_some_and(|current| current.points().version() == asset.index.version)
+            });
+        if !can_reuse && self.viewer.project().is_some() {
+            self.viewer
+                .close_scene()
+                .map_err(|_| ProjectError::Changed)?;
+            self.viewer.collect_released_assets();
+        }
+        let mut uploaded = Vec::new();
+        for (asset, snapshot) in disk_assets.iter().zip(snapshots) {
+            if can_reuse
+                && self
+                    .viewer
+                    .gpu()
+                    .asset_store()
+                    .get(asset.index.version.asset)
+                    .is_some_and(|current| current.points().version() == asset.index.version)
+            {
+                continue;
+            }
+            if let Err(error) = self.upload_persisted_snapshot(asset.index.version, snapshot) {
+                for id in uploaded {
+                    let _ = self.viewer.gpu().release_asset(id);
+                }
+                self.viewer.collect_released_assets();
+                if let Some((state, old_assets)) = backup.take() {
+                    let _ = self.viewer.close_scene();
+                    self.viewer.collect_released_assets();
+                    self.restore_scene_backup(state, old_assets)?;
+                }
+                return Err(error);
+            }
+            uploaded.push(asset.index.version.asset);
+        }
+        if self
+            .viewer
+            .mount_persisted(
+                graph, records, selected, preview, hidden, node_names, transforms, next_node,
+            )
+            .is_err()
+        {
+            for id in uploaded {
+                let _ = self.viewer.gpu().release_asset(id);
+            }
+            self.viewer.collect_released_assets();
+            let still_old = backup.as_ref().is_some_and(|(state, _)| {
+                self.viewer
+                    .scene_state()
+                    .is_some_and(|current| current.project == state.project)
+            });
+            if !still_old && let Some((state, old_assets)) = backup.take() {
+                let _ = self.viewer.close_scene();
+                self.viewer.collect_released_assets();
+                self.restore_scene_backup(state, old_assets)?;
+            }
+            return Err(ProjectError::Invalid("GPU scene assembly failed"));
+        }
+        self.viewer.collect_released_assets();
+        let mut document = workspace.document.clone();
+        let instance_ids = document
+            .live()
+            .scene()
+            .nodes
+            .iter()
+            .filter_map(|node| node.instance().map(|_| node.id))
+            .collect::<Vec<_>>();
+        document
+            .evaluate_instances(instance_ids)
+            .map_err(|_| ProjectError::Invalid("scene evaluation failed"))?;
+        let (history_bytes_cache, history_entry_bytes) =
+            StudioDocument::calculate_history_bytes(&document);
+        Ok(Some(StudioDocument {
+            document,
+            history_bytes_cache,
+            history_entry_bytes,
+        }))
+    }
+
     fn viewer_scene(&self) -> Scene {
         use pensieve_application::viewer::NodeKind;
         let Some(graph) = self.viewer.project() else {
@@ -542,6 +1224,281 @@ impl Studio {
         } else {
             ProjectStatus::Dirty
         }
+    }
+
+    fn maybe_autosave(&mut self, ctx: &egui::Context) {
+        if self.document.saving.is_some()
+            || !self.has_document()
+            || self.scene_read_only()
+            || self
+                .document
+                .mounted
+                .as_ref()
+                .is_none_or(|mounted| mounted.reader || mounted.lease.is_none())
+        {
+            return;
+        }
+        let scene = self.viewer_scene();
+        if self.document.autosave_scene.as_ref() == Some(&scene) {
+            return;
+        }
+        let elapsed = self
+            .document
+            .autosave_last
+            .map_or(Duration::from_secs(30), |last| last.elapsed());
+        if elapsed < Duration::from_secs(30) {
+            ctx.request_repaint_after(Duration::from_secs(30).saturating_sub(elapsed));
+            return;
+        }
+        if self.begin_save(None, false, SaveSource::Auto) {
+            self.document.autosave_last = Some(Instant::now());
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    fn recovery_label(&self, source: Option<SaveSource>) -> &'static str {
+        match source {
+            Some(SaveSource::Auto) => self.tr("project.recovery_autosave_label"),
+            Some(SaveSource::Close) => self.tr("project.recovery_close_label"),
+            Some(SaveSource::Manual) => self.tr("project.recovery_manual_label"),
+            None => self.tr("project.recovery_legacy_label"),
+        }
+    }
+
+    fn recover_generation(&mut self, generation: i64, ctx: &egui::Context) {
+        let Some(prompt) = self.recovery_prompt.take() else {
+            return;
+        };
+        if prompt.read_only {
+            return;
+        }
+        let path = prompt.path;
+        let result = Recovery::<Project>::check(&path)
+            .and_then(|recovery| recovery.recover(generation).map(|_| ()))
+            .map_err(|_| ProjectError::Invalid("recovery failed"));
+        if result.is_err() {
+            self.shell.warning = Some("project.recovery_failed");
+            return;
+        }
+        self.recovery_bypass = Some(path.clone());
+        self.mount_document(path);
+        ctx.request_repaint();
+    }
+
+    fn project_recovery_card(&mut self, ctx: &egui::Context) -> bool {
+        let Some(prompt) = self.recovery_prompt.as_ref() else {
+            return false;
+        };
+        let mut action = None;
+        let read_only = prompt.read_only;
+        let candidates = prompt.candidates.clone();
+        egui::Modal::new(egui::Id::new("studio.project.recovery")).show(ctx, |ui| {
+            ui.heading(self.tr("project.recovery_title"));
+            ui.label(if read_only {
+                self.tr("project.recovery_read_only")
+            } else if candidates.iter().any(|candidate| candidate.current) {
+                self.tr("project.recovery_autosave")
+            } else {
+                self.tr("project.recovery_current_missing")
+            });
+            if !read_only {
+                ui.label(self.tr("project.recovery_previous_hint"));
+            }
+            for candidate in &candidates {
+                let label = pensieve_ui::i18n::format(
+                    "project.recovery_candidate",
+                    self.preferences.language,
+                    &[
+                        ("generation", &candidate.generation.to_string()),
+                        ("source", self.recovery_label(candidate.source)),
+                        ("state", self.tr("project.recovery_verified")),
+                    ],
+                )
+                .unwrap();
+                let enabled = !read_only;
+                let response = ui.add_enabled(enabled, egui::Button::new(label));
+                if !enabled {
+                    response.on_disabled_hover_text(self.tr("project.recovery_read_only"));
+                } else if response.clicked() {
+                    action = Some(candidate.generation);
+                }
+            }
+            let cancel = ui.button(self.tr("project.recovery_cancel"));
+            if cancel.clicked() || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                action = Some(i64::MIN);
+            }
+        });
+        if let Some(generation) = action {
+            if generation != i64::MIN {
+                self.recover_generation(generation, ctx);
+            } else {
+                self.recovery_prompt = None;
+                ctx.request_repaint();
+            }
+        }
+        true
+    }
+
+    fn busy_clone_destination(path: &Path) -> PathBuf {
+        let stem = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("project");
+        for index in 0..1000 {
+            let suffix = if index == 0 {
+                "-clone".to_owned()
+            } else {
+                format!("-clone-{index}")
+            };
+            let candidate = path.with_file_name(format!("{stem}{suffix}.pensieve"));
+            if !candidate.exists() {
+                return candidate;
+            }
+        }
+        path.with_file_name(format!("{stem}-clone.pensieve"))
+    }
+
+    fn busy_project_card(&mut self, ctx: &egui::Context) -> bool {
+        let Some(prompt) = self.busy_prompt.as_ref() else {
+            return false;
+        };
+        let path = prompt.path.clone();
+        let mut action = None;
+        egui::Modal::new(egui::Id::new("studio.project.busy")).show(ctx, |ui| {
+            ui.heading(self.tr("project.busy_title"));
+            ui.label(self.tr("project.busy_body"));
+            let read_only = ui.button(self.tr("project.busy_readonly"));
+            if read_only.clicked() {
+                action = Some(0);
+            }
+            let clone = ui.button(self.tr("project.busy_clone"));
+            if clone.clicked() {
+                action = Some(1);
+            }
+            let cancel = ui.button(self.tr("project.busy_cancel"));
+            if cancel.clicked() || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                action = Some(2);
+            }
+        });
+        match action {
+            Some(0) => {
+                self.busy_prompt = None;
+                match Mounted::open_read_only(path) {
+                    Ok(mounted) => self.finish_mount(mounted),
+                    Err(_) => self.shell.warning = Some("project.open_failed"),
+                }
+                ctx.request_repaint();
+            }
+            Some(1) => {
+                self.busy_prompt = None;
+                let destination = Self::busy_clone_destination(&path);
+                match Project::restore(&path, &destination) {
+                    Ok(project) => {
+                        drop(project);
+                        self.recovery_bypass = Some(destination.clone());
+                        self.mount_document(destination);
+                    }
+                    Err(_) => self.shell.warning = Some("project.clone_failed"),
+                }
+                ctx.request_repaint();
+            }
+            Some(2) => {
+                self.busy_prompt = None;
+                ctx.request_repaint();
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn begin_media_picker(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        use pensieve_studio::dialogs::Native;
+        let mut native = Native {
+            frame,
+            context: ctx,
+            filter: None,
+        };
+        self.media_picker = true;
+        self.dialog_active = true;
+        #[cfg(test)]
+        if let Some((outcome, seen)) = self.test_picker.as_mut() {
+            struct Picker(pensieve_studio::dialogs::Outcome);
+            impl pensieve_studio::dialogs::DialogPort for Picker {
+                fn start(
+                    &mut self,
+                    operation: pensieve_studio::dialogs::Operation,
+                    completion: pensieve_studio::dialogs::Completion,
+                ) {
+                    assert_eq!(operation, pensieve_studio::dialogs::Operation::PickFolder);
+                    completion.deliver(self.0.clone());
+                }
+            }
+            seen.clear();
+            let mut picker = Picker(outcome.clone());
+            self.media_request = self.dialogs.pick_folder(&mut picker);
+            return;
+        }
+        self.media_request = self.dialogs.pick_folder(&mut native);
+        if self.media_request.is_none() {
+            self.media_picker = false;
+            self.dialog_active = false;
+        }
+    }
+
+    fn media_reconnect_card(&mut self, frame: &eframe::Frame, ctx: &egui::Context) -> bool {
+        let Some(prompt) = self.media_prompt.as_ref() else {
+            return false;
+        };
+        let missing = prompt.missing.to_string();
+        let mut pick = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::new("studio.project.media-reconnect")).show(ctx, |ui| {
+            ui.heading(self.tr("project.media_reconnect_title"));
+            ui.label(
+                pensieve_ui::i18n::format(
+                    "project.media_reconnect_body",
+                    self.preferences.language,
+                    &[("count", &missing)],
+                )
+                .unwrap(),
+            );
+            let pick_response = ui.add_enabled(
+                !self.media_picker,
+                egui::Button::new(self.tr("project.media_reconnect_pick")),
+            );
+            if !pick_response.enabled() {
+                pick_response.on_disabled_hover_text(self.tr("project.media_reconnect_pending"));
+            } else if pick_response.clicked() {
+                pick = true;
+            }
+            if self.shell.warning == Some("project.media_reconnect_failed") {
+                ui.colored_label(
+                    egui::Color32::from_rgb(248, 113, 113),
+                    self.tr("project.media_reconnect_failed"),
+                );
+            }
+            if ui
+                .button(self.tr("project.media_reconnect_cancel"))
+                .clicked()
+                || ctx.input(|input| input.key_pressed(egui::Key::Escape))
+            {
+                cancel = true;
+            }
+        });
+        if pick && !self.media_picker {
+            self.begin_media_picker(frame, ctx);
+        }
+        if cancel {
+            if let Some(request) = self.media_request.take() {
+                let _ = self.dialogs.cancel(&request);
+            }
+            self.media_prompt = None;
+            self.media_picker = false;
+            self.dialog_active = false;
+            self.shell.warning = None;
+            ctx.request_repaint();
+        }
+        true
     }
 
     pub(crate) fn exit_dirty(&self) -> bool {
@@ -637,13 +1594,34 @@ impl Studio {
         self.shell.busy = false;
     }
 
-    fn begin_save(&mut self, destination: Option<PathBuf>, for_exit: bool) -> bool {
+    fn begin_save(
+        &mut self,
+        destination: Option<PathBuf>,
+        for_exit: bool,
+        save_source: SaveSource,
+    ) -> bool {
+        let destination = destination.map(|path| std::path::absolute(&path).unwrap_or(path));
+        let destination = destination.filter(|path| {
+            self.document
+                .mounted
+                .as_ref()
+                .is_none_or(|mounted| mounted.path != *path)
+        });
         let external = self.document.mounted.as_ref().is_some_and(|m| m.external);
         if self.document.saving.is_some()
             || !self.has_document()
             || self.shell.busy
             || (destination.is_none() && self.scene_read_only())
+            || (destination.is_none()
+                && self
+                    .document
+                    .mounted
+                    .as_ref()
+                    .is_none_or(|mounted| mounted.lease.is_none()))
         {
+            if self.document.saving.is_some() {
+                self.document.failure = Some("project.save_busy");
+            }
             if for_exit {
                 self.document.failure = Some("project.save_failed");
                 self.save_in_flight = false;
@@ -652,6 +1630,40 @@ impl Studio {
             return false;
         }
         let scene = self.viewer_scene();
+        if let Some(editor) = self.editor_document.as_mut() {
+            let points = scene
+                .versions()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|version| {
+                    self.viewer
+                        .resolve(version)
+                        .map_err(|error| error.to_string())
+                        .and_then(|host| {
+                            host.points()
+                                .snapshot_at(version)
+                                .map_err(|error| format!("{error:?}"))
+                        })
+                        .and_then(|snapshot| {
+                            pensieve_scene::AssetPoints::restore(snapshot)
+                                .map(Arc::new)
+                                .map_err(|error| format!("{error:?}"))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>();
+            match points.and_then(|points| editor.sync_viewer(scene.clone(), points)) {
+                Ok(_) => {}
+                Err(error) => {
+                    self.document.failure = Some("project.save_failed");
+                    if for_exit {
+                        self.save_in_flight = false;
+                        self.exit_guard.set_error("project.save_failed");
+                    }
+                    self.notice = Some(error);
+                    return false;
+                }
+            }
+        }
         let assets = scene
             .versions()
             .collect::<std::collections::BTreeSet<_>>()
@@ -666,7 +1678,22 @@ impl Studio {
             }
             return false;
         };
-        let frozen = FrozenScene { scene, assets };
+        let document_snapshot = self
+            .editor_document
+            .as_ref()
+            .filter(|document| document.document.live().scene() == &scene)
+            .map(|document| document.document.clone());
+        let source_path = self
+            .document
+            .mounted
+            .as_ref()
+            .map(|mounted| mounted.path.clone());
+        let frozen = FrozenScene {
+            scene,
+            assets,
+            document_snapshot,
+            source_path,
+        };
         let current = self.document.mounted.as_mut();
         let Some(path) = destination
             .as_ref()
@@ -683,7 +1710,7 @@ impl Studio {
         // Clone the pinned input, never reopen a mutable pathname for Save As.
         let source = current
             .as_ref()
-            .filter(|m| m.external && destination.is_some())
+            .filter(|_| destination.is_some())
             .and_then(|m| m.lease.clone());
         let lease = if destination.is_none() {
             current.and_then(|m| m.lease.take())
@@ -692,38 +1719,86 @@ impl Studio {
         };
         self.document.failure = None;
         self.document.announced = false;
+        self.document.save_serial = self.document.save_serial.saturating_add(1);
+        let save_serial = self.document.save_serial;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.document.save_cancel = Some(cancel.clone());
+        let (monitor, progress) = SaveMonitor::channel();
+        self.document.save_monitor = Some(monitor.clone());
+        self.document.save_progress = None;
+        self.document.save_source = Some(save_source);
         self.save_in_flight = for_exit;
         self.document.saving = Some(std::thread::spawn(move || {
-            let project = if destination.is_some() {
+            let mut progress = progress;
+            let (project, generation) = if destination.is_some() {
                 if external && source.is_none() {
                     return Err(ProjectError::Changed);
                 }
-                frozen.create(&path, source.as_deref())?
+                if !progress(SaveProgress {
+                    phase: SavePhase::Staging,
+                    completed_units: 0,
+                    total_units: 1,
+                }) {
+                    return Err(ProjectError::Invalid("save cancelled"));
+                }
+                let project = frozen.create(&path, source.as_deref(), &cancel)?;
+                if !progress(SaveProgress {
+                    phase: SavePhase::Committing,
+                    completed_units: 1,
+                    total_units: 1,
+                }) {
+                    return Err(ProjectError::Invalid("save cancelled"));
+                }
+                (project, 0)
             } else {
-                frozen.publish(
+                let generation = frozen.publish(
                     lease
                         .and_then(Arc::into_inner)
                         .ok_or(ProjectError::Changed)?,
                     external,
+                    save_source,
+                    cancel.clone(),
+                    monitor.clone(),
+                    progress,
                 )?;
-                Project::open(&path)?
+                (Project::open(&path)?, generation)
             };
-            Ok((
-                Mounted {
+            Ok(SaveResult {
+                mounted: Mounted {
                     path,
                     metadata: project.metadata().clone(),
                     lease: Some(Arc::new(project)),
                     reader: false,
                     external,
                     catalog: None,
+                    workspace: None,
                 },
-                frozen.scene,
-            ))
+                scene: frozen.scene,
+                generation,
+                serial: save_serial,
+                source: save_source,
+            })
         }));
         true
     }
 
+    fn cancel_save(&mut self) -> bool {
+        let Some(cancel) = &self.document.save_cancel else {
+            return false;
+        };
+        cancel.store(true, Ordering::Release);
+        if let Some(monitor) = &self.document.save_monitor {
+            monitor.cancel();
+        }
+        true
+    }
+
     fn poll_save(&mut self, ctx: &egui::Context) {
+        if let Some(monitor) = &self.document.save_monitor
+            && let Some(progress) = monitor.take_progress()
+        {
+            self.document.save_progress = Some(progress);
+        }
         let Some(job) = &self.document.saving else {
             return;
         };
@@ -735,43 +1810,85 @@ impl Studio {
             return;
         }
         match self.document.saving.take().unwrap().join() {
-            Ok(Ok((mounted, scene))) => {
+            Ok(Ok(result)) => {
                 let save_for_exit = self.save_in_flight;
                 self.save_in_flight = false;
-                self.document.mounted = Some(mounted);
-                self.document.saved = Some(scene);
+                self.document.save_cancel = None;
+                self.document.save_monitor = None;
+                self.document.save_source = None;
+                self.document.failure = None;
+                self.document.save_progress = Some(SaveProgress {
+                    phase: SavePhase::Published,
+                    completed_units: 1,
+                    total_units: 1,
+                });
+                if result.serial == self.document.save_serial {
+                    self.document.mounted = Some(result.mounted);
+                    self.document.committed_generation = Some(result.generation);
+                    self.document.autosave_scene = Some(result.scene.clone());
+                    self.document.autosave_last = Some(Instant::now());
+                }
+                let scene_matches = self.viewer_scene() == result.scene;
+                if result.serial == self.document.save_serial
+                    && scene_matches
+                    && result.source != SaveSource::Auto
+                {
+                    self.document.saved = Some(result.scene.clone());
+                }
                 self.document.untitled = false;
                 self.input.as_mut().unwrap().context.read_only = false;
-                if save_for_exit && let Some(pending) = self.exit_guard.take() {
+                if save_for_exit
+                    && result.serial == self.document.save_serial
+                    && scene_matches
+                    && let Some(pending) = self.exit_guard.take()
+                {
                     self.perform_pending_exit(pending, ctx);
                 }
             }
             error => {
                 let save_for_exit = self.save_in_flight;
                 self.save_in_flight = false;
+                self.document.save_cancel = None;
+                self.document.save_monitor = None;
+                self.document.save_source = None;
+                self.document.save_progress = None;
                 self.recent_relocation = None;
                 if let Some(m) = &mut self.document.mounted
                     && m.lease.is_none()
                 {
                     m.lease = Project::open(&m.path)
                         .ok()
-                        .filter(|p| p.metadata() == &m.metadata)
+                        .filter(|p| p.metadata().project_id == m.metadata.project_id)
                         .map(Arc::new);
                     m.reader = m.lease.is_none();
+                    if let Some(lease) = &m.lease {
+                        m.metadata = lease.metadata().clone();
+                    }
                 }
-                if save_for_exit && self.exit_guard.pending().is_some() {
-                    self.exit_guard.set_error("exit.save_failed");
-                }
-                self.document.failure = Some(
-                    if matches!(
-                        error,
-                        Ok(Err(ProjectError::Invalid("project tools required")))
-                    ) {
+                let failure = match &error {
+                    Ok(Err(ProjectError::Invalid("project tools required"))) => {
                         "project.unsupported"
-                    } else {
-                        "project.save_failed"
-                    },
-                );
+                    }
+                    Ok(Err(ProjectError::Busy)) => "project.save_busy",
+                    Ok(Err(ProjectError::Invalid("save cancelled"))) => "project.save_cancelled",
+                    Ok(Err(ProjectError::Io(error)))
+                        if error.kind() == std::io::ErrorKind::StorageFull =>
+                    {
+                        "project.disk_full"
+                    }
+                    Ok(Err(ProjectError::PublishedSyncFailed(error)))
+                        if error.kind() == std::io::ErrorKind::StorageFull =>
+                    {
+                        "project.disk_full"
+                    }
+                    Ok(Err(ProjectError::Io(_))) => "project.write_failed",
+                    Ok(Err(ProjectError::PublishedSyncFailed(_))) => "project.durability_unknown",
+                    _ => "project.save_failed",
+                };
+                self.document.failure = Some(failure);
+                if save_for_exit && self.exit_guard.pending().is_some() {
+                    self.exit_guard.set_error(failure);
+                }
             }
         }
     }
@@ -846,6 +1963,7 @@ pub(crate) struct Studio {
     leaving: Option<pensieve_ui::exit::PendingExit>,
     pub(crate) export: Option<export::Session>,
     pub(crate) overwrite: Option<PendingExport>,
+    save_as_confirmation: Option<PathBuf>,
     editor: Option<pensieve_studio::editor::Workspace>,
     editor_document: Option<StudioDocument>,
     modifier_preview: Option<ModifierPreview>,
@@ -890,13 +2008,64 @@ pub(crate) struct Studio {
     pub(crate) test_picker: Option<(pensieve_studio::dialogs::Outcome, Vec<String>)>,
     dialog_active: bool,
     dialog_card: Option<pensieve_ui::WelcomeCard>,
+    project_picker: Option<bool>,
     drop_preview: Option<self::intent::DropPreview>,
     fit_after_load: bool,
     welcome_action: Option<pensieve_ui::WelcomeAction>,
     recent_relocation: Option<PathBuf>,
+    migration_candidate: Option<PathBuf>,
     image: egui::TextureId,
     completed: Arc<AtomicUsize>,
     pub(crate) preferences: pensieve_studio::preferences::UiPreferences,
+    recovery_prompt: Option<RecoveryPrompt>,
+    recovery_bypass: Option<PathBuf>,
+    busy_prompt: Option<BusyPrompt>,
+    media_prompt: Option<MediaPrompt>,
+    media_picker: bool,
+    media_request: Option<pensieve_studio::dialogs::Request>,
+    media_undo: Vec<MediaReconnectCommand>,
+    media_redo: Vec<MediaReconnectCommand>,
+    history_timeline: HistoryTimeline,
+    #[cfg(test)]
+    _metal_test_lock: MetalTestLock,
+}
+
+#[cfg(test)]
+struct MetalTestLock {
+    _file: std::fs::File,
+    _process: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl MetalTestLock {
+    fn acquire() -> Self {
+        static PROCESS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let process = PROCESS_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let path = std::env::temp_dir().join("pensieve-studio-metal.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap_or_else(|error| panic!("cannot open Studio Metal test lock: {error}"));
+        file.lock()
+            .unwrap_or_else(|error| panic!("cannot lock Studio Metal test lock: {error}"));
+        Self {
+            _file: file,
+            _process: process,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for MetalTestLock {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
 }
 
 struct StudioDocument {
@@ -955,6 +2124,71 @@ struct ModifierPreview {
     node: pensieve_application::viewer::SceneNodeId,
     modifier: pensieve_scene::modifiers::ModifierId,
     value: pensieve_scene::modifiers::Modifier,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HistoryKind {
+    Scene,
+    Editor,
+    Media,
+}
+
+#[derive(Default)]
+struct HistoryTimeline {
+    undo: Vec<HistoryKind>,
+    redo: Vec<HistoryKind>,
+}
+
+impl HistoryTimeline {
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    fn seed_editor(&mut self, count: usize) {
+        self.undo
+            .extend(std::iter::repeat_n(HistoryKind::Editor, count));
+        self.redo.clear();
+    }
+
+    fn record(&mut self, kind: HistoryKind) {
+        self.undo.push(kind);
+        self.redo.clear();
+    }
+
+    fn next(&self, undo: bool) -> Option<HistoryKind> {
+        if undo {
+            self.undo.last().copied()
+        } else {
+            self.redo.last().copied()
+        }
+    }
+
+    fn complete(&mut self, undo: bool, kind: HistoryKind) -> bool {
+        let (from, to) = if undo {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        if from.last().copied() != Some(kind) {
+            return false;
+        }
+        from.pop();
+        to.push(kind);
+        true
+    }
+
+    fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.undo.is_empty() && self.redo.is_empty()
+    }
 }
 
 impl StudioDocument {
@@ -1052,6 +2286,8 @@ impl Studio {
         owner: Handles,
         renderer: Renderer,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(test)]
+        let metal_test_lock = MetalTestLock::acquire();
         let gpu = Gpu::register(owner.clone())?;
         renderer
             .write()
@@ -1109,6 +2345,7 @@ impl Studio {
             leaving: None,
             export: None,
             overwrite: None,
+            save_as_confirmation: None,
             editor: None,
             editor_document: None,
             modifier_preview: None,
@@ -1150,13 +2387,26 @@ impl Studio {
             test_picker: None,
             dialog_active: false,
             dialog_card: None,
+            project_picker: None,
             drop_preview: None,
             fit_after_load: false,
             welcome_action: None,
             recent_relocation: None,
+            migration_candidate: None,
             image,
             completed: Arc::default(),
             preferences: Default::default(),
+            recovery_prompt: None,
+            recovery_bypass: None,
+            busy_prompt: None,
+            media_prompt: None,
+            media_picker: false,
+            media_request: None,
+            media_undo: Vec::new(),
+            media_redo: Vec::new(),
+            history_timeline: HistoryTimeline::default(),
+            #[cfg(test)]
+            _metal_test_lock: metal_test_lock,
             document: Default::default(),
             preference_file: None,
             fonts: Default::default(),
@@ -1179,7 +2429,16 @@ impl Studio {
         self.editor = Some(Default::default());
     }
 
+    pub(super) fn synthetic_training_available() -> bool {
+        pensieve_brush::capabilities().training.is_ok()
+    }
+
     fn open_work_panel(&mut self, panel: WorkPanel) {
+        let panel = if panel == WorkPanel::Training && !Self::synthetic_training_available() {
+            WorkPanel::Photos
+        } else {
+            panel
+        };
         match panel {
             WorkPanel::Photos => {
                 self.photos.get_or_insert_default();
@@ -1192,6 +2451,24 @@ impl Studio {
             }
         }
         self.work_panel = Some(panel);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn open_training_panel_for_test(&mut self) {
+        self.open_work_panel(WorkPanel::Training);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn is_photos_panel_open_for_test(&self) -> bool {
+        self.work_panel == Some(WorkPanel::Photos) && self.photos.is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn is_synthetic_training_open_for_test(&self) -> bool {
+        self.work_panel == Some(WorkPanel::Training) || self.training.is_some()
     }
 
     fn active_work_panel(&self) -> bool {
@@ -1414,6 +2691,7 @@ impl Studio {
         }
         self.evaluated_instances.clear();
         self.refresh_evaluated_instances([node])?;
+        self.note_history_operation(HistoryKind::Scene);
         self.targets.adopt_viewer_selection(&self.viewer);
         self.restore_document_selections();
         Ok(())
@@ -1699,6 +2977,7 @@ impl Studio {
         }
         let replaces_points =
             matches!(action, AssetAction::Replace(..) | AssetAction::Reimport(..));
+        let history_before = self.scene_bridge.cursor();
         let result = match action {
             AssetAction::Instantiate(version) => self
                 .scene_bridge
@@ -1725,6 +3004,9 @@ impl Studio {
                     ));
                 }),
         };
+        if result.is_ok() && self.scene_bridge.cursor() > history_before {
+            self.note_history_operation(HistoryKind::Scene);
+        }
         if let Err(error) = result {
             self.shell.warning = Some(Self::asset_error_key(&error));
         } else if replaces_points {
@@ -1903,6 +3185,7 @@ impl Studio {
             return Err(error.to_string());
         }
         document.refresh_history_bytes();
+        self.note_history_operation(HistoryKind::Editor);
         self.evaluated_instances.clear();
         self.targets.adopt_viewer_selection(&self.viewer);
         self.restore_document_selections();
@@ -2335,6 +3618,377 @@ impl Studio {
     #[allow(dead_code)]
     pub(crate) fn test_prepare_harness(&mut self) {
         self.input = Some(Default::default());
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_open_project(&mut self, path: PathBuf) {
+        self.open_document(path, &egui::Context::default());
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_mount_document(&mut self, path: PathBuf) {
+        self.clear_document();
+        self.mount_document(path);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_begin_project_save(&mut self, path: Option<PathBuf>) -> bool {
+        self.begin_save(path, false, SaveSource::Manual)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_force_autosave_due(&mut self) {
+        self.document.autosave_last = None;
+        self.document.autosave_scene = None;
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_cancel_project_save(&mut self) -> bool {
+        self.cancel_save()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_project_saving(&self) -> bool {
+        self.document.saving.is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_project_failure(&self) -> Option<&'static str> {
+        self.document.failure
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_project_external(&self) -> Option<bool> {
+        self.document
+            .mounted
+            .as_ref()
+            .map(|mounted| mounted.external)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_recovery_prompt_candidates(&self) -> Option<usize> {
+        self.recovery_prompt
+            .as_ref()
+            .map(|prompt| prompt.candidates.len())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_project_status(&self) -> ProjectStatus {
+        self.project_status()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_project_progress(&self) -> Option<(&'static str, usize, usize)> {
+        self.document.save_progress.map(|progress| {
+            let phase = match progress.phase {
+                SavePhase::Staging => "staging",
+                SavePhase::Committing => "committing",
+                SavePhase::Published => "published",
+            };
+            (phase, progress.completed_units, progress.total_units)
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_set_picker(&mut self, outcome: pensieve_studio::dialogs::Outcome) {
+        self.test_picker = Some((outcome, Vec::new()));
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_picker_extensions(&self) -> Option<&[String]> {
+        self.test_picker.as_ref().map(|(_, seen)| seen.as_slice())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_project_ledger(&self) -> [u64; 4] {
+        let host = self.assets.cpu_ledger().snapshot();
+        let gpu = self.viewer.gpu().ledger().snapshot();
+        [host.active, host.reserved, gpu.active, gpu.reserved]
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_history_counts(&self) -> (usize, usize) {
+        (
+            self.history_timeline.undo_len(),
+            self.history_timeline.redo_len(),
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_add_group_history(&mut self) -> bool {
+        match self.scene_bridge.new_group(&mut self.viewer) {
+            Ok(_id) => {
+                self.note_history_operation(HistoryKind::Scene);
+                self.targets.adopt_viewer_selection(&self.viewer);
+                true
+            }
+            Err(error) => {
+                self.scene_error(error);
+                false
+            }
+        }
+    }
+
+    /// Reconnect one mounted project's external media without mutating the
+    /// project until every image and mask has an exact content-hash match.
+    /// The successful mapping is retained as an undoable Studio transaction.
+    pub(crate) fn reconnect_media_root(
+        &mut self,
+        root: &std::path::Path,
+    ) -> Result<usize, ProjectError> {
+        if self.scene_read_only() {
+            return Err(ProjectError::Busy);
+        }
+        let root = root.canonicalize().map_err(ProjectError::from)?;
+        if !root.is_dir() {
+            return Err(ProjectError::Invalid("media root missing"));
+        }
+        fn files(root: &std::path::Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                let path = entry.path();
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    files(&path, out)?;
+                } else if kind.is_file() {
+                    out.push(path);
+                }
+            }
+            Ok(())
+        }
+        let mut candidates = Vec::new();
+        files(&root, &mut candidates).map_err(ProjectError::from)?;
+        let mut by_hash: std::collections::BTreeMap<[u8; 32], Vec<PathBuf>> =
+            std::collections::BTreeMap::new();
+        for candidate in candidates {
+            if let Ok(hash) = Project::media_sha256(&candidate) {
+                by_hash.entry(hash).or_default().push(candidate);
+            }
+        }
+
+        let (count, command) = {
+            let mounted = self
+                .document
+                .mounted
+                .as_mut()
+                .ok_or(ProjectError::Invalid("project lease missing"))?;
+            if mounted.reader {
+                return Err(ProjectError::Busy);
+            }
+            let lease = mounted
+                .lease
+                .as_mut()
+                .ok_or(ProjectError::Invalid("project lease missing"))?;
+            let ids = lease.dataset_ids()?;
+            let mut before = Vec::new();
+            let mut plans = Vec::new();
+            for id in ids {
+                let dataset = lease.dataset(&id)?;
+                let mut old = std::collections::BTreeMap::new();
+                for image in &dataset.index().references {
+                    old.insert(
+                        (image.image_id.0, MediaKind::Image),
+                        image.image.relative.clone(),
+                    );
+                    if let Some(mask) = &image.mask {
+                        old.insert((image.image_id.0, MediaKind::Mask), mask.relative.clone());
+                    }
+                }
+                before.push(MediaDatasetState {
+                    id: id.clone(),
+                    root: dataset.index().root.clone(),
+                    mappings: old,
+                });
+                let mut renamed = std::collections::BTreeMap::new();
+                let mut used = std::collections::BTreeSet::new();
+                for image in &dataset.index().references {
+                    for (kind, file) in [
+                        (MediaKind::Image, Some(&image.image)),
+                        (MediaKind::Mask, image.mask.as_ref()),
+                    ] {
+                        let Some(file) = file else { continue };
+                        let Some(candidates) = by_hash.get(&file.sha256) else {
+                            return Err(ProjectError::Invalid("media hash mismatch"));
+                        };
+                        let Some(candidate) = candidates
+                            .iter()
+                            .find(|candidate| !used.contains(*candidate))
+                        else {
+                            return Err(ProjectError::Invalid("media hash mismatch"));
+                        };
+                        let relative = candidate
+                            .strip_prefix(&root)
+                            .ok()
+                            .and_then(|path| path.to_str())
+                            .filter(|path| !path.is_empty() && !path.contains(['\\', ':']))
+                            .ok_or(ProjectError::Invalid("invalid media path"))?
+                            .replace(std::path::MAIN_SEPARATOR, "/");
+                        used.insert(candidate.clone());
+                        renamed.insert((image.image_id, kind), relative);
+                    }
+                }
+                plans.push((id, renamed));
+            }
+            let mut count = 0;
+            let project = Arc::get_mut(lease).ok_or(ProjectError::Busy)?;
+            let mut after = Vec::new();
+            for (id, renamed) in &plans {
+                count += renamed.len();
+                let mappings = renamed
+                    .iter()
+                    .map(|((image_id, kind), relative)| ((image_id.0, *kind), relative.clone()))
+                    .collect();
+                after.push(MediaDatasetState {
+                    id: id.clone(),
+                    root: root.clone(),
+                    mappings,
+                });
+            }
+            project.reconnect_datasets(
+                plans
+                    .into_iter()
+                    .map(|(id, renamed)| (id, root.clone(), renamed))
+                    .collect(),
+            )?;
+            mounted.workspace = project.load_scene()?;
+            mounted.metadata = project.metadata().clone();
+            (count, MediaReconnectCommand { before, after })
+        };
+        self.media_undo.push(command);
+        self.media_redo.clear();
+        self.note_history_operation(HistoryKind::Media);
+        Ok(count)
+    }
+
+    fn apply_media_mapping(&mut self, states: &[MediaDatasetState]) -> Result<(), ProjectError> {
+        let mounted = self
+            .document
+            .mounted
+            .as_mut()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        if mounted.reader {
+            return Err(ProjectError::Busy);
+        }
+        let lease = mounted
+            .lease
+            .as_mut()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        let project = Arc::get_mut(lease).ok_or(ProjectError::Busy)?;
+        let mut updates = Vec::new();
+        for state in states {
+            let dataset = project.dataset(&state.id)?;
+            let mappings = state
+                .mappings
+                .iter()
+                .map(|((image_id, kind), relative)| -> Result<_, ProjectError> {
+                    let image_id = dataset
+                        .index()
+                        .references
+                        .iter()
+                        .find(|image| image.image_id.0 == *image_id)
+                        .map(|image| image.image_id)
+                        .ok_or(ProjectError::Invalid("unknown media reference"))?;
+                    Ok(((image_id, *kind), relative.clone()))
+                })
+                .collect::<Result<std::collections::BTreeMap<_, _>, ProjectError>>()?;
+            updates.push((state.id.clone(), state.root.clone(), mappings));
+        }
+        project.restore_dataset_mappings(updates)?;
+        mounted.workspace = project.load_scene()?;
+        mounted.metadata = project.metadata().clone();
+        Ok(())
+    }
+
+    pub(super) fn note_history_operation(&mut self, kind: HistoryKind) {
+        self.history_timeline.record(kind);
+    }
+
+    pub(super) fn history_kind(&self, undo: bool) -> Option<HistoryKind> {
+        self.history_timeline.next(undo)
+    }
+
+    pub(super) fn complete_history_step(&mut self, undo: bool, kind: HistoryKind) {
+        let _ = self.history_timeline.complete(undo, kind);
+    }
+
+    fn reset_history_timeline(&mut self) {
+        self.history_timeline.clear();
+        if let Some(document) = &self.editor_document {
+            self.history_timeline
+                .seed_editor(document.document.history().cursor);
+        }
+    }
+
+    pub(crate) fn media_history_step(&mut self, undo: bool) -> bool {
+        if self.scene_read_only() {
+            return false;
+        }
+        let Some(command) = (if undo {
+            self.media_undo.pop()
+        } else {
+            self.media_redo.pop()
+        }) else {
+            return false;
+        };
+        let result = self.apply_media_mapping(if undo {
+            &command.before
+        } else {
+            &command.after
+        });
+        if result.is_ok() {
+            if undo {
+                self.media_redo.push(command);
+            } else {
+                self.media_undo.push(command);
+            }
+            true
+        } else {
+            self.shell.warning = Some("project.media_reconnect_failed");
+            if undo {
+                self.media_undo.push(command);
+            } else {
+                self.media_redo.push(command);
+            }
+            false
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_missing_media(&self) -> Result<usize, ProjectError> {
+        let mounted = self
+            .document
+            .mounted
+            .as_ref()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        let lease = mounted
+            .lease
+            .as_ref()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        Ok(lease.missing_media()?.len())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_reconnect_media(&mut self, root: PathBuf) -> Result<usize, String> {
+        self.reconnect_media_root(&root)
+            .map_err(|error| error.to_string())
     }
 
     #[cfg(test)]
@@ -2954,40 +4608,57 @@ impl Studio {
             egui::Layout::left_to_right(egui::Align::Min),
             |ui| {
                 if self.viewer.project().is_some() {
-                    ui.toggle_value(&mut self.assets_open, "Assets");
+                    let assets_label = self.tr("dock.assets");
+                    ui.toggle_value(&mut self.assets_open, assets_label);
                 }
-                if ui.add_enabled(!busy, egui::Link::new("Project")).clicked() {
+                if ui
+                    .add_enabled(!busy, egui::Link::new(self.tr("menu.project")))
+                    .on_disabled_hover_text(self.tr("menu.busy"))
+                    .clicked()
+                {
                     self.project = Some(Default::default());
                     ui.ctx().request_repaint();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Link::new("Project actions"))
+                    .add_enabled(!busy, egui::Link::new(self.tr("menu.actions")))
+                    .on_disabled_hover_text(self.tr("menu.busy"))
                     .clicked()
                 {
                     self.actions = Some(Default::default());
                     ui.ctx().request_repaint();
                 }
                 if ui.available_width() > 760. {
-                    ui.label("Drop a 3DGS PLY, SOG, photo folder, or video");
+                    ui.label(self.tr("welcome.drop_formats_hint"));
                 }
                 if ui
-                    .add_enabled(!busy, egui::Link::new("Train photos / video"))
+                    .add_enabled(!busy, egui::Link::new(self.tr("menu.photos")))
+                    .on_disabled_hover_text(self.tr("menu.busy"))
                     .clicked()
                 {
                     self.open_work_panel(WorkPanel::Photos);
                     ui.ctx().request_repaint();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Link::new("Inspect reconstruction"))
+                    .add_enabled(!busy, egui::Link::new(self.tr("menu.inspect")))
+                    .on_disabled_hover_text(self.tr("menu.busy"))
                     .clicked()
                 {
                     self.open_work_panel(WorkPanel::Inspection);
                 }
-                if ui.add_enabled(!busy, egui::Link::new("Edit Run")).clicked() {
+                if ui
+                    .add_enabled(!busy, egui::Link::new(self.tr("dock.edit_run")))
+                    .on_disabled_hover_text(self.tr("menu.busy"))
+                    .clicked()
+                {
                     self.open_editor();
                     ui.ctx().request_repaint();
                 }
-                if ui.add_enabled(!busy, egui::Link::new("Training")).clicked() {
+                if Self::synthetic_training_available()
+                    && ui
+                        .add_enabled(!busy, egui::Link::new(self.tr("menu.training")))
+                        .on_disabled_hover_text(self.tr("menu.busy"))
+                        .clicked()
+                {
                     self.open_work_panel(WorkPanel::Training);
                     ui.ctx().request_repaint();
                 }
@@ -3314,7 +4985,153 @@ impl Studio {
         }
     }
 
+    pub(crate) fn begin_project_picker(
+        &mut self,
+        open: bool,
+        frame: &eframe::Frame,
+        ctx: &egui::Context,
+    ) {
+        use pensieve_studio::dialogs::{Native, SaveAs};
+        let filter = Some((self.tr("picker.project"), &["pensieve", "json"][..]));
+        let mut native = Native {
+            frame,
+            context: ctx,
+            filter,
+        };
+        self.project_picker = Some(open);
+        self.dialog_active = true;
+        #[allow(unused_mut)]
+        let mut port: &mut dyn pensieve_studio::dialogs::DialogPort = if open {
+            &mut native
+        } else {
+            // Keep the native async boundary in one place for Save As too.
+            let mut save = SaveAs {
+                native,
+                file_name: "project.pensieve",
+            };
+            #[cfg(test)]
+            if let Some((outcome, seen)) = self.test_picker.as_mut() {
+                struct Picker(pensieve_studio::dialogs::Outcome);
+                impl pensieve_studio::dialogs::DialogPort for Picker {
+                    fn start(
+                        &mut self,
+                        _: pensieve_studio::dialogs::Operation,
+                        completion: pensieve_studio::dialogs::Completion,
+                    ) {
+                        completion.deliver(self.0.clone());
+                    }
+                }
+                seen.clear();
+                seen.push("pensieve".into());
+                let mut mock = Picker(outcome.clone());
+                self.dialogs.save_file(&mut mock);
+                return;
+            }
+            let request = self.dialogs.save_file(&mut save);
+            if request.is_none() {
+                self.project_picker = None;
+                self.dialog_active = false;
+            }
+            return;
+        };
+        #[cfg(test)]
+        if let Some((outcome, seen)) = self.test_picker.as_mut() {
+            struct Picker(pensieve_studio::dialogs::Outcome);
+            impl pensieve_studio::dialogs::DialogPort for Picker {
+                fn start(
+                    &mut self,
+                    _: pensieve_studio::dialogs::Operation,
+                    completion: pensieve_studio::dialogs::Completion,
+                ) {
+                    completion.deliver(self.0.clone());
+                }
+            }
+            seen.clear();
+            seen.extend(["pensieve".into(), "json".into()]);
+            let mut mock = Picker(outcome.clone());
+            self.dialogs.pick_file(&mut mock);
+            return;
+        }
+        if self.dialogs.pick_file(port).is_none() {
+            self.project_picker = None;
+            self.dialog_active = false;
+        }
+    }
+
     fn poll_welcome_dialog(&mut self, ctx: &egui::Context) {
+        if self.media_picker {
+            let Some((_, outcome)) = self.dialogs.take() else {
+                return;
+            };
+            self.media_request = None;
+            self.media_picker = false;
+            self.dialog_active = false;
+            match outcome {
+                pensieve_studio::dialogs::Outcome::Selected(path) => {
+                    match self.reconnect_media_root(&path) {
+                        Ok(_) => {
+                            self.media_prompt = None;
+                            self.shell.warning = None;
+                        }
+                        Err(_) => self.shell.warning = Some("project.media_reconnect_failed"),
+                    }
+                }
+                pensieve_studio::dialogs::Outcome::Cancelled
+                | pensieve_studio::dialogs::Outcome::CancelledOrUnavailable => {
+                    self.shell.warning = None;
+                }
+                pensieve_studio::dialogs::Outcome::BackendUnavailable => {
+                    self.shell.warning = Some("picker.unavailable");
+                }
+                pensieve_studio::dialogs::Outcome::PermissionDenied => {
+                    self.shell.warning = Some("picker.denied");
+                }
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(open) = self.project_picker {
+            let Some((_, outcome)) = self.dialogs.take() else {
+                return;
+            };
+            self.project_picker = None;
+            self.dialog_active = false;
+            match outcome {
+                pensieve_studio::dialogs::Outcome::Selected(path) => {
+                    if open {
+                        let project_path = if path
+                            .file_name()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("project.json"))
+                        {
+                            path.parent().unwrap_or(&path).to_owned()
+                        } else {
+                            path
+                        };
+                        self.open_document(project_path, ctx);
+                    } else if let Ok(path) = std::path::absolute(path) {
+                        if path.exists() {
+                            self.save_as_confirmation = Some(path);
+                        } else {
+                            self.begin_save(Some(path), false, SaveSource::Manual);
+                        }
+                    } else {
+                        self.document.failure = Some("project.save_failed");
+                    }
+                    ctx.request_repaint();
+                }
+                pensieve_studio::dialogs::Outcome::Cancelled
+                | pensieve_studio::dialogs::Outcome::CancelledOrUnavailable => {}
+                pensieve_studio::dialogs::Outcome::BackendUnavailable => {
+                    self.notice = Some(self.tr("picker.unavailable").into());
+                    ctx.request_repaint();
+                }
+                pensieve_studio::dialogs::Outcome::PermissionDenied => {
+                    self.notice = Some(self.tr("picker.denied").into());
+                    ctx.request_repaint();
+                }
+            }
+            return;
+        }
         if let Some((_, outcome)) = self.dialogs.take() {
             self.dialog_active = false;
             let card = self.dialog_card.take();
@@ -3891,7 +5708,14 @@ impl eframe::App for Studio {
             }
         }
         self.poll_save(ui.ctx());
+        self.maybe_autosave(ui.ctx());
         self.poll_welcome_dialog(ui.ctx());
+        // Recovery and media cards are overlays on the dark-room shell. Keep
+        // the shell and its warning bar visible underneath instead of
+        // returning early to an empty frame.
+        let _recovery_card = self.project_recovery_card(ui.ctx());
+        let _busy_card = self.busy_project_card(ui.ctx());
+        let _media_card = self.media_reconnect_card(frame, ui.ctx());
         if let Some(session) = &mut self.export {
             session.poll();
         }
@@ -3924,7 +5748,7 @@ impl eframe::App for Studio {
                 }
                 ExitAction::Save => {
                     if self.exit_save_availability().enabled {
-                        self.begin_save(None, true);
+                        self.begin_save(None, true, SaveSource::Close);
                     }
                 }
             }
@@ -4028,7 +5852,7 @@ impl eframe::App for Studio {
         }
         if let Some(mut editor) = self.editor.take() {
             let mut keep = true;
-            egui::Window::new("Edit Run")
+            egui::Window::new(self.tr("dock.edit_run"))
                 .id(egui::Id::new("studio.edit-run"))
                 .default_width(470.)
                 .default_height(640.)
@@ -4054,7 +5878,7 @@ impl eframe::App for Studio {
             self.suspend_selection();
             self.controls.cancel();
             self.viewport.suspend();
-            if project.show(ui) {
+            if project.show_with_language(ui, self.preferences.language) {
                 self.project = Some(project);
             }
             return;
@@ -6342,12 +8166,14 @@ impl Studio {
                     {
                         self.scene_error(error);
                     } else {
+                        self.note_history_operation(HistoryKind::Scene);
                         self.targets.adopt_viewer_selection(&self.viewer);
                     }
                 }
                 SceneAction::RenameCommit { id, name } => {
                     match self.scene_bridge.rename(&mut self.viewer, id, name) {
                         Ok(()) => {
+                            self.note_history_operation(HistoryKind::Scene);
                             self.shell.cancel_rename();
                             self.targets.adopt_viewer_selection(&self.viewer);
                         }
@@ -6383,10 +8209,13 @@ impl Studio {
                         let ids = self.targets.selected().iter().copied().collect::<Vec<_>>();
                         if let Err(error) = self.scene_bridge.delete_many(&mut self.viewer, ids) {
                             self.scene_error(error);
-                        } else if self.viewer.selected().is_some() {
-                            self.targets.adopt_viewer_selection(&self.viewer);
                         } else {
-                            self.targets = Default::default();
+                            self.note_history_operation(HistoryKind::Scene);
+                            if self.viewer.selected().is_some() {
+                                self.targets.adopt_viewer_selection(&self.viewer);
+                            } else {
+                                self.targets = Default::default();
+                            }
                         }
                         continue;
                     }
@@ -6403,6 +8232,7 @@ impl Studio {
                             MenuAction::NewGroup => {
                                 match self.scene_bridge.new_group(&mut self.viewer) {
                                     Ok(id) => {
+                                        self.note_history_operation(HistoryKind::Scene);
                                         self.targets.adopt_viewer_selection(&self.viewer);
                                         let node = &self.viewer.project().unwrap().nodes()[&id];
                                         self.shell.reveal_group(node.parent);

@@ -52,9 +52,10 @@ RFD_TARGETS = {
     'cfg(any(target_os = "macos", target_os = "windows"))': set(),
     'cfg(target_os = "linux")': {"xdg-portal", "wayland"},
 }
-# The lock identities are unchanged. #203 activates rfd and pollster 0.4 by default.
+# The lock identities are unchanged. #203 activates rfd and pollster 0.4 by default;
+# #294 promotes Apache-2.0 brush-loss (zero LPIPS/weights) to the default build.
 LOCK_SHA = "f41144ad7a141d0135f0e93055d616331ca5b6ddd338a4bfdf44e03c1cfd1d47"
-DEFAULT_SHA = "676344c5ea0d7b780c5b983ebacd6d4281166a8ffa35d78566e58a84218ca977"
+DEFAULT_SHA = "9dc20567bc52801a6579d54d3e028a73b1eee0ce8afc60b7d0890d1df30eaa8a"
 TRAIN_FEATURE = "pensieve-brush/internal-training"
 BRUSH_AUX = {"lpips", "rrfd", "colmap-reader"}
 GPU_PATCH = {"wgpu", "wgpu-core", "wgpu-hal", "wgpu-types", "naga"}
@@ -132,8 +133,8 @@ def check_packages(packages, *, locked):
     counts = Counter(p["name"] for p in packages)
     sqlite = [(p["name"], p["version"]) for p in packages if (p["name"], p["version"]) in SQLITE]
     require(len(sqlite) == len(SQLITE) and set(sqlite) == SQLITE.keys(), "SQLite dependency drift")
-    for name in (*CRATES, "wgpu", "naga", "brush-render", "brush-cube", "brush-serde", "burn", "burn-wgpu",
-                 "burn-cubecl", "cubecl", "cubecl-wgpu", "cubek"):
+    for name in (*CRATES, "wgpu", "naga", "brush-render", "brush-cube", "brush-loss", "brush-serde",
+                 "burn", "burn-wgpu", "burn-cubecl", "cubecl", "cubecl-wgpu", "cubek"):
         require(counts[name] == 1, f"{name}: expected one package, found {counts[name]}")
     for p in packages:
         name, src = p["name"], p.get("source")
@@ -351,10 +352,13 @@ def check_graph(data, lock, *, training=True):
     if training:
         require(actual == locked and len(external) == 846, "metadata differs from Cargo.lock")
     else:
-        require(actual <= locked and len(external) == 809 and digest(external) == DEFAULT_SHA,
+        require(actual <= locked and len(external) == 810 and digest(external) == DEFAULT_SHA,
                 "default metadata differs from reviewed lock")
-        require(not any(p["name"] in {"lpips", "brush-train", "brush-loss", "brush-dataset"} for p in packages),
-                "training dependencies enabled by default")
+        require(not any(p["name"] in {
+            "lpips", "lpips-convert", "brush-train", "brush-dataset",
+            "brush-vfs", "colmap-reader", "rrfd",
+        } for p in packages),
+            "training dependencies enabled by default")
     by_id = {p["id"]: p for p in packages}
     nodes = {node["id"]: node for node in data["resolve"]["nodes"]}
     members = data["workspace_members"]
@@ -407,11 +411,11 @@ def check_graph(data, lock, *, training=True):
             "missing Studio rfd platform")
     adapter = by_id[ids["pensieve-brush"]]
     require(adapter["features"] == {"internal-training": [
-        "dep:brush-train", "dep:brush-dataset", "dep:brush-loss", "dep:burn", "pensieve-gpu/compute-limits"]},
+        "dep:brush-train", "dep:brush-dataset", "dep:burn", "pensieve-gpu/compute-limits"]},
         "training must be explicitly enabled")
     require(("internal-training" in nodes[adapter["id"]]["features"]) == training,
             "unexpected training feature resolution")
-    for name in ("brush-train", "brush-dataset", "brush-loss", "burn"):
+    for name in ("brush-train", "brush-dataset", "burn"):
         deps = [dep for dep in adapter["dependencies"] if dep["name"] == name]
         if name == "burn":
             # The adapter also uses Burn unconditionally for inference.
@@ -438,10 +442,11 @@ def check_graph(data, lock, *, training=True):
     # independently introduces the same crates as dev-dependencies.
     for chain in (
         *(("pensieve-brush brush-train lpips", "pensieve-brush brush-dataset",
-           "pensieve-brush brush-loss", "pensieve-brush burn") if training else ()),
+           "pensieve-brush burn") if training else ()),
         "pensieve-viewport pensieve-gpu",
         "pensieve-viewport pensieve-scene",
         "pensieve-project rusqlite libsqlite3-sys",
+        "pensieve-brush brush-loss brush-cube",
         "pensieve-brush brush-serde serde-ply",
         "pensieve-brush brush-render burn cubecl cubecl-wgpu wgpu naga",
         "pensieve-brush brush-cube burn-wgpu cubecl",
@@ -504,7 +509,7 @@ def main():
             (args.output / f"default-snapshot-{i}.jsonl").write_text(
                 "".join(json.dumps(row) + "\n" for row in default[-1]))
     require(default[0] == default[1], "default graph drift between runs")
-    print("OK: default metadata 823 packages (809 external), no training feature or dependencies")
+    print("OK: default metadata 824 packages (810 external), no training feature or dependencies")
     snapshots = []
     for i in (1, 2):
         data = metadata()

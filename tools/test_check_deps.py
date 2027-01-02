@@ -93,7 +93,7 @@ class DependencyTests(unittest.TestCase):
     def test_only_explicit_native_training(self):
         guard.check_graph(guard.metadata(training=False), self.lock, training=False)
         for package, dependency, optional in [("pensieve-brush", "brush-train", False),
-                                               ("pensieve-brush", "brush-loss", False),
+                                               ("pensieve-brush", "brush-dataset", False),
                                                ("pensieve-brush", "burn", False),
                                                ("brush-train", "lpips", True)]:
             graph = copy.deepcopy(self.graph)
@@ -124,13 +124,14 @@ class DependencyTests(unittest.TestCase):
 
     def test_ply_reader_must_be_a_normal_adapter_dependency(self):
         for training in (False, True):
-            graph = guard.metadata(training=training)
-            ids = {p["name"]: p["id"] for p in graph["packages"]}
-            node = next(n for n in graph["resolve"]["nodes"] if n["id"] == ids["pensieve-brush"])
-            reader = next(dep for dep in node["deps"] if dep["pkg"] == ids["brush-serde"])
-            reader["dep_kinds"] = [{"kind": "dev", "target": None}]
-            with self.assertRaisesRegex(ValueError, "missing edge pensieve-brush -> brush-serde"):
-                guard.check_graph(graph, self.lock, training=training)
+            for dep_name in ("brush-serde", "brush-loss"):
+                graph = guard.metadata(training=training)
+                ids = {p["name"]: p["id"] for p in graph["packages"]}
+                node = next(n for n in graph["resolve"]["nodes"] if n["id"] == ids["pensieve-brush"])
+                reader = next(dep for dep in node["deps"] if dep["pkg"] == ids[dep_name])
+                reader["dep_kinds"] = [{"kind": "dev", "target": None}]
+                with self.assertRaisesRegex(ValueError, f"missing edge pensieve-brush -> {dep_name}"):
+                    guard.check_graph(graph, self.lock, training=training)
 
     def test_dialog_pin_and_transitive_edges(self):
         for field, value in (("req", "^0.17.2"), ("uses_default_features", True),

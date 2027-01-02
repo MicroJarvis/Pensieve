@@ -28,6 +28,22 @@ use std::{
 
 pub use disk::verify;
 
+/// Turn a sealed generation snapshot into a clean v2 container. Save As copies
+/// immutable data, but the destination must start without the generation seal
+/// so its next Studio save can create a new writer namespace.
+pub(crate) fn flatten_restored_database(path: &Path) -> Result<()> {
+    let connection = Connection::open(path).map_err(sqlite)?;
+    connection
+        .execute_batch(
+            "DROP TABLE IF EXISTS generation_files;
+             PRAGMA journal_mode=DELETE;",
+        )
+        .map_err(sqlite)?;
+    connection.close().map_err(|(_, error)| sqlite(error))?;
+    fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
+
 /// Cumulative physical work, reported from the writer thread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Progress {

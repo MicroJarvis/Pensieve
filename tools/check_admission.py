@@ -17,10 +17,10 @@ import check_pose_tools
 POLICY = ROOT / "docs/build-admission.toml"
 OUTPUT = ROOT / "target/admission"
 TARGET = "aarch64-apple-darwin"
-BRUSH = {"brush-async", "brush-cube", "brush-render", "brush-scan",
+BRUSH = {"brush-async", "brush-cube", "brush-loss", "brush-render", "brush-scan",
          "brush-serde", "brush-serde-macros", "brush-sort"}
 TRAIN_BRUSH = BRUSH | BRUSH_AUX | {
-    "brush-train", "brush-loss",
+    "brush-train",
     "brush-dataset", "brush-vfs",
 }
 TRAIN_SAMPLE = "crates/pensieve-brush/src/training.rs"

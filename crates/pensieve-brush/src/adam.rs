@@ -3,7 +3,7 @@
 use brush_render::Splats;
 use burn::{
     module::Param,
-    tensor::{Gradients, Tensor, TensorData},
+    tensor::{Device, Gradients, IndexingUpdateOp::Assign, Int, Tensor, TensorData},
 };
 use pensieve_engine::retrain::{Plane, Planes};
 use pensieve_engine::{LearningRates, PackedGaussians, StepError};
@@ -131,6 +131,137 @@ impl Adam {
             },
         ))
     }
+
+    /// Synchronize Adam first/second moments with a topology refinement:
+    /// optionally gather surviving rows, zero-reset modified split parents, and
+    /// append zero-initialized moments for cloned/split children.
+    pub(super) fn remap(
+        &mut self,
+        device: &Device,
+        kept: Option<&Tensor<1, Int>>,
+        reset_positions: Option<&Tensor<1, Int>>,
+        appended: usize,
+    ) {
+        if let Some(m) = self.transform.as_mut() {
+            remap_moments_2d(m, device, kept, reset_positions, appended);
+        }
+        if let Some(m) = self.color.as_mut() {
+            remap_moments_3d(m, device, kept, reset_positions, appended);
+        }
+        if let Some(m) = self.opacity.as_mut() {
+            remap_moments_1d(m, device, kept, reset_positions, appended);
+        }
+    }
+
+    /// Read-only view of the Adam second moment (`exp_avg_sq`) for `raw_opacities`.
+    pub(super) fn opacity_second_moment(&self) -> Option<Tensor<1>> {
+        self.opacity.as_ref().map(|m| m.second.clone())
+    }
+
+    pub(super) fn reset_opacity_moments(&mut self, device: &Device, n: usize) {
+        if let Some(m) = self.opacity.as_mut() {
+            m.first = Tensor::zeros([n], device);
+            m.second = Tensor::zeros([n], device);
+        }
+    }
+}
+
+fn remap_moments_1d(
+    m: &mut Moments<1>,
+    device: &Device,
+    kept: Option<&Tensor<1, Int>>,
+    reset_positions: Option<&Tensor<1, Int>>,
+    appended: usize,
+) {
+    let mut first = m.first.clone();
+    let mut second = m.second.clone();
+    if let Some(idx) = kept {
+        first = first.select(0, idx.clone());
+        second = second.select(0, idx.clone());
+    }
+    if let Some(idx) = reset_positions {
+        let count = idx.dims()[0];
+        if count > 0 {
+            let zeros = Tensor::zeros([count], device);
+            first = first.select_assign(0, idx.clone(), zeros.clone(), Assign);
+            second = second.select_assign(0, idx.clone(), zeros, Assign);
+        }
+    }
+    if appended > 0 {
+        let zeros = Tensor::zeros([appended], device);
+        first = Tensor::cat(vec![first, zeros.clone()], 0);
+        second = Tensor::cat(vec![second, zeros], 0);
+    }
+    m.first = first;
+    m.second = second;
+}
+
+fn remap_moments_2d(
+    m: &mut Moments<2>,
+    device: &Device,
+    kept: Option<&Tensor<1, Int>>,
+    reset_positions: Option<&Tensor<1, Int>>,
+    appended: usize,
+) {
+    let mut first = m.first.clone();
+    let mut second = m.second.clone();
+    if let Some(idx) = kept {
+        first = first.select(0, idx.clone());
+        second = second.select(0, idx.clone());
+    }
+    if let Some(idx) = reset_positions {
+        let count = idx.dims()[0];
+        if count > 0 {
+            let cols = first.dims()[1];
+            let zeros = Tensor::zeros([count, cols], device);
+            first = first.select_assign(0, idx.clone(), zeros.clone(), Assign);
+            second = second.select_assign(0, idx.clone(), zeros, Assign);
+        }
+    }
+    if appended > 0 {
+        let cols = first.dims()[1];
+        let zeros = Tensor::zeros([appended, cols], device);
+        first = Tensor::cat(vec![first, zeros.clone()], 0);
+        second = Tensor::cat(vec![second, zeros], 0);
+    }
+    m.first = first;
+    m.second = second;
+}
+
+fn remap_moments_3d(
+    m: &mut Moments<3>,
+    device: &Device,
+    kept: Option<&Tensor<1, Int>>,
+    reset_positions: Option<&Tensor<1, Int>>,
+    appended: usize,
+) {
+    let mut first = m.first.clone();
+    let mut second = m.second.clone();
+    if let Some(idx) = kept {
+        first = first.select(0, idx.clone());
+        second = second.select(0, idx.clone());
+    }
+    if let Some(idx) = reset_positions {
+        let count = idx.dims()[0];
+        if count > 0 {
+            let [_, d1, d2] = first.dims();
+            let [_, s1, s2] = second.dims();
+            let zeros_first = Tensor::zeros([count, d1, d2], device);
+            let zeros_second = Tensor::zeros([count, s1, s2], device);
+            first = first.select_assign(0, idx.clone(), zeros_first, Assign);
+            second = second.select_assign(0, idx.clone(), zeros_second, Assign);
+        }
+    }
+    if appended > 0 {
+        let [_, d1, d2] = first.dims();
+        let [_, s1, s2] = second.dims();
+        let zeros_first = Tensor::zeros([appended, d1, d2], device);
+        let zeros_second = Tensor::zeros([appended, s1, s2], device);
+        first = Tensor::cat(vec![first, zeros_first], 0);
+        second = Tensor::cat(vec![second, zeros_second], 0);
+    }
+    m.first = first;
+    m.second = second;
 }
 // Full readbacks are reserved for final publication and validation probes.
 pub(crate) fn checked<const D: usize>(

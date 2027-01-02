@@ -9,8 +9,8 @@ mod gaussian;
 mod records;
 mod runs;
 pub use datasets::{
-    Dataset, DatasetIndex, FileReference, ImageReference, MediaKind, MediaProblem, MissingMedia,
-    Sampling,
+    Dataset, DatasetIndex, DatasetReconnect, FileReference, ImageReference, MediaKind,
+    MediaProblem, MissingMedia, Sampling,
 };
 pub use gaussian::{AssetIndex, AssetLineage, AssetSource, Chunk, GaussianAsset};
 pub use runs::{Evaluation, Metric, Run, RunConfig};
@@ -197,11 +197,70 @@ impl Project {
     /// Restore a complete backup under a fresh path, retaining its original version.
     pub fn restore(backup: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<Self> {
         let root = storage::destination(destination.as_ref())?;
-        let source = Self::open(backup)?;
+        // A live Studio writer may still hold the source project lease while a
+        // Save As copy is being assembled.  The copy only reads and validates
+        // the source tree, so a read-only pin is the correct lock boundary.
+        let source = Self::open_read_only(backup)?;
         let stage = storage::stage(&root)?;
         storage::copy_tree(&source.root, stage.path())?;
+        save_generation::flatten_restored_database(&stage.path().join("project.db"))?;
         source.revalidate()?;
         Self::publish_new(root, stage, source.metadata)
+    }
+
+    /// Atomically exchange a fully written sibling with an existing project.
+    /// The old tree remains at `staged` until the parent directory is durable,
+    /// so a failed directory sync leaves recovery data available.
+    pub fn replace_staged(staged: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<()> {
+        let staged = storage::root(staged.as_ref())?;
+        let destination = storage::root(destination.as_ref())?;
+        if staged.parent() != destination.parent() {
+            return Err(ProjectError::Overlap);
+        }
+        let existing = match destination.symlink_metadata() {
+            Ok(_) => match Self::open(&*destination) {
+                Ok(project) => Some(project),
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&*staged);
+                    return Err(error);
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&*staged);
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = staged.verify_ancestors() {
+            let _ = fs::remove_dir_all(&*staged);
+            return Err(error);
+        }
+        if let Err(error) = destination.verify_ancestors() {
+            let _ = fs::remove_dir_all(&*staged);
+            return Err(error);
+        }
+        if let Err(error) = storage::publish(&staged, &destination, existing.is_some()) {
+            let _ = fs::remove_dir_all(&*staged);
+            return Err(error);
+        }
+        // Keep the exchanged tree available to recovery when the parent
+        // directory cannot be made durable.  The caller may retry after
+        // resolving the storage fault, and the old tree is no longer a
+        // separately named inode after EXCHANGE.
+        storage::sync_parent(&destination)?;
+        let had_existing = existing.is_some();
+        drop(existing);
+        if had_existing {
+            fs::remove_dir_all(&*staged)?;
+        }
+        Ok(())
+    }
+
+    /// Compute the same SHA-256 identity used by dataset media references.
+    /// Keeping this boundary in the project crate avoids a second hashing
+    /// implementation in Studio while retaining the existing dependency set.
+    pub fn media_sha256(path: impl AsRef<Path>) -> Result<[u8; 32]> {
+        records::hash_file(path.as_ref())
     }
 
     /// Upgrade v1 once. Returns the retained sibling backup, or None for v2.

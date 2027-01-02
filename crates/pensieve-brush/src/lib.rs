@@ -132,4 +132,7 @@ pub use live::{LiveTrainer, SYNTHETIC_SAMPLE};
 
 mod adam;
 mod photo;
-pub use photo::{FixedTrainer, PhotoTrainer, SplitHistory, StepBoundary};
+pub use photo::{
+    DEFAULT_SSIM_WEIGHT, DensificationConfig, FixedTrainer, MIN_SSIM_SIDE, PhotoTrainer,
+    RefineSummary, SplitHistory, StepBoundary,
+};

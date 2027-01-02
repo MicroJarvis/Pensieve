@@ -16,6 +16,8 @@ use std::time::Instant;
 const POLL: Duration = Duration::from_millis(5);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const LINE_LIMIT: usize = 8192;
+const SOLVER_STDERR_MAX_LINES: usize = 20;
+const SOLVER_STDERR_MAX_BYTES: usize = 4 * 1024;
 
 struct Monitor<'a> {
     started: Instant,
@@ -474,26 +476,123 @@ pub(crate) fn monitor_tool(
     }
 }
 
+#[derive(Debug, Default)]
+struct BoundedStderrTail {
+    lines: std::collections::VecDeque<String>,
+    bytes: usize,
+}
+
+impl BoundedStderrTail {
+    fn push(&mut self, mut line: String) {
+        if line.len() > SOLVER_STDERR_MAX_BYTES {
+            let mut start = line.len() - SOLVER_STDERR_MAX_BYTES;
+            while start < line.len() && !line.is_char_boundary(start) {
+                start += 1;
+            }
+            line = line[start..].to_owned();
+        }
+        let added = line.len() + usize::from(!self.lines.is_empty());
+        self.bytes += added;
+        self.lines.push_back(line);
+        while self.lines.len() > SOLVER_STDERR_MAX_LINES
+            || (self.lines.len() > 1 && self.bytes > SOLVER_STDERR_MAX_BYTES)
+        {
+            if let Some(removed) = self.lines.pop_front() {
+                let sub = removed.len() + usize::from(!self.lines.is_empty());
+                self.bytes = self.bytes.saturating_sub(sub);
+            }
+        }
+    }
+
+    fn into_string(self) -> String {
+        let mut out = String::with_capacity(self.bytes);
+        for (i, line) in self.lines.into_iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&line);
+        }
+        out
+    }
+}
+
 /// Reuse the same bounded pipes, process group cleanup and deadline for the
 /// application-owned local photo adapter. No executable comes from job JSON.
 pub(crate) fn monitor_solver(
     command: &mut Command,
     cancellation: &Cancellation,
-) -> Result<(), Problem> {
-    Monitor {
+) -> Result<(), (Problem, String)> {
+    let mut stderr_tail = BoundedStderrTail::default();
+    let result = Monitor {
         started: Instant::now(),
         timeout: Duration::from_secs(1200),
         #[cfg(test)]
         source: None,
         cancellation,
         observe: &mut |event| {
-            if let Event::Log { text, .. } = event {
-                eprintln!("solver: {text}")
+            if let Event::Log { stream, text, .. } = event {
+                eprintln!("solver: {text}");
+                if stream == Stream::Stderr {
+                    stderr_tail.push(text);
+                }
             }
         },
         stage: Stage::Run,
         version: None,
         progress: 0,
     }
-    .invoke(command)
+    .invoke(command);
+    match result {
+        Ok(()) => Ok(()),
+        Err(problem) => Err((problem, stderr_tail.into_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_stderr_tail_caps_lines_and_bytes_utf8_safely() {
+        let mut tail = BoundedStderrTail::default();
+        for i in 0..35 {
+            tail.push(format!("line-{i:02}"));
+        }
+        let joined = tail.into_string();
+        assert_eq!(joined.lines().count(), SOLVER_STDERR_MAX_LINES);
+        assert!(!joined.contains("line-00"));
+        assert!(joined.contains("line-15"));
+        assert!(joined.contains("line-34"));
+
+        let mut big = BoundedStderrTail::default();
+        big.push("中".repeat(3000));
+        let capped = big.into_string();
+        assert!(capped.len() <= SOLVER_STDERR_MAX_BYTES);
+        assert!(!capped.is_empty());
+    }
+
+    #[test]
+    fn monitor_solver_preserves_bounded_stderr_tail_on_nonzero_exit() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "i=0; while [ $i -lt 30 ]; do echo \"early-$i\" >&2; i=$((i+1)); done; \
+             echo 'Traceback (most recent call last):' >&2; \
+             echo 'ValueError: synthetic loopmap traceback' >&2; \
+             exit 1",
+        ]);
+        let (problem, stderr) = monitor_solver(&mut cmd, &Cancellation::default()).unwrap_err();
+        assert_eq!(
+            problem,
+            Problem::Exit {
+                code: Some(1),
+                signal: None
+            }
+        );
+        assert!(stderr.lines().count() <= SOLVER_STDERR_MAX_LINES);
+        assert!(stderr.len() <= SOLVER_STDERR_MAX_BYTES);
+        assert!(!stderr.contains("early-0\n"));
+        assert!(stderr.contains("Traceback (most recent call last):"));
+        assert!(stderr.contains("ValueError: synthetic loopmap traceback"));
+    }
 }

@@ -22,7 +22,10 @@ use pensieve_ui::{
     scene::prefixed_highlighted_job,
     theme,
 };
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 #[path = "jobs.rs"]
 mod jobs;
@@ -371,6 +374,7 @@ impl Studio {
         if let Some(document) = &mut self.editor_document {
             document.refresh_history_bytes();
         }
+        self.reset_history_timeline();
         Ok(())
     }
 
@@ -473,6 +477,7 @@ impl Studio {
         if let Some(document) = &mut self.editor_document {
             document.refresh_history_bytes();
         }
+        self.note_history_operation(super::HistoryKind::Editor);
         if let Err(error) = self.refresh_evaluated_instances([node]) {
             self.error = Some(error);
         }
@@ -530,6 +535,7 @@ impl Studio {
             return;
         }
         document.refresh_history_bytes();
+        self.note_history_operation(super::HistoryKind::Editor);
         if let Err(error) = self.refresh_evaluated_instances([node]) {
             self.error = Some(error);
         }
@@ -566,6 +572,7 @@ impl Studio {
             self.error = Some(error.to_string());
             return;
         }
+        self.note_history_operation(super::HistoryKind::Editor);
         if let Err(error) = self.refresh_evaluated_instances([node]) {
             self.error = Some(error);
         }
@@ -1536,10 +1543,43 @@ impl Studio {
                 .selections
                 .values()
                 .any(|selection| selection.can_redo());
-        let can_undo = !read_only
-            && (self.scene_bridge.undo_len() > 0 || merge_undo || document_undo || selection_undo);
-        let can_redo = !read_only
-            && (self.scene_bridge.redo_len() > 0 || merge_redo || document_redo || selection_redo);
+        let media_undo = !self.media_undo.is_empty();
+        let media_redo = !self.media_redo.is_empty();
+        let (history_undo, history_redo) = if self.history_timeline.is_empty() {
+            (
+                self.scene_bridge.undo_len()
+                    + usize::from(merge_undo)
+                    + usize::from(document_undo)
+                    + usize::from(selection_undo)
+                    + usize::from(media_undo),
+                self.scene_bridge.redo_len()
+                    + usize::from(merge_redo)
+                    + usize::from(document_redo)
+                    + usize::from(selection_redo)
+                    + usize::from(media_redo),
+            )
+        } else {
+            (
+                self.history_timeline.undo_len(),
+                self.history_timeline.redo_len(),
+            )
+        };
+        let can_undo = !read_only && history_undo > 0;
+        let can_redo = !read_only && history_redo > 0;
+        let can_undo = can_undo
+            || (!read_only
+                && (self.scene_bridge.undo_len() > 0
+                    || merge_undo
+                    || document_undo
+                    || selection_undo
+                    || media_undo));
+        let can_redo = can_redo
+            || (!read_only
+                && (self.scene_bridge.redo_len() > 0
+                    || merge_redo
+                    || document_redo
+                    || selection_redo
+                    || media_redo));
         let point_selection = self
             .active
             .or_else(|| self.viewer.preview())
@@ -1917,7 +1957,7 @@ impl Studio {
                 self.shell.dialog = Dialog::SaveAs;
                 self.shell.path.clear();
             } else {
-                self.begin_save(None, false);
+                self.begin_save(None, false, super::SaveSource::Manual);
             }
             return;
         }
@@ -1937,10 +1977,24 @@ impl Studio {
         }
         if matches!(command, Undo | Redo) {
             self.replace_confirmation = None;
+            let forced_history = self.history_kind(command == Undo);
+            if forced_history == Some(super::HistoryKind::Media)
+                && self.media_history_step(command == Undo)
+            {
+                self.complete_history_step(command == Undo, super::HistoryKind::Media);
+                return;
+            }
+            if forced_history.is_none() && self.media_history_step(command == Undo) {
+                return;
+            }
+            if forced_history == Some(super::HistoryKind::Media) {
+                return;
+            }
             if self.scene_read_only() {
                 return;
             }
-            if self.shell.mode == Mode::Clean
+            if forced_history.is_none()
+                && self.shell.mode == Mode::Clean
                 && let Some(node) = self.targets.active().or(self.viewer.preview())
             {
                 let changed = if let Some(selection) = self.selections.get_mut(&node) {
@@ -1988,7 +2042,7 @@ impl Studio {
                         )
                 )
             });
-            if merge_edit {
+            if forced_history != Some(super::HistoryKind::Scene) && merge_edit {
                 let result = if command == Undo {
                     self.merge_history.undo(&mut self.viewer)
                 } else {
@@ -2017,13 +2071,16 @@ impl Studio {
                         self.targets.adopt_viewer_selection(&self.viewer);
                         self.clear_stale_point_selections();
                         self.restore_document_selections();
+                        if let Some(kind) = forced_history {
+                            self.complete_history_step(command == Undo, kind);
+                        }
                     }
                     Ok(false) => {}
                     Err(error) => self.error = Some(error.to_string()),
                 }
                 return;
             }
-            if replace_edit {
+            if forced_history != Some(super::HistoryKind::Editor) && replace_edit {
                 let result = if command == Undo {
                     self.scene_bridge.undo(&mut self.viewer)
                 } else {
@@ -2068,6 +2125,9 @@ impl Studio {
                             self.error = Some(error);
                         }
                         self.restore_document_selections();
+                        if let Some(kind) = forced_history {
+                            self.complete_history_step(command == Undo, kind);
+                        }
                     }
                     Ok(false) => {}
                     Err(error) if asset_edit => {
@@ -2077,7 +2137,9 @@ impl Studio {
                 }
                 return;
             }
-            let changed = if let Some(document) = &mut self.editor_document {
+            let changed = if forced_history != Some(super::HistoryKind::Scene)
+                && let Some(document) = &mut self.editor_document
+            {
                 if command == Undo {
                     document.document.undo().map_err(|error| error.to_string())
                 } else {
@@ -2106,6 +2168,9 @@ impl Studio {
                         .collect::<Vec<_>>();
                     let _ = self.refresh_evaluated_instances(nodes);
                     self.restore_document_selections();
+                    if let Some(kind) = forced_history {
+                        self.complete_history_step(command == Undo, kind);
+                    }
                     return;
                 }
                 Ok(false) => {}
@@ -2113,6 +2178,9 @@ impl Studio {
                     self.error = Some(error);
                     return;
                 }
+            }
+            if forced_history == Some(super::HistoryKind::Editor) {
+                return;
             }
             let result = if command == Undo {
                 self.scene_bridge.undo(&mut self.viewer)
@@ -2142,6 +2210,9 @@ impl Studio {
                         self.error = Some(error);
                     }
                     self.restore_document_selections();
+                    if let Some(kind) = forced_history {
+                        self.complete_history_step(command == Undo, kind);
+                    }
                 }
                 Ok(false) => {}
                 Err(error) if asset_edit => {
@@ -2252,8 +2323,10 @@ impl Studio {
             if let Err(error) = self.scene_bridge.delete_many(&mut self.viewer, ids) {
                 self.scene_error(error);
             } else if self.viewer.selected().is_some() {
+                self.note_history_operation(super::HistoryKind::Scene);
                 self.targets.adopt_viewer_selection(&self.viewer);
             } else {
+                self.note_history_operation(super::HistoryKind::Scene);
                 self.targets = Default::default();
             }
             self.sync_shell();
@@ -2339,6 +2412,9 @@ impl Studio {
         if self.work_panel.is_some() && next != Mode::Train {
             self.work_panel = None;
         }
+        if next == Mode::Train && !Self::synthetic_training_available() {
+            self.open_work_panel(super::WorkPanel::Photos);
+        }
         if next == self.shell.mode {
             return;
         }
@@ -2405,8 +2481,8 @@ impl Studio {
         }
     }
 
-    fn clear_document(&mut self) -> bool {
-        if self.viewer.close_scene().is_err() {
+    fn clear_document_state(&mut self, close_viewer: bool) -> bool {
+        if close_viewer && self.viewer.close_scene().is_err() {
             self.shell.warning = Some("error.generic");
             return false;
         }
@@ -2427,6 +2503,18 @@ impl Studio {
         self.editor_document = None;
         self.editor_escape = false;
         self.evaluated_instances.clear();
+        self.media_undo.clear();
+        self.media_redo.clear();
+        if let Some(request) = self.media_request.take() {
+            let _ = self.dialogs.cancel(&request);
+        }
+        self.history_timeline.clear();
+        self.media_prompt = None;
+        self.media_picker = false;
+        self.recovery_prompt = None;
+        self.busy_prompt = None;
+        self.project_picker = None;
+        self.dialog_active = false;
         self.load = None;
         self.path = None;
         self.toast = None;
@@ -2447,6 +2535,10 @@ impl Studio {
         true
     }
 
+    pub(super) fn clear_document(&mut self) -> bool {
+        self.clear_document_state(true)
+    }
+
     pub(super) fn open_document(&mut self, path: PathBuf, ctx: &egui::Context) {
         self.shell.open_after_discard = Some(path);
         if self.request_exit(pensieve_ui::exit::ExitIntent::OpenProject, ctx)
@@ -2457,17 +2549,163 @@ impl Studio {
         }
     }
 
-    fn mount_document(&mut self, path: PathBuf) {
-        let result = std::path::absolute(path)
-            .map_err(pensieve_project::ProjectError::from)
-            .and_then(super::Mounted::open);
+    pub(super) fn mount_document(&mut self, path: PathBuf) {
+        let requested_path = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from("."));
+        // Lock contention is the first-class opening decision. Inspecting
+        // recovery candidates before trying the writer would otherwise hide
+        // DLG-10 behind DLG-09 while another Studio still owns the project.
+        match pensieve_project::Project::open(&requested_path) {
+            Err(pensieve_project::ProjectError::Busy) => {
+                self.busy_prompt = Some(super::BusyPrompt {
+                    path: requested_path,
+                });
+                return;
+            }
+            Ok(project) => drop(project),
+            Err(_) => {}
+        }
+        if self.recovery_bypass.take().as_ref() != Some(&requested_path) {
+            match pensieve_project::Project::startup(&requested_path) {
+                Ok(pensieve_project::save_generation::Startup::ReadOnly(_)) => {
+                    self.recovery_prompt = Some(super::RecoveryPrompt {
+                        path: requested_path,
+                        candidates: Vec::new(),
+                        read_only: true,
+                    });
+                    return;
+                }
+                Ok(pensieve_project::save_generation::Startup::Fallback(_)) => {
+                    let candidates = pensieve_application::save_generation::Recovery::<
+                        pensieve_project::Project,
+                    >::check(&requested_path)
+                    .map(|recovery| {
+                        recovery
+                            .report()
+                            .candidates
+                            .iter()
+                            .filter(|candidate| candidate.healthy)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                    self.recovery_prompt = Some(super::RecoveryPrompt {
+                        path: requested_path,
+                        candidates,
+                        read_only: false,
+                    });
+                    return;
+                }
+                Ok(pensieve_project::save_generation::Startup::Ready { .. }) => {
+                    if let Ok(recovery) = pensieve_application::save_generation::Recovery::<
+                        pensieve_project::Project,
+                    >::check(&requested_path)
+                    {
+                        let current_is_recovery =
+                            recovery.report().candidates.iter().any(|candidate| {
+                                candidate.current
+                                    && candidate.healthy
+                                    && candidate.source.is_some_and(|source| {
+                                        matches!(
+                                            source,
+                                            super::SaveSource::Auto | super::SaveSource::Close
+                                        )
+                                    })
+                            });
+                        let candidates = recovery
+                            .report()
+                            .candidates
+                            .iter()
+                            .filter(|candidate| candidate.healthy)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        if current_is_recovery && !candidates.is_empty() {
+                            self.recovery_prompt = Some(super::RecoveryPrompt {
+                                path: requested_path,
+                                candidates,
+                                read_only: false,
+                            });
+                            return;
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        self.mount_loaded(requested_path);
+    }
+
+    fn mount_loaded(&mut self, requested_path: PathBuf) {
+        let result = super::Mounted::open(requested_path.clone());
         match result {
-            Ok(mounted) => {
-                if self.clear_document() {
+            Ok(mounted) => self.finish_mount(mounted),
+            Err(pensieve_project::ProjectError::Busy) => {
+                self.busy_prompt = Some(super::BusyPrompt {
+                    path: requested_path,
+                });
+            }
+            Err(pensieve_project::ProjectError::UnsupportedVersion(1)) => {
+                self.recent_relocation = None;
+                self.migration_candidate = Some(requested_path);
+                self.notice = Some(self.tr("project.migration_required").into());
+            }
+            Err(_) => {
+                self.recent_relocation = None;
+                self.shell.warning = Some("project.open_failed");
+            }
+        }
+    }
+
+    pub(super) fn finish_mount(&mut self, mounted: super::Mounted) {
+        let workspace = mounted.workspace.is_some();
+        let restored = if workspace {
+            self.mount_workspace(&mounted)
+        } else {
+            Ok(None)
+        };
+        match restored {
+            Ok(editor_document) => {
+                let cleared = if workspace {
+                    self.clear_document_state(false)
+                } else {
+                    self.clear_document()
+                };
+                if cleared {
                     let recent_path = mounted.path.clone();
                     let relocation = self.recent_relocation.clone();
+                    let missing = mounted
+                        .lease
+                        .as_ref()
+                        .and_then(|lease| lease.missing_media().ok())
+                        .map_or(0, |items| items.len());
                     self.document.mounted = Some(mounted);
-                    self.document.saved = Some(self.viewer_scene());
+                    self.editor_document = editor_document;
+                    self.reset_history_timeline();
+                    let nodes = self
+                        .viewer
+                        .rows()
+                        .into_iter()
+                        .filter(|row| {
+                            row.effective
+                                && matches!(
+                                    row.node.kind,
+                                    pensieve_application::viewer::NodeKind::Instance(_)
+                                )
+                        })
+                        .map(|row| row.id)
+                        .collect::<Vec<_>>();
+                    if let Err(error) = self.refresh_evaluated_instances(nodes) {
+                        self.recent_relocation = None;
+                        self.notice = Some(error);
+                        return;
+                    }
+                    let scene = self.viewer_scene();
+                    self.document.saved = Some(scene.clone());
+                    self.document.autosave_scene = Some(scene);
+                    self.document.autosave_last = Some(Instant::now());
+                    if missing > 0 && !self.document.mounted.as_ref().is_some_and(|m| m.reader) {
+                        self.media_prompt = Some(super::MediaPrompt { missing });
+                    }
+                    self.targets.adopt_viewer_selection(&self.viewer);
                     let opened_at = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
@@ -2486,11 +2724,34 @@ impl Studio {
                     self.recent_relocation = None;
                 }
             }
-            Err(_) => {
+            Err(error) => {
                 self.recent_relocation = None;
-                self.shell.warning = Some("project.open_failed");
+                self.notice = Some(error.to_string());
             }
         }
+    }
+
+    fn migrate_legacy_copy(&mut self) {
+        let Some(source) = self.migration_candidate.take() else {
+            return;
+        };
+        let stem = source
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("project");
+        let destination = source.with_file_name(format!("{stem}-migrated.pensieve"));
+        if destination.exists() {
+            self.notice = Some(self.tr("project.migration_exists").into());
+            self.migration_candidate = Some(source);
+            return;
+        }
+        let migrated = pensieve_project::Project::restore(&source, &destination)
+            .and_then(|mut project| project.migrate().map(|_| ()));
+        if migrated.is_err() {
+            self.notice = Some(self.tr("project.open_failed").into());
+            return;
+        }
+        self.mount_document(destination);
     }
 
     pub(super) fn leave(&mut self, item: Item) {
@@ -2630,6 +2891,10 @@ impl Studio {
         }
     }
 
+    fn menu_entry_visible(item: Item) -> bool {
+        item != Item::Training || Self::synthetic_training_available()
+    }
+
     fn menu(&mut self, ui: &mut Ui) -> Option<Item> {
         ui.set_width(theme::MENU_WIDTH - 14.);
         ui.spacing_mut().item_spacing.y = 1.;
@@ -2645,7 +2910,9 @@ impl Studio {
         ]
         .into_iter()
         .flatten()
-        .filter_map(|&(item, _)| self.disabled(item).is_none().then_some(item))
+        .filter_map(|&(item, _)| {
+            (Self::menu_entry_visible(item) && self.disabled(item).is_none()).then_some(item)
+        })
         .collect();
         let mut chosen = None;
         if ui.input(|i| {
@@ -2690,7 +2957,9 @@ impl Studio {
                         self.settings(ui, &mut chosen);
                     }
                     for &entry in entries {
-                        self.menu_button(ui, entry, &mut chosen);
+                        if Self::menu_entry_visible(entry.0) {
+                            self.menu_button(ui, entry, &mut chosen);
+                        }
                     }
                 }
             });
@@ -2783,6 +3052,32 @@ impl Studio {
             }
             if let Some(reason) = self.document.failure {
                 ui.colored_label(ProjectStatus::Failed.color(), self.tr(reason));
+            }
+            if let Some(progress) = self.document.save_progress {
+                let key = match progress.phase {
+                    super::SavePhase::Staging => "project.save_staging",
+                    super::SavePhase::Committing => "project.save_committing",
+                    super::SavePhase::Published => "project.save_published",
+                };
+                let label =
+                    if progress.phase == super::SavePhase::Staging && progress.total_units == 0 {
+                        self.tr("project.save_staging_indeterminate").to_owned()
+                    } else {
+                        i18n::format(
+                            key,
+                            self.preferences.language,
+                            &[
+                                ("completed", &progress.completed_units.to_string()),
+                                ("total", &progress.total_units.to_string()),
+                            ],
+                        )
+                        .unwrap()
+                    };
+                ui.label(label);
+            }
+            if self.document.saving.is_some() && ui.button(self.tr("project.cancel_save")).clicked()
+            {
+                self.cancel_save();
             }
             if self.scene_read_only() {
                 ui.label(self.tr("project.readonly_hint"));
@@ -3084,6 +3379,8 @@ impl Studio {
                         delta,
                     ) {
                         self.scene_error(error);
+                    } else {
+                        self.note_history_operation(super::HistoryKind::Scene);
                     }
                 }
                 if let Some(asset) = self.viewer.selected_asset() {
@@ -3274,7 +3571,9 @@ impl Studio {
                             if ui.button(self.tr("menu.photos")).clicked() {
                                 self.open_work_panel(super::WorkPanel::Photos);
                             }
-                            if ui.button(self.tr("menu.training")).clicked() {
+                            if Self::synthetic_training_available()
+                                && ui.button(self.tr("menu.training")).clicked()
+                            {
                                 self.open_work_panel(super::WorkPanel::Training);
                             }
                         });
@@ -3471,7 +3770,7 @@ impl Studio {
                             ui.label(self.tr("editor.waiting_gpu"));
                         });
                     }
-                    let (cursor, branch, length, bytes, undo, redo) = self
+                    let (mut cursor, branch, mut length, bytes, mut undo, mut redo) = self
                         .editor_document
                         .as_ref()
                         .map(|document| {
@@ -3508,6 +3807,12 @@ impl Studio {
                                 self.scene_bridge.redo_len(),
                             )
                         });
+                    if !self.history_timeline.is_empty() {
+                        undo = self.history_timeline.undo_len();
+                        redo = self.history_timeline.redo_len();
+                        cursor = undo;
+                        length = undo + redo;
+                    }
                     ui.horizontal(|ui| {
                         ui.strong(
                             i18n::format(
@@ -3524,6 +3829,30 @@ impl Studio {
                             )
                             .unwrap(),
                         );
+                    });
+                    ui.horizontal(|ui| {
+                        let undo_button = ui.add_enabled(
+                            !self.scene_read_only() && undo > 0,
+                            Button::new(self.tr("edit.undo")),
+                        );
+                        if undo_button.clicked() {
+                            self.execute_shell(Command::Undo);
+                        }
+                        if !undo_button.enabled() {
+                            undo_button
+                                .on_disabled_hover_text(self.tr("dock.history_undo_disabled"));
+                        }
+                        let redo_button = ui.add_enabled(
+                            !self.scene_read_only() && redo > 0,
+                            Button::new(self.tr("edit.redo")),
+                        );
+                        if redo_button.clicked() {
+                            self.execute_shell(Command::Redo);
+                        }
+                        if !redo_button.enabled() {
+                            redo_button
+                                .on_disabled_hover_text(self.tr("dock.history_redo_disabled"));
+                        }
                     });
                     if let Some(history_snapshot) = self
                         .editor_document
@@ -3619,17 +3948,6 @@ impl Studio {
                                 response.on_disabled_hover_text(self.tr("dock.history_read_only"));
                             }
                         }
-                    } else {
-                        let response = ui.add_enabled(
-                            !self.scene_read_only() && undo > 0,
-                            Button::new(self.tr("edit.undo")),
-                        );
-                        if response.clicked() {
-                            self.execute_shell(Command::Undo);
-                        }
-                        if !response.enabled() {
-                            response.on_disabled_hover_text(self.tr("dock.history_undo_disabled"));
-                        }
                     }
                     if self.scene_read_only() {
                         ui.label(self.tr("dock.history_read_only"));
@@ -3720,6 +4038,7 @@ impl Studio {
                                 "menu.play"
                             })),
                         )
+                        .on_disabled_hover_text(self.tr("menu.load_first"))
                         .clicked()
                     {
                         self.invoke_shell("timeline.play");
@@ -3905,6 +4224,63 @@ impl Studio {
     }
 
     fn dialogs(&mut self, ui: &Ui, frame: &eframe::Frame) {
+        if self.migration_candidate.is_some() {
+            let response =
+                egui::Modal::new(egui::Id::new("studio.project.migration")).show(ui.ctx(), |ui| {
+                    ui.set_max_width(460.);
+                    ui.heading(self.tr("project.migration_required"));
+                    ui.label(self.tr("project.migration_destination"));
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr("project.migration_copy")).clicked() {
+                            self.migrate_legacy_copy();
+                            ui.close();
+                        }
+                        if ui.button(self.tr("exit.cancel")).clicked() {
+                            self.migration_candidate = None;
+                            ui.close();
+                        }
+                    });
+                });
+            if response.should_close() {
+                self.migration_candidate = None;
+            }
+            return;
+        }
+        if let Some(destination) = self.save_as_confirmation.clone() {
+            let response =
+                egui::Modal::new(egui::Id::new("studio.project.overwrite")).show(ui.ctx(), |ui| {
+                    ui.set_max_width(460.);
+                    ui.heading(self.tr("project.overwrite_title"));
+                    ui.label(self.tr("project.overwrite_body"));
+                    ui.label(destination.to_string_lossy());
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr("project.overwrite_confirm")).clicked() {
+                            self.save_as_confirmation = None;
+                            let same = self
+                                .project_path()
+                                .is_some_and(|current| current == destination.as_path());
+                            if same {
+                                self.begin_save(None, false, super::SaveSource::Manual);
+                            } else {
+                                self.begin_save(
+                                    Some(destination.clone()),
+                                    false,
+                                    super::SaveSource::Manual,
+                                );
+                            }
+                            ui.close();
+                        }
+                        if ui.button(self.tr("exit.cancel")).clicked() {
+                            self.save_as_confirmation = None;
+                            ui.close();
+                        }
+                    });
+                });
+            if response.should_close() {
+                self.save_as_confirmation = None;
+            }
+            return;
+        }
         if ui.input(|input| input.key_pressed(Key::Escape)) {
             let dismissed = if self.overwrite.take().is_some() {
                 true
@@ -3956,18 +4332,26 @@ impl Studio {
                             .id(egui::Id::new("studio.project.path"))
                             .desired_width(380.),
                     );
-                    if ui
+                    if ui.button(self.tr("project.browse")).clicked() {
+                        self.begin_project_picker(open, frame, ui.ctx());
+                        ui.close();
+                    }
+                    let action = ui
                         .add_enabled(
                             !self.shell.path.trim().is_empty(),
                             Button::new(self.tr(if open { "menu.open" } else { "project.save" })),
                         )
-                        .clicked()
-                    {
+                        .on_disabled_hover_text(self.tr("project.path_required"));
+                    if action.clicked() {
                         let path = PathBuf::from(self.shell.path.trim());
                         if open {
                             self.mount_document(path);
                         } else if let Ok(path) = std::path::absolute(path) {
-                            self.begin_save(Some(path), false);
+                            if path.exists() {
+                                self.save_as_confirmation = Some(path);
+                            } else {
+                                self.begin_save(Some(path), false, super::SaveSource::Manual);
+                            }
                         } else {
                             self.document.failure = Some("project.save_failed");
                         }
@@ -4154,6 +4538,12 @@ impl Studio {
         let narrow = width < 960.;
         self.retain_live_selections();
         self.job_frame(ui);
+        let mut close_photos = false;
+        if let Some(mut workspace) = self.photos.take() {
+            close_photos =
+                workspace.poll_worker(self, ui.ctx()) == photos::WorkerPoll::CompletedClose;
+            self.photos = Some(workspace);
+        }
         let photos_task = self.photos.as_ref().and_then(photos::Workspace::task_state);
         let training_task = self
             .training
@@ -4165,6 +4555,12 @@ impl Studio {
         self.shell
             .jobs
             .sync_training(TrainingSlot::Workspace, training_task);
+        if close_photos {
+            self.photos = None;
+            if self.work_panel == Some(super::WorkPanel::Photos) {
+                self.work_panel = None;
+            }
+        }
         if self.preferences.language != initial.language {
             self.set_language(ui.ctx(), self.preferences.language);
         }
@@ -4310,6 +4706,29 @@ fn fixed_layout_mode_shell_metal() {
     println!("{stdout}");
     eprintln!("{}", String::from_utf8_lossy(&result.stderr));
     assert!(result.status.success() && stdout.contains("SHELL METAL Existing"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unify_training_entry_redirects_to_photos_in_default_build() {
+    if std::env::var_os("PENSIEVE_UNIFY_TRAINING_METAL_CHILD").is_some() {
+        tests::exercise_unify_training_entry();
+        return;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "app::shell::unify_training_entry_redirects_to_photos_in_default_build",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("PENSIEVE_UNIFY_TRAINING_METAL_CHILD", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    println!("{stdout}");
+    eprintln!("{}", String::from_utf8_lossy(&result.stderr));
+    assert!(result.status.success());
 }
 
 #[cfg(all(test, target_os = "macos"))]

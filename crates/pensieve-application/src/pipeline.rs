@@ -1,6 +1,7 @@
 //! One photo-to-model job. Both front ends own the registered GPU and choose
 //! what to do with the published version (import into Studio or release).
 mod config;
+mod knn_seed;
 mod solver;
 mod video;
 use crate::{
@@ -11,7 +12,7 @@ use crate::{
     scheduling::TrainingScheduler,
 };
 pub use config::{BatchConfig, JobConfig, read_config};
-use pensieve_brush::{BrushViewer, PhotoTrainer, SplatFields};
+use pensieve_brush::{BrushViewer, DensificationConfig, PhotoTrainer, SplatFields};
 use pensieve_core::Cancellation;
 use pensieve_engine::{
     ModelRevision,
@@ -386,30 +387,106 @@ fn seed(model: &pensieve_reconstruction::Reconstruction) -> SplatFields {
     let points = &model.manifest().points;
     let n = points.len();
     let mut positions = Vec::with_capacity(3 * n);
+    let mut coords = Vec::with_capacity(n);
     let mut sh = Vec::with_capacity(3 * n);
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
     for p in points {
+        let mut xyz = [0.0_f32; 3];
         for (i, x) in p.xyz.into_iter().enumerate() {
             let x = x as f32;
             lo[i] = lo[i].min(x);
             hi[i] = hi[i].max(x);
+            xyz[i] = x;
             positions.push(x);
         }
+        coords.push(xyz);
         sh.extend(p.rgb.map(|v| (v as f32 / 255. - 0.5) / 0.2820948));
     }
     let extent = (0..3).map(|i| hi[i] - lo[i]).fold(0f32, f32::max);
-    let radius = (extent / (n as f32).sqrt() * 0.6).max(1e-5);
+    let radii = knn_seed::knn_initial_radii(&coords, extent);
+    let mut log_scales = Vec::with_capacity(3 * n);
+    for radius in radii {
+        let ln_r = radius.ln();
+        // As in #128, break spherical symmetry without changing volume so
+        // the rotation gradient is identifiable from the first update.
+        log_scales.extend_from_slice(&[ln_r - 0.125, ln_r, ln_r + 0.125]);
+    }
     SplatFields {
         positions,
         rotations_wxyz: [1., 0., 0., 0.].repeat(n),
-        // As in #128, break spherical symmetry without changing volume so
-        // the rotation gradient is identifiable from the first update.
-        log_scales: [radius.ln() - 0.125, radius.ln(), radius.ln() + 0.125].repeat(n),
+        log_scales,
         sh,
         opacity_logits: vec![0.; n],
         sh_count: 1,
     }
+}
+
+/// Multiplier converting `TrainingConfig::default().rates.position` (`1e-4`) to
+/// standard 3DGS (`1.6e-4 * spatial_lr_scale`).
+const PHOTO_POSITION_LR_SCALE_FACTOR: f64 = 1.6;
+
+/// End-to-start exponential decay ratio for photo position LR (`20×` decay).
+/// Balances fast 1000-step convergence against late-step edge stabilization
+/// across both 1000-step Fast and 3000+-step runs.
+const PHOTO_POSITION_DECAY_RATIO: f64 = 0.05;
+
+/// Standard 3DGS (`getNerfppNorm`) camera-rig spatial scale from world-space
+/// training camera centers: `1.1 * max_i ||C_i - mean(C)||`, clamped to `>= 1.0`.
+fn spatial_lr_scale_from_centers(centers: &[[f64; 3]]) -> f64 {
+    let mut sum = [0.0_f64; 3];
+    let mut count = 0usize;
+    for c in centers {
+        if c.iter().all(|v| v.is_finite()) {
+            sum[0] += c[0];
+            sum[1] += c[1];
+            sum[2] += c[2];
+            count += 1;
+        }
+    }
+    if count < 2 {
+        return 1.0;
+    }
+    let inv = 1.0 / count as f64;
+    let mean = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+    let mut max_dist_sq = 0.0_f64;
+    for c in centers {
+        if c.iter().all(|v| v.is_finite()) {
+            let dx = c[0] - mean[0];
+            let dy = c[1] - mean[1];
+            let dz = c[2] - mean[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() && d2 > max_dist_sq {
+                max_dist_sq = d2;
+            }
+        }
+    }
+    let extent = 1.1 * max_dist_sq.sqrt();
+    if extent.is_finite() && extent > 1.0 {
+        extent
+    } else {
+        1.0
+    }
+}
+
+fn spatial_lr_scale(train_views: &[pensieve_io::dataset::View]) -> f64 {
+    let centers: Vec<[f64; 3]> = train_views
+        .iter()
+        .map(|view| view.camera().pose.center().to_array())
+        .collect();
+    spatial_lr_scale_from_centers(&centers)
+}
+
+fn photo_training_schedule(config: TrainingConfig, spatial_scale: f64) -> Schedule {
+    let scale = if spatial_scale.is_finite() && spatial_scale > 1.0 {
+        spatial_scale
+    } else {
+        1.0
+    };
+    let mut initial = config.rates;
+    initial.position = (initial.position * PHOTO_POSITION_LR_SCALE_FACTOR * scale)
+        .min(crate::training_session::MAX_LEARNING_RATE);
+    Schedule::with_position_decay(initial, config.max_steps, PHOTO_POSITION_DECAY_RATIO)
 }
 
 type Queue = TrainingScheduler<Navigation, ()>;
@@ -423,15 +500,13 @@ fn train(
 ) -> Result<(Queue, PhotoTrainer), Error> {
     let mut session = TrainingSession::new(config, ())?;
     let id = session.session_id();
-    let mut trainer = brush.photo_trainer(id, seed(&data.model))?;
+    let mut trainer = brush
+        .photo_trainer(id, seed(&data.model))?
+        .with_densification(DensificationConfig::for_total_steps(config.max_steps))?;
     session.start()?;
     let mut queue = Queue::new(session);
     let (train_views, _) = split_training_validation(&data.views)?;
-    let schedule = Schedule {
-        initial: config.rates,
-        position_end: config.rates.position,
-        steps: config.max_steps,
-    };
+    let schedule = photo_training_schedule(config, spatial_lr_scale(train_views));
     let binding = Binding {
         dataset: Sha256::digest(data.digest.as_bytes()).into(),
         run: id,
@@ -439,7 +514,7 @@ fn train(
         lineage: None,
     };
     let mut boundary = trainer
-        .step_boundary(gpu, binding, train_views, schedule)
+        .adaptive_step_boundary(gpu, binding, train_views, schedule)
         .map_err(|error| format!("photo boundary: {error:?}"))?;
     let mut locked_snapshot: Option<Snapshot> = None;
     let started = Instant::now();
@@ -540,8 +615,8 @@ fn train(
                 return Err(TrainingFailure::Message("photo sampler drift".into()));
             }
             let report = boundary
-                .finish_step()
-                .map_err(|error| TrainingFailure::Message(format!("{error:?}")))?;
+                .finish_step_detailed()
+                .map_err(TrainingFailure::Message)?;
             if report.step != task.step() || !report.loss.is_finite() {
                 return Err(TrainingFailure::Message("invalid step telemetry".into()));
             }
@@ -1156,6 +1231,27 @@ mod tests {
     }
 
     #[test]
+    fn photo_pipeline_densification_schedule_matches_step_budget() {
+        let smoke = DensificationConfig::for_total_steps(3);
+        smoke.validate().unwrap();
+        assert!((smoke.ssim_weight - pensieve_brush::DEFAULT_SSIM_WEIGHT).abs() < 1e-6);
+        assert!(!smoke.should_refine(3));
+
+        let medium = DensificationConfig::for_total_steps(80);
+        medium.validate().unwrap();
+        assert!(medium.should_refine(20));
+        assert!(medium.should_refine(40));
+        assert!(medium.should_refine(60));
+        assert!(!medium.should_refine(80));
+
+        let full = DensificationConfig::for_total_steps(30_000);
+        full.validate().unwrap();
+        assert!(full.should_refine(100));
+        assert!(full.should_refine(15_000));
+        assert!(!full.should_refine(15_100));
+    }
+
+    #[test]
     fn manual_ply_commit_never_replaces_a_foreign_destination() {
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("manual.ply");
@@ -1168,5 +1264,225 @@ mod tests {
         assert!(commit_export(tmp, &target, &token).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"foreign-PLY-sentinel");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn seed_uses_knn_local_scales_and_preserves_symmetry_break() {
+        use pensieve_reconstruction::{
+            Calibration, Camera as Sensor, CameraId, Frame, Image, ImageId, Manifest, Observation,
+            PointId, Raster, Reconstruction, Scale, ScalePolicy, Source as ReconstructionSource,
+            SparsePoint, VERSION, WorldFrame, WorldToCamera,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let side = 16u32;
+        for name in ["0.png", "1.png"] {
+            image::RgbImage::new(side, side)
+                .save(dir.path().join(name))
+                .unwrap();
+        }
+        let mut points = Vec::new();
+        let mut keypoints = Vec::new();
+        let mut push_point = |xyz: [f64; 3], rgb: [u8; 3]| {
+            let kp_idx = keypoints.len() as u32;
+            keypoints.push([8.0, 8.0]);
+            points.push(SparsePoint {
+                id: PointId(u64::from(kp_idx) + 1),
+                xyz,
+                rgb,
+                error_px: 0.1,
+                observations: vec![
+                    Observation {
+                        image_id: ImageId(1),
+                        keypoint_index: kp_idx,
+                    },
+                    Observation {
+                        image_id: ImageId(2),
+                        keypoint_index: kp_idx,
+                    },
+                ],
+            });
+        };
+        // Dense cluster near origin (spacing 0.02)
+        for ix in 0..2 {
+            for iy in 0..2 {
+                for iz in 0..2 {
+                    push_point(
+                        [ix as f64 * 0.02, iy as f64 * 0.02, 2.0 + iz as f64 * 0.02],
+                        [200, 100, 50],
+                    );
+                }
+            }
+        }
+        let dense_count = 8usize;
+        // Sparse cluster shifted along +X (spacing 0.4)
+        for ix in 0..2 {
+            for iy in 0..2 {
+                for iz in 0..2 {
+                    push_point(
+                        [
+                            4.0 + ix as f64 * 0.4,
+                            iy as f64 * 0.4,
+                            2.0 + iz as f64 * 0.4,
+                        ],
+                        [50, 150, 220],
+                    );
+                }
+            }
+        }
+        // Coincident duplicate of the first point must stay finite
+        push_point([0.0, 0.0, 2.0], [200, 100, 50]);
+
+        let manifest = Manifest {
+            version: VERSION,
+            source: ReconstructionSource::External("unit-test".into()),
+            source_version: "1".into(),
+            world_frame: WorldFrame::RightHandedXRightYDownZForward,
+            scale: Scale::Unknown,
+            cameras: vec![Sensor {
+                id: CameraId(1),
+                calibration: Calibration {
+                    width: side,
+                    height: side,
+                    model: "PINHOLE".into(),
+                    parameters: vec![20., 20., 8., 8.],
+                },
+            }],
+            images: vec![
+                Image {
+                    id: ImageId(1),
+                    original: Raster {
+                        path: "0.png".into(),
+                        width: side,
+                        height: side,
+                    },
+                    mask: None,
+                    keypoints: keypoints.clone(),
+                },
+                Image {
+                    id: ImageId(2),
+                    original: Raster {
+                        path: "1.png".into(),
+                        width: side,
+                        height: side,
+                    },
+                    mask: None,
+                    keypoints,
+                },
+            ],
+            frames: vec![
+                Frame {
+                    image_id: ImageId(1),
+                    camera_id: CameraId(1),
+                    world_to_camera: WorldToCamera {
+                        rotation_wxyz: [1., 0., 0., 0.],
+                        translation: [0., 0., 0.],
+                    },
+                },
+                Frame {
+                    image_id: ImageId(2),
+                    camera_id: CameraId(1),
+                    world_to_camera: WorldToCamera {
+                        rotation_wxyz: [1., 0., 0., 0.],
+                        translation: [0.1, 0., 0.],
+                    },
+                },
+            ],
+            points,
+        };
+        let reconstruction =
+            Reconstruction::new(manifest, dir.path(), ScalePolicy::AllowUnknown).unwrap();
+        let fields = seed(&reconstruction);
+        let n = reconstruction.manifest().points.len();
+        assert_eq!(fields.positions.len(), 3 * n);
+        assert_eq!(fields.log_scales.len(), 3 * n);
+        assert_eq!(fields.rotations_wxyz.len(), 4 * n);
+        assert_eq!(fields.opacity_logits.len(), n);
+        assert_eq!(fields.sh_count, 1);
+        assert!(fields.log_scales.iter().all(|v| v.is_finite()));
+
+        for i in 0..n {
+            let s0 = fields.log_scales[3 * i];
+            let s1 = fields.log_scales[3 * i + 1];
+            let s2 = fields.log_scales[3 * i + 2];
+            assert!(((s0 - (s1 - 0.125)).abs()) < 1e-6);
+            assert!(((s2 - (s1 + 0.125)).abs()) < 1e-6);
+        }
+        let dense_scale = fields.log_scales[1].exp();
+        let sparse_scale = fields.log_scales[3 * dense_count + 1].exp();
+        assert!(
+            dense_scale * 5.0 < sparse_scale,
+            "dense_scale={dense_scale} should be << sparse_scale={sparse_scale}"
+        );
+    }
+
+    #[test]
+    fn spatial_lr_scale_handles_rig_geometry_and_degenerate_inputs() {
+        assert_eq!(spatial_lr_scale_from_centers(&[]), 1.0);
+        assert_eq!(spatial_lr_scale_from_centers(&[[1.0, 2.0, 3.0]]), 1.0);
+        // Tiny rig clamps safely to >= 1.0.
+        assert_eq!(
+            spatial_lr_scale_from_centers(&[[0.0, 0.0, 0.0], [0.2, 0.0, 0.0]]),
+            1.0
+        );
+        // Symmetric camera rig of radius 5.0 -> 1.1 * 5.0 = 5.5.
+        let scale = spatial_lr_scale_from_centers(&[
+            [-5.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [0.0, -3.0, 0.0],
+            [0.0, 3.0, 0.0],
+        ]);
+        assert!((scale - 5.5).abs() < 1e-12, "scale={scale}");
+    }
+
+    #[test]
+    fn photo_training_schedule_decays_position_lr_exponentially() {
+        let spatial_scale = 5.5;
+        for max_steps in [1_u32, 1_000, 3_000, 30_000] {
+            let config = TrainingConfig {
+                max_steps,
+                ..Default::default()
+            };
+            let schedule = photo_training_schedule(config, spatial_scale);
+            let expected_init =
+                config.rates.position * PHOTO_POSITION_LR_SCALE_FACTOR * spatial_scale;
+            assert!((schedule.initial.position - expected_init).abs() <= 1e-15);
+            assert_eq!(schedule.steps, max_steps);
+            assert!(
+                (schedule.position_end - expected_init * PHOTO_POSITION_DECAY_RATIO).abs() <= 1e-15
+            );
+            assert_eq!(
+                schedule.position_rate_at(0).to_bits(),
+                schedule.initial.position.to_bits()
+            );
+            assert_eq!(
+                schedule.position_rate_at(max_steps).to_bits(),
+                schedule.position_end.to_bits()
+            );
+            assert_eq!(
+                schedule
+                    .position_rate_at(max_steps.saturating_add(10))
+                    .to_bits(),
+                schedule.position_end.to_bits()
+            );
+            if max_steps > 1 {
+                let mid = schedule.position_rate_at(max_steps / 2);
+                let geom = (schedule.initial.position * schedule.position_end).sqrt();
+                assert!((mid - geom).abs() <= 1e-15 * geom);
+                let r0 = schedule.rates(0).unwrap();
+                let r_last = schedule.rates(max_steps - 1).unwrap();
+                assert!(r_last.position < r0.position);
+                assert_eq!(r_last.rotation.to_bits(), config.rates.rotation.to_bits());
+                assert_eq!(r_last.scale.to_bits(), config.rates.scale.to_bits());
+                assert_eq!(r_last.color_dc.to_bits(), config.rates.color_dc.to_bits());
+                assert_eq!(
+                    r_last.color_rest.to_bits(),
+                    config.rates.color_rest.to_bits()
+                );
+                assert_eq!(r_last.opacity.to_bits(), config.rates.opacity.to_bits());
+            } else {
+                assert_eq!(schedule.rates(0), Ok(schedule.initial));
+            }
+        }
     }
 }

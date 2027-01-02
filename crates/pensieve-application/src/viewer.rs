@@ -57,6 +57,16 @@ pub struct SceneState {
     pub node_transforms: BTreeMap<SceneNodeId, LocalTransform>,
 }
 
+/// Metadata needed to rebind a disk asset to the live GPU asset table. The
+/// point payload is already resident in `AssetStore` when this record is
+/// consumed, so no disk path or mutable project handle crosses the boundary.
+#[derive(Clone, Debug)]
+pub struct PersistedAsset {
+    pub version: PointVersion,
+    pub parent: Option<PointVersion>,
+    pub sources: Vec<PointVersion>,
+}
+
 pub struct Row<'a> {
     pub id: SceneNodeId,
     pub node: &'a SceneNode,
@@ -239,6 +249,108 @@ impl Viewer {
         self.clear_view_overrides();
         self.replacements.clear();
         Ok(())
+    }
+
+    /// Mount one fully validated disk scene after its point payloads have been
+    /// uploaded. All graph edges and payload identities are checked before the
+    /// current scene is released. The caller therefore has a safe preflight
+    /// point for preserving the current editor on malformed input.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_persisted(
+        &mut self,
+        project: Project,
+        assets: impl IntoIterator<Item = PersistedAsset>,
+        selected: Option<SceneNodeId>,
+        preview: Option<SceneNodeId>,
+        hidden_groups: BTreeSet<SceneNodeId>,
+        names: BTreeMap<SceneNodeId, String>,
+        node_transforms: BTreeMap<SceneNodeId, LocalTransform>,
+        next_node: u64,
+    ) -> Result<(), AssetError> {
+        let records = assets
+            .into_iter()
+            .map(|asset| {
+                self.gpu
+                    .asset_store()
+                    .get(asset.version.asset)
+                    .filter(|host| host.points().version() == asset.version)
+                    .ok_or(AssetError::Missing(asset.version.asset))?;
+                let origin = if asset.sources.is_empty() {
+                    Origin::Import
+                } else {
+                    Origin::Merge {
+                        sources: asset.sources,
+                    }
+                };
+                let record = Version::new(&self.gpu, asset.version, asset.parent, origin)?;
+                Ok((asset.version.asset, record))
+            })
+            .collect::<Result<Vec<_>, AssetError>>()?;
+        let referenced = project.referenced_assets().collect::<BTreeSet<_>>();
+        if referenced
+            .iter()
+            .any(|asset| !records.iter().any(|(id, _)| id == asset))
+        {
+            return Err(AssetError::Upload(
+                "persisted scene references a missing asset".into(),
+            ));
+        }
+        let graph = project;
+        for id in selected.iter().copied().chain(preview.iter().copied()) {
+            if !graph.nodes().contains_key(&id) {
+                return Err(AssetError::Upload(
+                    "persisted selection references a missing node".into(),
+                ));
+            }
+        }
+        let hidden_groups = hidden_groups
+            .into_iter()
+            .filter(|id| {
+                graph
+                    .nodes()
+                    .get(id)
+                    .is_some_and(|node| node.kind == NodeKind::Group)
+            })
+            .collect::<BTreeSet<_>>();
+        let names = names
+            .into_iter()
+            .filter(|(id, name)| graph.nodes().contains_key(id) && !name.is_empty())
+            .collect::<BTreeMap<_, _>>();
+        let node_transforms = node_transforms
+            .into_iter()
+            .filter(|(id, _)| {
+                graph
+                    .nodes()
+                    .get(id)
+                    .is_some_and(|node| node.kind == NodeKind::Group)
+            })
+            .collect::<BTreeMap<_, _>>();
+        if self.active.is_some() {
+            self.close_scene()?;
+        }
+        self.edit()?.add_scene(graph.clone())?;
+        self.active = Some(graph.scene_id());
+        self.versions = records.into_iter().collect();
+        self.selected = selected.filter(|id| graph.nodes().contains_key(id));
+        self.preview = preview.filter(|id| {
+            graph
+                .nodes()
+                .get(id)
+                .is_some_and(|node| matches!(node.kind, NodeKind::Instance(_)))
+        });
+        self.hidden_groups = hidden_groups;
+        self.scene_names = names;
+        self.node_transforms = node_transforms;
+        self.next_node = self.next_node.max(next_node);
+        Ok(())
+    }
+
+    /// Reclaim detached point payloads after a transactional scene switch.
+    /// The UI uses this only after all scene references have been removed.
+    pub fn collect_released_assets(&mut self) {
+        if let Some(gpu) = Arc::get_mut(&mut self.gpu) {
+            gpu.collect_assets();
+        }
     }
 
     fn edit(&mut self) -> Result<&mut Gpu, AssetError> {
