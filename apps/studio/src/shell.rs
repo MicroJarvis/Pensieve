@@ -693,6 +693,21 @@ impl Studio {
         let mut bake_requested = false;
         ui.horizontal_wrapped(|ui| {
             ui.heading(i18n::text("edit.modifiers", language).unwrap());
+            if nodes
+                .iter()
+                .any(|node| matches!(node.modifier, Modifier::Crop(_)))
+            {
+                let crop_wireframe = ui.add_enabled(
+                    !self.scene_read_only(),
+                    egui::Checkbox::new(
+                        &mut self.crop_wireframe,
+                        i18n::text("edit.crop_wireframe", language).unwrap(),
+                    ),
+                );
+                if !crop_wireframe.enabled() {
+                    crop_wireframe.on_disabled_hover_text(self.tr("scene.edit_read_only"));
+                }
+            }
             let read_only = self.scene_read_only();
             let quick_color = ui.add_enabled(
                 !read_only && nodes.len() < pensieve_editor::MAX_MODIFIER_NODES,
@@ -750,15 +765,6 @@ impl Studio {
             }
             if world.clicked() {
                 self.gizmo_space = pensieve_viewport::gizmo::GizmoSpace::World;
-            }
-            if nodes
-                .iter()
-                .any(|node| matches!(node.modifier, Modifier::Crop(_)))
-            {
-                ui.checkbox(
-                    &mut self.crop_wireframe,
-                    i18n::text("edit.crop_wireframe", language).unwrap(),
-                );
             }
         });
         let mut stack_enabled = enabled;
