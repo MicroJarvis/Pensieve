@@ -216,6 +216,7 @@ pub fn stress(owner: &Handles, cases: &[Case]) {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let (begun, active) = mpsc::sync_channel(1);
+        let (second_poll, second_seen) = mpsc::sync_channel(1);
         let poller = scope.spawn(move || {
             let mut polls = 0;
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -224,6 +225,8 @@ pub fn stress(owner: &Handles, cases: &[Case]) {
                 polls += 1;
                 if polls == 1 {
                     begun.send(()).unwrap();
+                } else if polls == 2 {
+                    second_poll.send(()).unwrap();
                 }
             }
             polls
@@ -245,6 +248,9 @@ pub fn stress(owner: &Handles, cases: &[Case]) {
             );
         }
         let elapsed = begin.elapsed();
+        second_seen
+            .recv_timeout(Duration::from_secs(5))
+            .expect("poller did not make a second poll");
         stop.store(true, SeqCst);
         release.send(()).unwrap();
         blocked.join().unwrap();
