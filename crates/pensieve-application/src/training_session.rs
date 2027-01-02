@@ -393,6 +393,23 @@ impl<W> TrainingSession<W> {
         Ok(())
     }
 
+    /// Enter a configured session at a verified committed checkpoint. The
+    /// resource owner must restore its model and optimizer before calling this
+    /// method. Keeping the step transition on the session prevents a UI from
+    /// presenting a resumed run while its scheduler still starts at step one.
+    pub fn resume_at(&mut self, step: u32) -> Result<(), SessionError> {
+        if self.state != RunState::Configured {
+            return Err(self.transition(RunOperation::Resume));
+        }
+        if self.worker.is_none() || step == 0 || step > self.config.max_steps {
+            return Err(SessionError::InvalidConfig(ConfigError::OutOfRange(
+                "checkpoint_step",
+            )));
+        }
+        self.completed_steps = step;
+        self.start()
+    }
+
     /// Pausing an already paused run is intentionally idempotent.
     pub fn pause(&mut self) -> Result<(), SessionError> {
         match self.state {
@@ -688,6 +705,22 @@ mod tests {
         assert!(!session.resources_held());
         assert!(session.resume().is_err());
         assert!(session.cancel().is_err());
+    }
+
+    #[test]
+    fn resume_at_restores_committed_step_before_dispatch() {
+        let mut session = TrainingSession::new(
+            TrainingConfig {
+                max_steps: 5,
+                ..config()
+            },
+            MockWorker::default(),
+        )
+        .unwrap();
+        session.resume_at(3).unwrap();
+        assert_eq!(session.state(), RunState::Running);
+        assert_eq!(session.completed_steps(), 3);
+        assert_eq!(session.dispatch_step().unwrap().step(), 4);
     }
 
     #[test]

@@ -235,7 +235,25 @@ pub(crate) fn pin(p: &Project, files: &mut BTreeMap<String, Hash>) -> Result<()>
         let config = p.run(&run)?.config;
         let mut first: Option<Identity> = None;
         for step in steps {
-            let checkpoint = read(p, &config, step)?;
+            let path = base(p, &run)?.join(format!("step_{step}"));
+            let checkpoint = match read(p, &config, step) {
+                Ok(checkpoint) => checkpoint,
+                Err(_) => {
+                    // Preserve a damaged sibling byte-for-byte so a later
+                    // healthy checkpoint can still be published and inspected.
+                    for name in [FILES[0], FILES[1], FILES[2], MANIFEST, SEAL] {
+                        let file = path.join(name);
+                        if !file.is_file() {
+                            return Err(Invalid("checkpoint file set"));
+                        }
+                        files.insert(
+                            format!("training/runs/{run}/checkpoints/step_{step}/{name}"),
+                            records::hash_file(&file)?,
+                        );
+                    }
+                    continue;
+                }
+            };
             if let Some(id) = &first {
                 id.matches(&checkpoint.index.identity)?;
             }

@@ -3,6 +3,7 @@
 mod config;
 mod solver;
 mod video;
+use crate::dataset::context::Inputs;
 use crate::{
     RunState, StepOutcome, TrainingConfig, TrainingFailure, TrainingSession,
     offline_eval::{
@@ -15,7 +16,7 @@ use pensieve_brush::{BrushViewer, PhotoTrainer, SplatFields};
 use pensieve_core::Cancellation;
 use pensieve_engine::{
     ModelRevision,
-    checkpoint::{Binding, Rejection, Snapshot},
+    checkpoint::{Binding, Contract, Rejection, Snapshot},
     retrain::Schedule,
 };
 use pensieve_gpu::{Gpu, Source};
@@ -294,6 +295,20 @@ pub trait Observer {
     fn photo_snapshot_locked(&mut self, _: TrainingConfig, _: &Snapshot) -> Result<(), Error> {
         Ok(())
     }
+    /// Capture the exact PCTX bytes and contract at the same exclusive
+    /// boundary as the snapshot. Existing observers only need the read-only
+    /// view hook above, while persistence-aware observers can publish the
+    /// verified payload through Project::prepare_checkpoint.
+    fn photo_checkpoint_locked(
+        &mut self,
+        config: TrainingConfig,
+        snapshot: &Snapshot,
+        _: &[u8],
+        _: &Contract,
+        _: pensieve_scene::camera::ClipPlanes,
+    ) -> Result<(), Error> {
+        self.photo_snapshot_locked(config, snapshot)
+    }
     fn photo_snapshot_budget_recovery(&mut self) {}
     fn photo_snapshot_resumed(&mut self) {}
 }
@@ -442,6 +457,8 @@ fn train(
         .step_boundary(gpu, binding, train_views, schedule)
         .map_err(|error| format!("photo boundary: {error:?}"))?;
     let mut locked_snapshot: Option<Snapshot> = None;
+    let mut locked_payload: Option<Vec<u8>> = None;
+    let mut locked_clip = None;
     let started = Instant::now();
     let mut rendered: Option<(Telemetry, Navigation, [u32; 2], PreviewQuality)> = None;
     let mut last = None;
@@ -465,10 +482,46 @@ fn train(
                     // Stop only at a committed optimizer boundary. Capture
                     // that boundary before returning so the Studio worker can
                     // retain it for the exit guard and recovery UI.
-                    let snapshot = boundary
-                        .lock_snapshot()
-                        .map_err(|error| format!("safe checkpoint lock: {error:?}"))?;
-                    job.observer.photo_snapshot_locked(config, &snapshot)?;
+                    let (snapshot, payload, clip) =
+                        if let (Some(snapshot), Some(payload), Some(clip)) = (
+                            locked_snapshot.take(),
+                            locked_payload.take(),
+                            locked_clip.take(),
+                        ) {
+                            (snapshot, payload, clip)
+                        } else {
+                            match boundary.lock_snapshot() {
+                                Ok(snapshot) => {
+                                    let payload =
+                                        Inputs::Photo(train_views).capture(&boundary).map_err(
+                                            |error| format!("safe checkpoint capture: {error:?}"),
+                                        )?;
+                                    let clip = train_views
+                                        .first()
+                                        .map(|view| view.camera().clip)
+                                        .ok_or("safe checkpoint missing camera")?;
+                                    (snapshot, payload, clip)
+                                }
+                                Err(Rejection::NotReady) => {
+                                    // A stop before the first committed step has
+                                    // no legal payload. The session still exits
+                                    // through its normal stopped state and the UI
+                                    // keeps the guard open if it was requested for
+                                    // a safe persisted checkpoint.
+                                    break;
+                                }
+                                Err(error) => {
+                                    return Err(format!("safe checkpoint lock: {error:?}").into());
+                                }
+                            }
+                        };
+                    job.observer.photo_checkpoint_locked(
+                        config,
+                        &snapshot,
+                        &payload,
+                        boundary.contract(),
+                        clip,
+                    )?;
                     break;
                 }
                 (Control::Pause, RunState::Running) => {
@@ -476,8 +529,23 @@ fn train(
                     job.stage(Stage::Paused);
                     match boundary.lock_snapshot() {
                         Ok(snapshot) => {
-                            job.observer.photo_snapshot_locked(config, &snapshot)?;
+                            let payload = Inputs::Photo(train_views)
+                                .capture(&boundary)
+                                .map_err(|error| format!("photo checkpoint capture: {error:?}"))?;
+                            let clip = train_views
+                                .first()
+                                .map(|view| view.camera().clip)
+                                .ok_or("photo checkpoint missing camera")?;
+                            job.observer.photo_checkpoint_locked(
+                                config,
+                                &snapshot,
+                                &payload,
+                                boundary.contract(),
+                                clip,
+                            )?;
                             locked_snapshot = Some(snapshot);
+                            locked_payload = Some(payload);
+                            locked_clip = Some(clip);
                         }
                         Err(Rejection::Budget) => {
                             locked_snapshot = None;
@@ -501,6 +569,8 @@ fn train(
                     job.observer.photo_snapshot_resumed();
                     queue.session_mut().resume()?;
                     locked_snapshot = None;
+                    locked_payload = None;
+                    locked_clip = None;
                     job.stage(Stage::Training);
                 }
                 _ => {}

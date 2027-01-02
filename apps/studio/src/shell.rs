@@ -3895,6 +3895,14 @@ impl Studio {
             let mut clicked = false;
             ui.group(|ui| {
                 ui.horizontal_wrapped(|ui| {
+                    if card.archived {
+                        let derive = ui
+                            .button(self.tr("runs.derive_branch"))
+                            .on_hover_text(self.tr("runs.derive_branch_hint"));
+                        if derive.clicked() {
+                            derive_branch = Some(card.id.clone());
+                        }
+                    }
                     let inspect = ui.selectable_label(
                         selected,
                         i18n::format("runs.id", language, [("id", card.id.as_str())].as_slice())
@@ -3984,12 +3992,12 @@ impl Studio {
                         ui.add_enabled(false, Button::new(self.tr("runs.static_export_resume")))
                             .on_disabled_hover_text(self.tr("runs.exact_resume_static_blocked"));
                     }
-                    let resumable = !card.damaged && !card.archived && !card.checkpoints.is_empty();
+                    let resumable = !card.archived && !card.checkpoints.is_empty();
                     let resume = ui
                         .add_enabled(resumable, Button::new(self.tr("runs.resume")))
                         .on_disabled_hover_text(if card.archived {
                             self.tr("runs.archived_resume_blocked")
-                        } else if card.damaged {
+                        } else if card.damaged && card.checkpoints.is_empty() {
                             self.tr("runs.damaged")
                         } else {
                             self.tr("runs.no_checkpoint")
@@ -4000,14 +4008,6 @@ impl Studio {
                             .last()
                             .copied()
                             .map(|step| (card.id.clone(), step));
-                    }
-                    if card.archived {
-                        let derive = ui
-                            .button(self.tr("runs.derive_branch"))
-                            .on_hover_text(self.tr("runs.derive_branch_hint"));
-                        if derive.clicked() {
-                            derive_branch = Some(card.id.clone());
-                        }
                     }
                 }
             });

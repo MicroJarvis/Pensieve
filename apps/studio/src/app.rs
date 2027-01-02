@@ -282,7 +282,10 @@ type Renderer = Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>;
 type WorldBounds = ([f64; 3], [f64; 3]);
 
 use pensieve_editor::document::{Document, Instance, Kind, Node, ReplaceReport, Scene};
-use pensieve_project::{GaussianAsset, MediaKind, Project, ProjectError, Run, Workflow, Workspace};
+use pensieve_project::{
+    GaussianAsset, MediaKind, Project, ProjectError, Run, Workflow, Workspace,
+    checkpoint::LoadedCheckpoint,
+};
 use pensieve_scene::{
     InstanceState, LocalTransform, NodeKind as SceneNodeKind, Project as SceneProject, SceneId,
     SceneNode,
@@ -1157,13 +1160,9 @@ impl Studio {
             }
             uploaded.push(asset.index.version.asset);
         }
-        if self
-            .viewer
-            .mount_persisted(
-                graph, records, selected, preview, hidden, node_names, transforms, next_node,
-            )
-            .is_err()
-        {
+        if let Err(error) = self.viewer.mount_persisted(
+            graph, records, selected, preview, hidden, node_names, transforms, next_node,
+        ) {
             for id in uploaded {
                 let _ = self.viewer.gpu().release_asset(id);
             }
@@ -1178,7 +1177,19 @@ impl Studio {
                 self.viewer.collect_released_assets();
                 self.restore_scene_backup(state, old_assets)?;
             }
-            return Err(ProjectError::Invalid("GPU scene assembly failed"));
+            return Err(ProjectError::Invalid(match error {
+                pensieve_gpu::AssetError::Missing(_) => "GPU scene asset missing",
+                pensieve_gpu::AssetError::Duplicate(_) => "GPU scene duplicate asset",
+                pensieve_gpu::AssetError::Graph(_) => "GPU scene graph failed",
+                pensieve_gpu::AssetError::Upload(message) if message.contains("missing asset") => {
+                    "GPU scene missing asset reference"
+                }
+                pensieve_gpu::AssetError::Upload(message) if message.contains("selection") => {
+                    "GPU scene selection failed"
+                }
+                pensieve_gpu::AssetError::Upload(_) => "GPU scene upload failed",
+                _ => "GPU scene assembly failed",
+            }));
         }
         self.viewer.collect_released_assets();
         let mut document = workspace.document.clone();
@@ -1351,18 +1362,19 @@ impl Studio {
         if mounted.reader {
             return Err(ProjectError::Invalid("read-only project"));
         }
+        let path = mounted.path.clone();
         let lease = mounted
             .lease
             .take()
             .ok_or(ProjectError::Invalid("project lease missing"))?;
-        let mut project = match Arc::try_unwrap(lease) {
+        let project = match Arc::try_unwrap(lease) {
             Ok(project) => project,
             Err(lease) => {
                 mounted.lease = Some(lease);
                 return Err(ProjectError::Busy);
             }
         };
-        let result = (|| {
+        let result = (|| -> Result<String, ProjectError> {
             let source = project.run(run_id)?;
             if !source
                 .metrics
@@ -1387,15 +1399,32 @@ impl Studio {
             config.run_id = id.clone();
             config.branch = format!("{}-derived", config.branch);
             config.parent_run = Some(run_id.to_owned());
-            project.save_run(&Run {
+            let workspace = project
+                .load_scene()?
+                .ok_or(ProjectError::Invalid("missing project workspace"))?;
+            let session = project.into_save_session(workspace.document, workspace.workflow)?;
+            let mut coordinator =
+                pensieve_application::save_generation::Coordinator::new(session, true, None);
+            coordinator.session_mut().queue_run(Run {
                 config,
                 metrics: Vec::new(),
                 evaluations: Vec::new(),
-            })?;
+            });
+            coordinator.request(SaveSource::Manual)?;
+            coordinator.wait()?;
+            drop(coordinator);
+            let reopened = Project::open(&path)?;
+            mounted.metadata = reopened.metadata().clone();
+            mounted.lease = Some(Arc::new(reopened));
             Ok(id)
         })();
-        mounted.metadata = project.metadata().clone();
-        mounted.lease = Some(Arc::new(project));
+        if result.is_err() && mounted.lease.is_none() {
+            mounted.lease = Project::open(&path).ok().map(Arc::new);
+            mounted.reader = mounted.lease.is_none();
+            if let Some(lease) = &mounted.lease {
+                mounted.metadata = lease.metadata().clone();
+            }
+        }
         if result.is_ok() {
             self.invalidate_training_run_cache();
         }
@@ -1409,7 +1438,7 @@ impl Studio {
         let mounted = self
             .document
             .mounted
-            .as_mut()
+            .as_ref()
             .ok_or(ProjectError::Invalid("project lease missing"))?;
         if mounted.reader {
             return Err(ProjectError::Invalid("read-only project"));
@@ -1418,11 +1447,32 @@ impl Studio {
             .lease
             .as_ref()
             .ok_or(ProjectError::Invalid("project lease missing"))?;
-        let position = project.checkpoint_position(run_id, step)?;
-        if self.viewer.resolve(position.version).is_err() {
+        let loaded = project.load_checkpoint_verified(run_id, step)?;
+        let run = project.run(run_id)?;
+        if let Some(position) = loaded.position.as_ref()
+            && self.viewer.resolve(position.version).is_err()
+        {
             return Err(ProjectError::Invalid("checkpoint asset is not mounted"));
         }
+        let config = pensieve_application::TrainingConfig {
+            sample: run.config.sample,
+            max_steps: run.config.max_steps,
+            rates: run.config.rates,
+        };
+        let workspace = self.training.get_or_insert_default();
+        workspace
+            .start_resumed(
+                self.viewer.share_gpu(),
+                &self.brush,
+                config,
+                loaded,
+                project.clone(),
+            )
+            .map_err(|_| ProjectError::Invalid("checkpoint trainer restore"))?;
         self.run_selected = Some(run_id.to_owned());
+        // Exact resume owns a fixed-topology worker even in builds where the
+        // synthetic training capability is unavailable. Keep the History Dock
+        // click on the real training panel so the restored payload is visible.
         self.open_work_panel(WorkPanel::Training);
         Ok(())
     }
@@ -1755,9 +1805,6 @@ impl Studio {
         if self.document.saving.is_some() {
             return SaveAvailability::disabled("exit.save_busy");
         }
-        if self.exit_active_task() {
-            return SaveAvailability::disabled("exit.task_active");
-        }
         if self.scene_read_only() {
             return SaveAvailability::disabled("exit.save_readonly");
         }
@@ -1806,25 +1853,130 @@ impl Studio {
         }
     }
 
+    fn publish_checkpoint(
+        &mut self,
+        snapshot: pensieve_engine::checkpoint::Snapshot,
+        loaded: LoadedCheckpoint,
+    ) -> Result<(), ProjectError> {
+        let mounted = self
+            .document
+            .mounted
+            .as_mut()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        if mounted.reader {
+            return Err(ProjectError::Invalid("read-only project"));
+        }
+        let path = mounted.path.clone();
+        let project = mounted
+            .lease
+            .as_ref()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        if !self.checkpoint_write_failure
+            && project
+                .load_checkpoint(&loaded.contract, loaded.clip, snapshot.manifest.step)?
+                .is_some_and(|bytes| bytes == loaded.bytes)
+        {
+            return Ok(());
+        }
+        let lease = mounted
+            .lease
+            .take()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        let project = match Arc::try_unwrap(lease) {
+            Ok(project) => project,
+            Err(lease) => {
+                mounted.lease = Some(lease);
+                return Err(ProjectError::Busy);
+            }
+        };
+        let result = match project.prepare_checkpoint(
+            &loaded.contract,
+            loaded.clip,
+            &snapshot,
+            loaded.bytes,
+        ) {
+            Ok(checkpoint) if self.checkpoint_write_failure => {
+                project.publish_checkpoint_with(checkpoint, |_| false, |_, _| Ok(()))
+            }
+            Ok(checkpoint) => project.publish_checkpoint(checkpoint),
+            Err(error) => Err(error),
+        };
+        let reopened = Project::open(&path).ok().map(Arc::new);
+        match result {
+            Ok(()) => {
+                mounted.lease = reopened;
+                Ok(())
+            }
+            Err(error) => {
+                mounted.lease = reopened;
+                Err(error)
+            }
+        }
+    }
+
     fn cancel_exit_tasks(&mut self) -> bool {
         if let Some(load) = &self.load {
             load.cancel();
         }
-        if let Some(training) = &mut self.training
-            && training.is_active()
-            && training.stop_for_exit().is_err()
+        let mut training_checkpoint = None;
+        if let Some(training) = &mut self.training {
+            if training.safe_checkpoint_failed() {
+                self.exit_guard.set_error("exit.safe_checkpoint_failed");
+                return false;
+            }
+            if training.is_active() && training.stop_for_exit().is_err() {
+                training.mark_safe_checkpoint_failed();
+                self.exit_guard.set_error("exit.safe_checkpoint_failed");
+                return false;
+            }
+            training_checkpoint = training.safe_checkpoint_parts();
+            if training_checkpoint.is_none() && training.is_active() {
+                training.mark_safe_checkpoint_failed();
+                self.exit_guard.set_error("exit.safe_checkpoint_failed");
+                return false;
+            }
+        }
+        let mut photo_checkpoint = None;
+        if let Some(photos) = &mut self.photos {
+            if photos.safe_checkpoint_failed() {
+                self.exit_guard.set_error("exit.safe_checkpoint_failed");
+                return false;
+            }
+            if photos.is_active() && photos.stop_for_exit().is_err() {
+                photos.mark_safe_checkpoint_failed();
+                self.exit_guard.set_error("exit.safe_checkpoint_failed");
+                return false;
+            }
+            if photos.is_active() || photos.safe_checkpoint_failed() {
+                self.exit_guard.set_error("exit.safe_checkpoint_failed");
+                return false;
+            }
+            photo_checkpoint = photos.safe_checkpoint_parts();
+            if photo_checkpoint.is_none() && photos.is_active() {
+                photos.mark_safe_checkpoint_failed();
+                self.exit_guard.set_error("exit.safe_checkpoint_failed");
+                return false;
+            }
+        }
+        if let Some((snapshot, loaded)) = training_checkpoint
+            && self.publish_checkpoint(snapshot, loaded).is_err()
         {
+            if let Some(training) = &mut self.training {
+                training.mark_safe_checkpoint_failed();
+            }
+            self.exit_guard.set_error("exit.safe_checkpoint_failed");
+            return false;
+        }
+        if let Some((snapshot, loaded)) = photo_checkpoint
+            && self.publish_checkpoint(snapshot, loaded).is_err()
+        {
+            if let Some(photos) = &mut self.photos {
+                photos.mark_safe_checkpoint_failed();
+            }
             self.exit_guard.set_error("exit.safe_checkpoint_failed");
             return false;
         }
         self.training = None;
-        if let Some(photos) = &mut self.photos
-            && photos.is_active()
-            && photos.stop_for_exit().is_err()
-        {
-            self.exit_guard.set_error("exit.safe_checkpoint_failed");
-            return false;
-        }
         self.photos = None;
         self.work_panel = None;
         self.overwrite = None;
@@ -2236,6 +2388,7 @@ pub(crate) struct Studio {
     pub(crate) sampled_request: Option<ModelRequest>,
     #[cfg(test)]
     pub(crate) sampled_training: Option<Arc<pensieve_viewport::live::Request>>,
+    checkpoint_write_failure: bool,
     preview: Preview,
     pub(crate) assets: pensieve_gpu::AssetStore,
     pub(crate) load: Option<Load>,
@@ -2605,6 +2758,7 @@ impl Studio {
             sampled_request: None,
             #[cfg(test)]
             sampled_training: None,
+            checkpoint_write_failure: false,
             preview,
             assets,
             load: None,
@@ -2667,7 +2821,11 @@ impl Studio {
     }
 
     fn open_work_panel(&mut self, panel: WorkPanel) {
-        let panel = if panel == WorkPanel::Training && !Self::synthetic_training_available() {
+        let resumed_training = panel == WorkPanel::Training && self.training.is_some();
+        let panel = if panel == WorkPanel::Training
+            && !Self::synthetic_training_available()
+            && !resumed_training
+        {
             WorkPanel::Photos
         } else {
             panel
@@ -3768,6 +3926,12 @@ impl Studio {
 
     #[cfg(test)]
     #[allow(dead_code)]
+    pub(crate) fn test_invalidate_training_run_cache(&mut self) {
+        self.invalidate_training_run_cache();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn test_warning(&self) -> Option<&'static str> {
         self.shell.warning
     }
@@ -3932,6 +4096,34 @@ impl Studio {
     #[allow(dead_code)]
     pub(crate) fn test_training_run_cards(&mut self) -> Result<Vec<RunCard>, String> {
         self.training_run_cards().map_err(|error| error.to_string())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_resumed_training_step(&self) -> Option<u32> {
+        self.training
+            .as_ref()
+            .and_then(training::Workspace::resumed_checkpoint_step)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_stop_training_for_exit(&mut self) -> Result<(), &'static str> {
+        self.training
+            .as_mut()
+            .map_or(Ok(()), training::Workspace::stop_for_exit)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_cancel_exit_tasks(&mut self) -> bool {
+        self.cancel_exit_tasks()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_inject_checkpoint_write_failure(&mut self, enabled: bool) {
+        self.checkpoint_write_failure = enabled;
     }
 
     #[cfg(test)]
@@ -6008,7 +6200,7 @@ impl eframe::App for Studio {
                     }
                 }
                 ExitAction::Save => {
-                    if self.exit_save_availability().enabled {
+                    if self.exit_save_availability().enabled && self.cancel_exit_tasks() {
                         self.begin_save(None, true, SaveSource::Close);
                     }
                 }

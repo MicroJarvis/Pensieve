@@ -200,6 +200,7 @@ impl SaveSession {
     pub fn dirty_runs(&self) -> impl Iterator<Item = &Run> {
         self.runs.values().map(|(_, r)| r.as_ref())
     }
+
     /// For operational diagnostics only. Never copy or mutate this working file.
     pub fn live_database(&self) -> PathBuf {
         self.live.path().join("project.db")

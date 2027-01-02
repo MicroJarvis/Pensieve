@@ -12,7 +12,9 @@ use pensieve_application::{
     },
 };
 use pensieve_core::Cancellation;
-use pensieve_engine::checkpoint::Snapshot;
+use pensieve_engine::checkpoint::{Contract, Snapshot};
+use pensieve_project::checkpoint::LoadedCheckpoint;
+use pensieve_scene::camera::ClipPlanes;
 use pensieve_ui::training::{TelemetryCurve, TrainingImage, telemetry_curve};
 use pensieve_viewport::{
     Navigation,
@@ -22,7 +24,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    thread::JoinHandle,
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
@@ -102,6 +104,9 @@ struct Mailbox {
     photo_budget_recovery: bool,
     photo_edit: Option<pensieve_application::editing::EditScheduler<(), (), ()>>,
     photo_checkpoint: Option<Snapshot>,
+    photo_checkpoint_payload: Option<Vec<u8>>,
+    photo_checkpoint_contract: Option<Contract>,
+    photo_checkpoint_clip: Option<ClipPlanes>,
 }
 struct Preview {
     shared: Arc<Mutex<Mailbox>>,
@@ -211,6 +216,22 @@ impl Observer for Preview {
         Ok(())
     }
 
+    fn photo_checkpoint_locked(
+        &mut self,
+        config: TrainingConfig,
+        snapshot: &Snapshot,
+        payload: &[u8],
+        contract: &Contract,
+        clip: ClipPlanes,
+    ) -> Result<(), Error> {
+        self.photo_snapshot_locked(config, snapshot)?;
+        let mut mailbox = self.shared.lock().unwrap();
+        mailbox.photo_checkpoint_payload = Some(payload.to_vec());
+        mailbox.photo_checkpoint_contract = Some(contract.clone());
+        mailbox.photo_checkpoint_clip = Some(clip);
+        Ok(())
+    }
+
     fn photo_snapshot_budget_recovery(&mut self) {
         let mut mailbox = self.shared.lock().unwrap();
         mailbox.photo_edit = None;
@@ -289,6 +310,9 @@ impl Worker {
             photo_budget_recovery: false,
             photo_edit: None,
             photo_checkpoint: None,
+            photo_checkpoint_payload: None,
+            photo_checkpoint_contract: None,
+            photo_checkpoint_clip: None,
         }));
         let cancel = Cancellation::default();
         let mut preview = Preview {
@@ -360,6 +384,7 @@ pub(super) struct Workspace {
     hide_requested: bool,
     photo_budget_dialog: bool,
     checkpoint_step: Option<u32>,
+    safe_checkpoint_failed: bool,
     pub(super) controls: pensieve_ui::CameraControls,
 }
 
@@ -401,13 +426,39 @@ impl Default for Workspace {
             hide_requested: false,
             photo_budget_dialog: false,
             checkpoint_step: None,
+            safe_checkpoint_failed: false,
             controls: Default::default(),
         }
     }
 }
 
 impl Workspace {
+    pub(super) fn mark_safe_checkpoint_failed(&mut self) {
+        self.safe_checkpoint_failed = true;
+    }
+
+    pub(super) fn safe_checkpoint_failed(&self) -> bool {
+        self.safe_checkpoint_failed
+    }
+
+    pub(super) fn safe_checkpoint_parts(&self) -> Option<(Snapshot, LoadedCheckpoint)> {
+        let worker = self.worker.as_ref()?;
+        let mailbox = worker.shared.lock().unwrap();
+        let snapshot = mailbox.photo_checkpoint.clone()?;
+        let checkpoint = LoadedCheckpoint {
+            contract: mailbox.photo_checkpoint_contract.clone()?,
+            clip: mailbox.photo_checkpoint_clip?,
+            position: None,
+            step: snapshot.manifest.step,
+            bytes: mailbox.photo_checkpoint_payload.clone()?,
+        };
+        Some((snapshot, checkpoint))
+    }
+
     pub(super) fn is_active(&self) -> bool {
+        if self.safe_checkpoint_failed {
+            return true;
+        }
         self.worker.as_ref().is_some_and(|worker| {
             worker
                 .thread
@@ -420,6 +471,9 @@ impl Workspace {
     /// live photo worker during close or project switch. The worker retains
     /// the immutable snapshot in its mailbox until this method observes it.
     pub(super) fn stop_for_exit(&mut self) -> Result<(), &'static str> {
+        if self.safe_checkpoint_failed {
+            return Err("safe photo checkpoint previously failed");
+        }
         let Some(worker) = &mut self.worker else {
             return Ok(());
         };
@@ -434,11 +488,17 @@ impl Workspace {
         if let Some(thread) = &worker.thread {
             thread.thread().unpark();
         }
-        let thread = worker.thread.take().ok_or("photo worker missing")?;
-        let _ = thread.join().map_err(|_| "photo worker terminated")?;
+        while worker
+            .thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+        {
+            thread::park_timeout(Duration::from_millis(1));
+        }
         let checkpoint = worker.shared.lock().unwrap().photo_checkpoint.clone();
         self.checkpoint_step = checkpoint.map(|snapshot| snapshot.manifest.step);
         if self.checkpoint_step.is_none() {
+            self.safe_checkpoint_failed = true;
             return Err("safe photo checkpoint was not captured");
         }
         Ok(())
@@ -1494,6 +1554,9 @@ mod tests {
             photo_budget_recovery: false,
             photo_edit: None,
             photo_checkpoint: None,
+            photo_checkpoint_payload: None,
+            photo_checkpoint_contract: None,
+            photo_checkpoint_clip: None,
         }));
         let cancel = Cancellation::default();
         let summary = InspectionSummary {

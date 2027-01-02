@@ -3,8 +3,14 @@
 use super::{BrushViewer, Gpu, Handles, egui, egui_wgpu, preview, shell::TrainingTaskState};
 use pensieve_application::{
     RunState, SessionError, StepOutcome, TrainingConfig, TrainingFailure, TrainingSession,
+    dataset::{Dataset, context::Inputs},
     scheduling::{Priority, ScheduledWork, TrainingScheduler, Work},
 };
+use pensieve_brush::BrushLoader;
+use pensieve_engine::{ModelRevision, checkpoint::Cursor, retrain::Schedule};
+use pensieve_project::Project;
+use pensieve_project::checkpoint::LoadedCheckpoint;
+use pensieve_scene::PointVersion;
 use pensieve_ui::training::{Action, TelemetryCurve, TrainingImage, panel, telemetry_curve};
 use pensieve_viewport::{
     Navigation,
@@ -36,6 +42,8 @@ struct Run {
     sequence: u64,
     error: Option<String>,
     closed: bool,
+    resumed_checkpoint: Option<LoadedCheckpoint>,
+    checkpoint: Option<(pensieve_engine::checkpoint::Snapshot, LoadedCheckpoint)>,
 }
 
 impl Run {
@@ -57,6 +65,34 @@ impl Run {
             sequence: 0,
             error: None,
             closed: false,
+            resumed_checkpoint: None,
+            checkpoint: None,
+        })
+    }
+
+    fn start_resumed(
+        config: TrainingConfig,
+        checkpoint: LoadedCheckpoint,
+    ) -> Result<Self, SessionError> {
+        let mut session = TrainingSession::new(config, ())?;
+        session.resume_at(checkpoint.step)?;
+        let frames = Latest::new(session.session_id());
+        Ok(Self {
+            scheduler: TrainingScheduler::new(session),
+            active: None,
+            frames,
+            sample: None,
+            curve: Arc::new(Mutex::new(TelemetryCurve::default())),
+            camera: Navigation::default(),
+            rendered: None,
+            requested_plan: None,
+            camera_changed_at: Instant::now(),
+            viewport: SIZE,
+            sequence: 0,
+            error: None,
+            closed: false,
+            resumed_checkpoint: Some(checkpoint),
+            checkpoint: None,
         })
     }
 
@@ -272,6 +308,23 @@ fn produce(
         let session = run.scheduler.session();
         (session.session_id(), session.config())
     };
+    if let Some(sample) = shared
+        .lock()
+        .unwrap()
+        .resumed_checkpoint
+        .as_ref()
+        .and_then(|checkpoint| checkpoint.position.as_ref())
+        .map(|position| Telemetry {
+            step: position.training_step,
+            revision: position.version.data,
+            loss: Some(f32::from_bits(position.loss_bits)),
+            elapsed: Duration::ZERO,
+        })
+    {
+        let mut run = shared.lock().unwrap();
+        run.sample = Some(sample);
+        run.curve.lock().unwrap().push(sample);
+    }
     let mut trainer = brush.trainer(session, config.max_steps, config.rates)?;
     let start = Instant::now();
     loop {
@@ -344,6 +397,111 @@ fn produce(
     }
 }
 
+fn produce_resumed_fixed(
+    shared: &Mutex<Run>,
+    brush: BrushViewer,
+    gpu: Arc<Gpu>,
+    project: Arc<Project>,
+    checkpoint: LoadedCheckpoint,
+) -> Result<(), Error> {
+    let run = project.run(&checkpoint.contract.binding.run.to_string())?;
+    let data = project.dataset(&run.config.dataset_id)?;
+    let dataset = Dataset::synthetic(
+        &data.reconstruction()?,
+        &data.index().root,
+        checkpoint.clip,
+        &data.index().sampling.validation,
+    )?;
+    let seed = checkpoint
+        .contract
+        .seed
+        .ok_or("fixed resume missing sampler seed")?;
+    let stream = dataset.prefetch(Cursor { seed, position: 0 }, 2, Box::new(BrushLoader))?;
+    let asset = project.gaussian_asset(PointVersion {
+        asset: pensieve_core::AssetId(checkpoint.contract.binding.asset),
+        topology: 0,
+        data: 0,
+    })?;
+    let schedule = Schedule {
+        initial: run.config.rates,
+        position_end: checkpoint.contract.schedule.position_end,
+        steps: run.config.max_steps,
+    };
+    let mut trainer = brush.fixed_trainer(asset.points.parameters().clone(), schedule)?;
+    let split = checkpoint.contract.split_step;
+    let mut gate = trainer
+        .owned_step_boundary(
+            &gpu,
+            checkpoint.contract.binding.clone(),
+            Box::new(stream),
+            split,
+        )
+        .map_err(|error| format!("resumed checkpoint boundary: {error:?}"))?;
+    Inputs::Shuffled(&dataset)
+        .restore(&mut gate, &checkpoint.bytes, 5)
+        .map_err(|error| format!("resumed checkpoint restore: {error:?}"))?;
+    loop {
+        let stopped = {
+            let run = shared.lock().unwrap();
+            !run.running() || (run.state() == RunState::Completed && run.sample.is_none())
+        };
+        if stopped {
+            let state = gate
+                .lock_snapshot()
+                .map_err(|error| format!("resumed checkpoint lock: {error:?}"))?;
+            let bytes = Inputs::Shuffled(&dataset)
+                .capture(&gate)
+                .map_err(|error| format!("resumed checkpoint capture: {error:?}"))?;
+            let loaded = LoadedCheckpoint {
+                contract: gate.contract().clone(),
+                clip: checkpoint.clip,
+                position: None,
+                step: state.manifest.step,
+                bytes,
+            };
+            shared.lock().unwrap().checkpoint = Some((state, loaded));
+            return Ok(());
+        }
+        let mut run = shared.lock().unwrap();
+        let plan = preview::policy(&gpu, run.viewport, false);
+        let Some(ticket) = run.dispatch_with_plan(false, plan) else {
+            drop(run);
+            thread::park_timeout(Duration::from_millis(16));
+            continue;
+        };
+        match *ticket.work() {
+            Work::Train => {
+                let task = ticket.training_task().unwrap();
+                drop(run);
+                let result = (|| {
+                    gate.begin_step()?;
+                    let report = gate.finish_step()?;
+                    gate.flush()?;
+                    Ok::<_, pensieve_engine::checkpoint::Rejection>(StepOutcome {
+                        revision: Some(ModelRevision(u64::from(report.step))),
+                        loss: Some(report.loss),
+                        visible: Some(report.visible),
+                    })
+                })()
+                .map_err(|error| {
+                    TrainingFailure::Message(format!("resumed checkpoint step: {error:?}"))
+                });
+                shared
+                    .lock()
+                    .unwrap()
+                    .complete_step(&ticket, result, Duration::ZERO);
+                let _ = task;
+            }
+            Work::Render { .. } => {
+                run.scheduler.cancel_pending(Priority::Camera);
+                run.scheduler.complete_checked(&ticket, false);
+                run.active = None;
+            }
+            _ => unreachable!("only camera and training requests"),
+        }
+    }
+}
+
 fn render(
     trainer: &dyn pensieve_brush::LiveTrainer,
     owner: &Handles,
@@ -369,6 +527,30 @@ impl Worker {
             max_steps: 30_000,
             ..Default::default()
         })?;
+        Self::spawn(gpu, brush, run, None)
+    }
+
+    fn start_resumed(
+        gpu: Arc<Gpu>,
+        brush: &BrushViewer,
+        config: TrainingConfig,
+        checkpoint: LoadedCheckpoint,
+        project: Arc<Project>,
+    ) -> Result<Self, Error> {
+        Self::spawn(
+            gpu,
+            brush,
+            Run::start_resumed(config, checkpoint)?,
+            Some(project),
+        )
+    }
+
+    fn spawn(
+        gpu: Arc<Gpu>,
+        brush: &BrushViewer,
+        run: Run,
+        project: Option<Arc<Project>>,
+    ) -> Result<Self, Error> {
         let shared = Arc::new(Mutex::new(run));
         let initial = preview::policy(&gpu, SIZE, false).size;
         let pool = preview::Pool::new(&gpu, initial)?;
@@ -376,10 +558,23 @@ impl Worker {
         let owner = gpu.handles().clone();
         let brush = brush.clone();
         let worker_gpu = gpu.clone();
+        let resumed = project.zip(
+            shared
+                .lock()
+                .unwrap()
+                .resumed_checkpoint
+                .clone()
+                .filter(|checkpoint| checkpoint.contract.seed.is_some()),
+        );
         let thread = thread::Builder::new()
             .name("training".into())
             .spawn(move || {
-                if let Err(error) = produce(&worker, brush, owner, worker_gpu, pool) {
+                let result = if let Some((project, checkpoint)) = resumed {
+                    produce_resumed_fixed(&worker, brush, worker_gpu, project, checkpoint)
+                } else {
+                    produce(&worker, brush, owner, worker_gpu, pool)
+                };
+                if let Err(error) = result {
                     worker.lock().unwrap().fail(error.to_string());
                 }
             })?;
@@ -413,10 +608,33 @@ pub(super) struct Workspace {
     error: Option<String>,
     hide_requested: bool,
     controls: pensieve_ui::CameraControls,
+    safe_checkpoint_failed: bool,
 }
 
 impl Workspace {
+    pub(super) fn start_resumed(
+        &mut self,
+        gpu: Arc<Gpu>,
+        brush: &BrushViewer,
+        config: TrainingConfig,
+        checkpoint: LoadedCheckpoint,
+        project: Arc<Project>,
+    ) -> Result<(), String> {
+        self.worker = Some(
+            Worker::start_resumed(gpu, brush, config, checkpoint, project)
+                .map_err(|error| error.to_string())?,
+        );
+        self.shown = None;
+        self.error = None;
+        self.controls.reset_view();
+        self.safe_checkpoint_failed = false;
+        Ok(())
+    }
+
     pub(super) fn is_active(&self) -> bool {
+        if self.safe_checkpoint_failed {
+            return true;
+        }
         self.worker.as_ref().is_some_and(|worker| {
             worker
                 .thread
@@ -428,6 +646,9 @@ impl Workspace {
     /// Stop the asynchronous trainer at its next scheduler boundary before
     /// the application drops the workspace during close or project switch.
     pub(super) fn stop_for_exit(&mut self) -> Result<(), &'static str> {
+        if self.safe_checkpoint_failed {
+            return Err("safe training checkpoint previously failed");
+        }
         let Some(worker) = &mut self.worker else {
             return Ok(());
         };
@@ -446,9 +667,45 @@ impl Workspace {
         if let Some(thread) = &worker.thread {
             thread.thread().unpark();
         }
-        let thread = worker.thread.take().ok_or("training worker missing")?;
-        thread.join().map_err(|_| "training worker terminated")?;
+        while worker
+            .thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+        {
+            thread::park_timeout(Duration::from_millis(1));
+        }
+        if worker.shared.lock().unwrap().checkpoint.is_none() {
+            self.safe_checkpoint_failed = true;
+            return Err("safe training checkpoint was not captured");
+        }
         Ok(())
+    }
+
+    pub(super) fn mark_safe_checkpoint_failed(&mut self) {
+        self.safe_checkpoint_failed = true;
+    }
+
+    pub(super) fn safe_checkpoint_failed(&self) -> bool {
+        self.safe_checkpoint_failed
+    }
+
+    pub(super) fn safe_checkpoint_parts(
+        &self,
+    ) -> Option<(pensieve_engine::checkpoint::Snapshot, LoadedCheckpoint)> {
+        let worker = self.worker.as_ref()?;
+        worker.shared.lock().unwrap().checkpoint.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn resumed_checkpoint_step(&self) -> Option<u32> {
+        self.worker
+            .as_ref()?
+            .shared
+            .lock()
+            .unwrap()
+            .resumed_checkpoint
+            .as_ref()
+            .map(|checkpoint| checkpoint.step)
     }
 
     pub(super) fn task_state(&self) -> Option<TrainingTaskState> {

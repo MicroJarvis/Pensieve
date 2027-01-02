@@ -135,6 +135,19 @@ pub struct CheckpointSummary {
     pub exact_resume: bool,
 }
 
+/// A checkpoint after the project reader has verified its sealed manifest,
+/// block hashes, run configuration and PCTX contract. The payload remains in
+/// its original byte representation so the training owner can hand it to the
+/// engine's restore adapter without a lossy intermediate format.
+#[derive(Clone, Debug)]
+pub struct LoadedCheckpoint {
+    pub contract: Contract,
+    pub clip: ClipPlanes,
+    pub position: Option<Position>,
+    pub step: u32,
+    pub bytes: Vec<u8>,
+}
+
 fn check_payload(
     c: &Contract,
     step: u32,
@@ -357,6 +370,41 @@ impl Project {
         Ok(Some(bytes))
     }
 
+    /// Load a published checkpoint using only its run and step. The sealed
+    /// identity supplies the candidate contract, while the project rederives
+    /// the expected identity from the live run and media before returning any
+    /// payload bytes. This is the UI-safe entry point for exact resume.
+    pub fn load_checkpoint_verified(&self, run: &str, step: u32) -> Result<LoadedCheckpoint> {
+        if self.entry.is_none() {
+            return Err(Invalid("unpublished checkpoint"));
+        }
+        if step == 0 {
+            return Err(Invalid("checkpoint step"));
+        }
+        let config = self.run(run)?.config;
+        let checkpoint = directory::read(self, &config, step)?;
+        let contract = checkpoint.index.identity.contract(&config)?;
+        let [near, far] = checkpoint
+            .index
+            .identity
+            .layout
+            .clip_bits
+            .map(f64::from_bits);
+        let clip = ClipPlanes::new(near, far).map_err(|_| Invalid("checkpoint clip"))?;
+        checkpoint
+            .index
+            .identity
+            .matches(&self.identity(&contract, clip)?)?;
+        check_payload(&contract, step, &checkpoint.bytes, None)?;
+        Ok(LoadedCheckpoint {
+            contract,
+            clip,
+            position: checkpoint.index.position,
+            step,
+            bytes: checkpoint.bytes,
+        })
+    }
+
     /// Consume this writer. A cancelled freeze or pre-commit failure must
     /// reopen from the anchor, never from the unpublished session base.
     pub fn publish_checkpoint(self, checkpoint: Checkpoint) -> Result<()> {
@@ -456,15 +504,14 @@ impl Project {
         let [near, far] = id.layout.clip_bits.map(f64::from_bits);
         let clip = ClipPlanes::new(near, far).map_err(|_| Invalid("checkpoint clip"))?;
         id.matches(&self.identity(&id.contract(&config)?, clip)?)?;
-        let steps = self.checkpoint_steps(&id.run)?;
+        let steps = directory::steps(self, &id.run)?;
         if steps.contains(&checkpoint.index.step) {
             return Err(Invalid("checkpoint already exists"));
         }
-        if let Some(&old) = steps.first() {
-            directory::read(self, &config, old)?
-                .index
-                .identity
-                .matches(id)?;
+        if let Some(&old) = steps.first()
+            && let Ok(existing) = directory::read(self, &config, old)
+        {
+            existing.index.identity.matches(id)?;
         }
         Ok(())
     }
