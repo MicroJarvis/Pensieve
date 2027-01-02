@@ -132,6 +132,7 @@ fn codec_limits_sh4_and_estimates_follow_scope() {
             points: 17,
             sh_count: 4,
         },
+        modes: None,
     };
     assert_eq!(
         inspect(&draft, input).errors,
