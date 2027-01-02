@@ -3,7 +3,7 @@
 use brush_render::Splats;
 use burn::{
     module::Param,
-    tensor::{Device, Gradients, IndexingUpdateOp::Assign, Int, Tensor, TensorData},
+    tensor::{Device, Gradients, IndexingUpdateOp::Assign, Int, Tensor, TensorData, s},
 };
 use pensieve_engine::retrain::{Plane, Planes};
 use pensieve_engine::{LearningRates, PackedGaussians, StepError};
@@ -67,26 +67,73 @@ impl<const D: usize> Moments<D> {
 impl Adam {
     pub(super) fn update<const AUDIT: bool>(
         &self,
-        mut model: Splats,
-        mut gradients: Gradients,
+        model: Splats,
+        gradients: Gradients,
         sh_square: Tensor<3>,
         rates: LearningRates,
         step: u32,
         capture: Option<&mut Capture>,
     ) -> Result<(Splats, Self), StepError> {
+        let k = model.sh_coeffs.val().dims()[1];
+        self.update_with_active_sh::<AUDIT>(
+            model, gradients, sh_square, rates, step, k, None, capture,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn update_with_active_sh<const AUDIT: bool>(
+        &self,
+        mut model: Splats,
+        mut gradients: Gradients,
+        sh_square: Tensor<3>,
+        rates: LearningRates,
+        step: u32,
+        active_sh_count: usize,
+        sh_grad_override: Option<Tensor<3>>,
+        capture: Option<&mut Capture>,
+    ) -> Result<(Splats, Self), StepError> {
         let device = model.device().inner();
         let [n, k, _] = model.sh_coeffs.val().dims();
-        if sh_square.dims() != [n, 1, 1] {
+        if sh_square.dims() != [n, 1, 1]
+            || active_sh_count == 0
+            || active_sh_count > k
+            || !matches!(active_sh_count, 1 | 4 | 9 | 16 | 25)
+        {
             return Err(StepError::MissingGradient);
         }
         let t = model
             .transforms
             .grad_remove(&mut gradients)
             .ok_or(StepError::MissingGradient)?;
-        let c = model
-            .sh_coeffs
-            .grad_remove(&mut gradients)
-            .ok_or(StepError::MissingGradient)?;
+        let c = match sh_grad_override {
+            Some(active_grad) => {
+                if active_grad.dims() != [n, active_sh_count, 3] {
+                    return Err(StepError::MissingGradient);
+                }
+                if active_sh_count < k {
+                    let zeros = Tensor::<3>::zeros([n, k - active_sh_count, 3], &device);
+                    Tensor::cat(vec![active_grad, zeros], 1)
+                } else {
+                    active_grad
+                }
+            }
+            None => {
+                let raw = model
+                    .sh_coeffs
+                    .grad_remove(&mut gradients)
+                    .ok_or(StepError::MissingGradient)?;
+                if raw.dims() != [n, k, 3] {
+                    return Err(StepError::MissingGradient);
+                }
+                if active_sh_count < k {
+                    let active = raw.slice(s![.., 0..active_sh_count, ..]);
+                    let zeros = Tensor::<3>::zeros([n, k - active_sh_count, 3], &device);
+                    Tensor::cat(vec![active, zeros], 1)
+                } else {
+                    raw
+                }
+            }
+        };
         let o = model
             .raw_opacities
             .grad_remove(&mut gradients)
@@ -104,8 +151,11 @@ impl Adam {
         let mut columns = [rates.position as f32; 10];
         columns[3..7].fill(rates.rotation as f32);
         columns[7..].fill(rates.scale as f32);
-        let mut bands = vec![rates.color_rest as f32; k];
+        let mut bands = vec![0.0_f32; k];
         bands[0] = rates.color_dc as f32;
+        for slot in bands.iter_mut().take(active_sh_count).skip(1) {
+            *slot = rates.color_rest as f32;
+        }
         model.transforms = transform.apply(
             step,
             model.transforms,

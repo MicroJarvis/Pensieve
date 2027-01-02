@@ -250,6 +250,57 @@ fn adam_second_moment_prune_caps_degradation_and_floor() {
     );
 }
 
+#[test]
+fn progressive_sh_schedule_across_step_budgets() {
+    use crate::{
+        DEFAULT_PHOTO_SH_DEGREE, active_sh_degree_for_step, sh_coeffs_for_degree,
+        sh_degree_interval_for_total_steps,
+    };
+
+    assert_eq!(DEFAULT_PHOTO_SH_DEGREE, 3);
+    assert_eq!(sh_coeffs_for_degree(0), 1);
+    assert_eq!(sh_coeffs_for_degree(1), 4);
+    assert_eq!(sh_coeffs_for_degree(2), 9);
+    assert_eq!(sh_coeffs_for_degree(3), 16);
+
+    // Budget-adaptive interval: (total_steps / 4).clamp(150, 1_000).
+    assert_eq!(sh_degree_interval_for_total_steps(80), 150);
+    assert_eq!(sh_degree_interval_for_total_steps(400), 150);
+    assert_eq!(sh_degree_interval_for_total_steps(600), 150);
+    assert_eq!(sh_degree_interval_for_total_steps(1_000), 250);
+    assert_eq!(sh_degree_interval_for_total_steps(3_000), 750);
+    assert_eq!(sh_degree_interval_for_total_steps(4_000), 1_000);
+    assert_eq!(sh_degree_interval_for_total_steps(7_000), 1_000);
+    assert_eq!(sh_degree_interval_for_total_steps(30_000), 1_000);
+
+    // Fast 1,000-step ramp: 0..250 -> deg 0, 250..500 -> deg 1, 500..750 -> deg 2, 750..1000 -> deg 3.
+    let fast_interval = sh_degree_interval_for_total_steps(1_000);
+    assert_eq!(active_sh_degree_for_step(0, fast_interval, 3), 0);
+    assert_eq!(active_sh_degree_for_step(249, fast_interval, 3), 0);
+    assert_eq!(active_sh_degree_for_step(250, fast_interval, 3), 1);
+    assert_eq!(active_sh_degree_for_step(499, fast_interval, 3), 1);
+    assert_eq!(active_sh_degree_for_step(500, fast_interval, 3), 2);
+    assert_eq!(active_sh_degree_for_step(749, fast_interval, 3), 2);
+    assert_eq!(active_sh_degree_for_step(750, fast_interval, 3), 3);
+    assert_eq!(active_sh_degree_for_step(999, fast_interval, 3), 3);
+    assert_eq!(active_sh_degree_for_step(5_000, fast_interval, 3), 3);
+
+    // Quality 7,000-step ramp matches classic 3DGS 1,000 steps per band.
+    let quality_interval = sh_degree_interval_for_total_steps(7_000);
+    assert_eq!(active_sh_degree_for_step(999, quality_interval, 3), 0);
+    assert_eq!(active_sh_degree_for_step(1_000, quality_interval, 3), 1);
+    assert_eq!(active_sh_degree_for_step(2_000, quality_interval, 3), 2);
+    assert_eq!(active_sh_degree_for_step(3_000, quality_interval, 3), 3);
+
+    // Disabled progressive ramp (interval = 0) activates full max_degree immediately.
+    assert_eq!(active_sh_degree_for_step(0, 0, 3), 3);
+    assert_eq!(active_sh_degree_for_step(0, 0, 0), 0);
+
+    // Legacy DC-only model (max_degree = 0) stays at degree 0 for any interval.
+    assert_eq!(active_sh_degree_for_step(0, 250, 0), 0);
+    assert_eq!(active_sh_degree_for_step(999, 250, 0), 0);
+}
+
 #[cfg(target_os = "macos")]
 mod metal {
     use super::*;
@@ -980,6 +1031,246 @@ mod metal {
                     let snap10 = trainer.snapshot(10).unwrap();
                     assert_eq!(snap10.len(), trainer.num_splats());
                 }
+                drop(brush);
+                assert_four_ledgers_zero(&gpu);
+            },
+        );
+    }
+
+    #[test]
+    fn progressive_sh3_ramp_densify_and_export_roundtrip_metal() {
+        run_in_child(
+            "progressive_sh3_ramp_densify_and_export_roundtrip_metal",
+            "PENSIEVE_DENSIFY_TEST_PROGRESSIVE_SH3",
+            || {
+                use crate::BrushPly;
+                use pensieve_core::Cancellation;
+                use pensieve_io::{
+                    ply::{Import, PlyAssets},
+                    ply_export::PlyExportOptions,
+                    sog::{self, SogVersion, SogWriteOptions},
+                };
+                use pensieve_scene::{AssetId, AssetPoints};
+
+                let (gpu, brush) = open_metal();
+                let final_snap = {
+                    let (_dir, views) = make_textured_views(
+                        32,
+                        &[[-0.18, 0.0, 0.0], [0.0, 0.12, 0.0], [0.18, -0.08, 0.0]],
+                    );
+                    let n_init = 20usize;
+                    let sh_count = 16usize;
+                    let mut positions = Vec::with_capacity(n_init * 3);
+                    let mut sh = vec![0.0_f32; n_init * sh_count * 3];
+                    let mut opacity_logits = Vec::with_capacity(n_init);
+                    for i in 0..n_init {
+                        let gx = (i % 5) as f32 * 0.14 - 0.28;
+                        let gy = (i / 5) as f32 * 0.14 - 0.21;
+                        positions.extend_from_slice(&[gx, gy, 2.0]);
+                        let base = i * sh_count * 3;
+                        sh[base] = 0.2;
+                        sh[base + 1] = -0.1;
+                        sh[base + 2] = 0.15;
+                        opacity_logits.push(if i < 12 { 1.5 } else { -1.5 });
+                    }
+                    let seed = SplatFields {
+                        positions,
+                        rotations_wxyz: [1.0, 0.0, 0.0, 0.0].repeat(n_init),
+                        log_scales: [-2.1, -2.0, -1.9].repeat(n_init),
+                        sh,
+                        opacity_logits,
+                        sh_count,
+                    };
+
+                    let cfg = DensificationConfig {
+                        enabled: true,
+                        refine_start: 4,
+                        refine_every: 4,
+                        refine_stop: 8,
+                        growth_grad_threshold: 1e-6,
+                        split_scale_fraction: 0.01,
+                        growth_select_fraction: 0.25,
+                        prune_opacity_threshold: 0.005,
+                        max_world_scale_multiplier: 10.0,
+                        max_screen_radius: 0.5,
+                        max_splats: 64,
+                        min_splats: 4,
+                        adam_prune_fraction: 0.10,
+                        opacity_reset_every: 0,
+                        opacity_reset_stop: 0,
+                        opacity_reset_value: 0.12,
+                        ssim_weight: DEFAULT_SSIM_WEIGHT,
+                    };
+                    let mut trainer = brush
+                        .photo_trainer(401, seed)
+                        .unwrap()
+                        .with_densification(cfg)
+                        .unwrap()
+                        .with_sh_degree_interval(2);
+                    assert_eq!(trainer.max_sh_degree(), 3);
+                    assert_eq!(trainer.sh_degree_interval(), 2);
+
+                    let rates = LearningRates {
+                        color_rest: test_rates().color_dc / 20.0,
+                        ..test_rates()
+                    };
+                    let band_nonzero = |values: &[f32], n: usize, lo: usize, hi: usize| -> usize {
+                        let mut count = 0usize;
+                        for p in 0..n {
+                            for b in lo..hi {
+                                let idx = (p * sh_count + b) * 3;
+                                if values[idx..idx + 3].iter().any(|v| v.to_bits() != 0) {
+                                    count += 1;
+                                }
+                            }
+                        }
+                        count
+                    };
+
+                    // Steps 1..=2: active_sh_degree == 0 (DC only).
+                    for step in 0..2 {
+                        assert_eq!(trainer.active_sh_degree(), 0);
+                        let m = trainer.step(&views[step % views.len()], rates).unwrap();
+                        assert!(m.loss.is_finite());
+                    }
+                    let snap2 = trainer.snapshot(2).unwrap();
+                    assert_eq!(snap2.sh_count(), sh_count);
+                    assert_eq!(band_nonzero(snap2.sh(), snap2.len(), 1, 16), 0);
+                    let m2 = read_vec(
+                        &trainer
+                            .adam
+                            .color
+                            .as_ref()
+                            .unwrap()
+                            .first
+                            .clone()
+                            .flatten(0, 2),
+                    )
+                    .unwrap();
+                    assert_eq!(band_nonzero(&m2, snap2.len(), 1, 16), 0);
+
+                    // Steps 3..=4: active_sh_degree == 1 (bands 0..4), refine at step 4.
+                    for step in 2..4 {
+                        assert_eq!(trainer.active_sh_degree(), 1);
+                        let m = trainer.step(&views[step % views.len()], rates).unwrap();
+                        assert!(m.loss.is_finite());
+                    }
+                    let summary4 = trainer.last_refine().unwrap();
+                    assert_eq!(summary4.step, 4);
+                    assert!(summary4.cloned + summary4.split > 0 || summary4.pruned > 0);
+                    let snap4 = trainer.snapshot(4).unwrap();
+                    let n4 = snap4.len();
+                    assert_eq!(snap4.sh_count(), sh_count);
+                    assert!(
+                        band_nonzero(snap4.sh(), n4, 1, 4) > 0,
+                        "expected degree-1 SH bands updated by step 4"
+                    );
+                    assert_eq!(
+                        band_nonzero(snap4.sh(), n4, 4, 16),
+                        0,
+                        "inactive degree 2-3 SH bands must remain strictly zero at step 4"
+                    );
+                    assert_eq!(
+                        trainer.adam.color.as_ref().unwrap().first.dims(),
+                        [n4, sh_count, 3]
+                    );
+                    assert_eq!(
+                        trainer.adam.color.as_ref().unwrap().second.dims(),
+                        [n4, 1, 1]
+                    );
+
+                    // Steps 5..=6: active_sh_degree == 2 (bands 0..9).
+                    for step in 4..6 {
+                        assert_eq!(trainer.active_sh_degree(), 2);
+                        let m = trainer.step(&views[step % views.len()], rates).unwrap();
+                        assert!(m.loss.is_finite());
+                    }
+                    let snap6 = trainer.snapshot(6).unwrap();
+                    assert!(
+                        band_nonzero(snap6.sh(), snap6.len(), 4, 9) > 0,
+                        "expected degree-2 SH bands updated by step 6"
+                    );
+                    assert_eq!(
+                        band_nonzero(snap6.sh(), snap6.len(), 9, 16),
+                        0,
+                        "inactive degree-3 SH bands must remain strictly zero at step 6"
+                    );
+
+                    // Steps 7..=8: active_sh_degree == 3 (all 16 bands), refine at step 8.
+                    for step in 6..8 {
+                        assert_eq!(trainer.active_sh_degree(), 3);
+                        let m = trainer.step(&views[step % views.len()], rates).unwrap();
+                        assert!(m.loss.is_finite());
+                    }
+                    let snap8 = trainer.snapshot(8).unwrap();
+                    let n8 = snap8.len();
+                    assert_eq!(snap8.sh_count(), sh_count);
+                    assert!(
+                        band_nonzero(snap8.sh(), n8, 9, 16) > 0,
+                        "expected degree-3 SH bands updated by step 8"
+                    );
+                    assert_eq!(
+                        trainer.adam.color.as_ref().unwrap().first.dims(),
+                        [n8, sh_count, 3]
+                    );
+                    assert_eq!(
+                        trainer.adam.color.as_ref().unwrap().second.dims(),
+                        [n8, 1, 1]
+                    );
+                    snap8
+                };
+
+                // Verify PLY and SOG v2/v3 export/re-import preserve all 16 SH bands.
+                let export_dir = tempfile::tempdir().unwrap();
+                let cancel = Cancellation::default();
+                let points = AssetPoints::trained(AssetId(401), final_snap.clone(), 8).unwrap();
+                let point_snap = points.snapshot_at(points.version()).unwrap();
+                let ply_path = export_dir.path().join("sh3.ply");
+                BrushPly::write_snapshot(
+                    &point_snap,
+                    &ply_path,
+                    PlyExportOptions::default(),
+                    &cancel,
+                )
+                .unwrap();
+                let ply_bytes = std::fs::read(&ply_path).unwrap();
+                let mut ply_assets = PlyAssets::default();
+                ply_assets
+                    .import(Import::New(AssetId(402)), &ply_bytes, &BrushPly)
+                    .unwrap();
+                let ply_model = ply_assets.get(AssetId(402)).unwrap().parameters();
+                assert_eq!(ply_model.len(), final_snap.len());
+                assert_eq!(ply_model.sh_count(), 16);
+                for (a, b) in ply_model.sh().iter().zip(final_snap.sh()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "PLY SH3 round-trip mismatch");
+                }
+
+                for version in [SogVersion::V2, SogVersion::V3] {
+                    let sog_path = export_dir
+                        .path()
+                        .join(format!("sh3_v{}.sog", version.number()));
+                    sog::write(&sog_path, &final_snap, SogWriteOptions { version }, &cancel)
+                        .unwrap();
+                    let decoded = sog::read(&sog_path).unwrap();
+                    assert_eq!(decoded.model.len(), final_snap.len());
+                    assert_eq!(decoded.model.sh_count(), 16);
+                    assert!(decoded.model.sh().iter().all(|v| v.is_finite()));
+                    let rest_nonzero = decoded
+                        .model
+                        .sh()
+                        .as_chunks::<{ 16 * 3 }>()
+                        .0
+                        .iter()
+                        .flat_map(|row| row[3..].iter())
+                        .filter(|v| v.abs() > 1e-6)
+                        .count();
+                    assert!(
+                        rest_nonzero > 0,
+                        "SOG v{} lost higher-order SH coefficients",
+                        version.number()
+                    );
+                }
+
                 drop(brush);
                 assert_four_ledgers_zero(&gpu);
             },

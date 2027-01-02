@@ -21,6 +21,57 @@ use pollster::block_on;
 mod densify;
 pub use densify::{DEFAULT_SSIM_WEIGHT, DensificationConfig, MIN_SSIM_SIDE, RefineSummary};
 
+/// Default maximum spherical harmonics degree for real photo/video 3DGS training
+/// (`degree = 3` -> `16` coefficients per channel: 1 DC + 15 higher-order rest).
+pub const DEFAULT_PHOTO_SH_DEGREE: u32 = 3;
+
+/// Number of spherical harmonics coefficients per RGB channel for a given SH
+/// degree (`(degree + 1)^2`).
+pub const fn sh_coeffs_for_degree(degree: u32) -> usize {
+    let side = degree as usize + 1;
+    side * side
+}
+
+/// Compute the progressive SH degree step-up interval adapted to a run's total
+/// step budget: `(total_steps / 4).clamp(150, 1_000)`.
+///
+/// - `1,000` steps (Fast): interval `250` (0..250 deg 0, 250..500 deg 1,
+///   500..750 deg 2, 750..1000 deg 3).
+/// - `3,000` steps (Medium): interval `750`.
+/// - `7,000+` steps (Quality): interval `1,000`, matching classic 3DGS.
+pub const fn sh_degree_interval_for_total_steps(total_steps: u32) -> u32 {
+    let quarter = total_steps / 4;
+    if quarter < 150 {
+        150
+    } else if quarter > 1_000 {
+        1_000
+    } else {
+        quarter
+    }
+}
+
+/// Active spherical harmonic degree (`0..=max_degree`) at `completed_steps`
+/// before executing step `completed_steps + 1`.
+///
+/// Setting `interval == 0` disables progressive ramping and activates all
+/// `max_degree` bands from the first step.
+pub const fn active_sh_degree_for_step(
+    completed_steps: u32,
+    interval: u32,
+    max_degree: u32,
+) -> u32 {
+    if interval == 0 || max_degree == 0 {
+        max_degree
+    } else {
+        let stepped = completed_steps / interval;
+        if stepped > max_degree {
+            max_degree
+        } else {
+            stepped
+        }
+    }
+}
+
 pub struct PhotoTrainer {
     session: u64,
     device: CubeDevice,
@@ -29,6 +80,7 @@ pub struct PhotoTrainer {
     step: u32,
     bounds: (DVec3, DVec3),
     densification: DensificationConfig,
+    sh_degree_interval: u32,
     densify_stats: Option<densify::DensifyStats>,
     last_refine: Option<RefineSummary>,
     refine_count: u32,
@@ -108,6 +160,7 @@ impl BrushViewer {
             step: 0,
             bounds: (lo, hi),
             densification: DensificationConfig::default(),
+            sh_degree_interval: 0,
             densify_stats: None,
             last_refine: None,
             refine_count: 0,
@@ -135,6 +188,27 @@ impl PhotoTrainer {
 
     pub fn densification_config(&self) -> DensificationConfig {
         self.densification
+    }
+
+    pub fn with_sh_degree_interval(mut self, interval: u32) -> Self {
+        self.sh_degree_interval = interval;
+        self
+    }
+
+    pub fn set_sh_degree_interval(&mut self, interval: u32) {
+        self.sh_degree_interval = interval;
+    }
+
+    pub fn sh_degree_interval(&self) -> u32 {
+        self.sh_degree_interval
+    }
+
+    pub fn max_sh_degree(&self) -> u32 {
+        self.model.sh_degree()
+    }
+
+    pub fn active_sh_degree(&self) -> u32 {
+        active_sh_degree_for_step(self.step, self.sh_degree_interval, self.max_sh_degree())
     }
 
     pub fn num_splats(&self) -> usize {
@@ -179,8 +253,20 @@ impl PhotoTrainer {
         let scene = view.camera();
         let camera = RenderCamera::try_from(scene)?;
         let size = scene.intrinsics.size();
+        let [_, max_k, _] = self.model.sh_coeffs.val().dims();
+        let active_degree = self.active_sh_degree();
+        let active_k = sh_coeffs_for_degree(active_degree).min(max_k);
+        let render_model = if active_k < max_k {
+            let mut sliced = self.model.clone();
+            sliced.sh_coeffs = self.model.sh_coeffs.clone().map(|sh| {
+                Tensor::from_inner(sh.inner().slice(s![.., 0..active_k, ..])).require_grad()
+            });
+            sliced
+        } else {
+            self.model.clone()
+        };
         let output = block_on(render_splats(
-            self.model.clone(),
+            render_model.clone(),
             &camera.raw,
             size,
             Vec3::ZERO,
@@ -188,7 +274,7 @@ impl PhotoTrainer {
         let objective =
             densify::photo_rgb_loss(output.img, view, size, self.densification.ssim_weight)?;
         let scalar = objective.clone().inner();
-        let mut gradients = block_on(self.model.bwd_validate(objective));
+        let mut gradients = block_on(render_model.bwd_validate(objective));
         let raw_loss: f32 = scalar.try_into_scalar()?;
         if !raw_loss.is_finite() {
             return Err("non-finite RGB loss".into());
@@ -208,10 +294,29 @@ impl PhotoTrainer {
             .grad_remove(&mut gradients)
             .ok_or("missing gradient")?
             .without_autodiff();
+        let sh_grad_override = if active_k < max_k {
+            Some(
+                render_model
+                    .sh_coeffs
+                    .grad_remove(&mut gradients)
+                    .ok_or("missing SH gradient")?,
+            )
+        } else {
+            None
+        };
         let step = self.step + 1;
         let (model, adam) = self
             .adam
-            .update::<false>(self.model.clone(), gradients, square, rates, step, capture)
+            .update_with_active_sh::<false>(
+                self.model.clone(),
+                gradients,
+                square,
+                rates,
+                step,
+                active_k,
+                sh_grad_override,
+                capture,
+            )
             .map_err(|e| format!("Adam: {e:?}"))?;
         self.model = model;
         self.adam = adam;
@@ -271,8 +376,26 @@ impl PhotoTrainer {
         {
             return Err("stale photo preview".into());
         }
+        let max_k = self.model.sh_coeffs.val().dims()[1];
+        let committed_degree = active_sh_degree_for_step(
+            self.step.saturating_sub(1),
+            self.sh_degree_interval,
+            self.max_sh_degree(),
+        );
+        let active_k = sh_coeffs_for_degree(committed_degree).min(max_k);
+        let preview_model = if active_k < max_k {
+            let mut sliced = self.model.clone();
+            sliced.sh_coeffs = self
+                .model
+                .sh_coeffs
+                .clone()
+                .map(|sh| sh.slice(s![.., 0..active_k, ..]));
+            sliced
+        } else {
+            self.model.clone()
+        };
         encode_splats(
-            &self.model,
+            &preview_model,
             &self.device,
             owner,
             image,

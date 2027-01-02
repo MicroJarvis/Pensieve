@@ -304,6 +304,8 @@ impl<'a> StepBoundary<'a> {
                     .photo_trainer(current.session, snapshot.model.clone().into())
                     .map_err(|_| Rejection::Upload)?;
                 candidate.bounds = bounds;
+                candidate.densification = current.densification;
+                candidate.sh_degree_interval = current.sh_degree_interval;
                 let mut staged = stage(Source::Photo(&mut candidate, views));
                 staged.install_optimizer(&snapshot, progress)?;
                 drop(staged);

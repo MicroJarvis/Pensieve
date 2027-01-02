@@ -12,7 +12,10 @@ use crate::{
     scheduling::TrainingScheduler,
 };
 pub use config::{BatchConfig, JobConfig, read_config};
-use pensieve_brush::{BrushViewer, DensificationConfig, PhotoTrainer, SplatFields};
+use pensieve_brush::{
+    BrushViewer, DEFAULT_PHOTO_SH_DEGREE, DensificationConfig, PhotoTrainer, SplatFields,
+    sh_coeffs_for_degree, sh_degree_interval_for_total_steps,
+};
 use pensieve_core::Cancellation;
 use pensieve_engine::{
     ModelRevision,
@@ -384,11 +387,19 @@ impl Job<'_> {
 }
 
 fn seed(model: &pensieve_reconstruction::Reconstruction) -> SplatFields {
+    seed_with_sh_degree(model, DEFAULT_PHOTO_SH_DEGREE)
+}
+
+fn seed_with_sh_degree(
+    model: &pensieve_reconstruction::Reconstruction,
+    sh_degree: u32,
+) -> SplatFields {
+    let sh_count = sh_coeffs_for_degree(sh_degree);
     let points = &model.manifest().points;
     let n = points.len();
     let mut positions = Vec::with_capacity(3 * n);
     let mut coords = Vec::with_capacity(n);
-    let mut sh = Vec::with_capacity(3 * n);
+    let mut sh = Vec::with_capacity(3 * sh_count * n);
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
     for p in points {
@@ -402,6 +413,7 @@ fn seed(model: &pensieve_reconstruction::Reconstruction) -> SplatFields {
         }
         coords.push(xyz);
         sh.extend(p.rgb.map(|v| (v as f32 / 255. - 0.5) / 0.2820948));
+        sh.resize(sh.len() + 3 * (sh_count - 1), 0.0);
     }
     let extent = (0..3).map(|i| hi[i] - lo[i]).fold(0f32, f32::max);
     let radii = knn_seed::knn_initial_radii(&coords, extent);
@@ -418,7 +430,7 @@ fn seed(model: &pensieve_reconstruction::Reconstruction) -> SplatFields {
         log_scales,
         sh,
         opacity_logits: vec![0.; n],
-        sh_count: 1,
+        sh_count,
     }
 }
 
@@ -430,6 +442,11 @@ const PHOTO_POSITION_LR_SCALE_FACTOR: f64 = 1.6;
 /// Balances fast 1000-step convergence against late-step edge stabilization
 /// across both 1000-step Fast and 3000+-step runs.
 const PHOTO_POSITION_DECAY_RATIO: f64 = 0.05;
+
+/// Higher-order SH learning rate cap relative to DC (`color_rest <= color_dc / 10`),
+/// matching Pensieve's default `0.0002` (`color_dc = 0.002`) and calibrated on real
+/// scenes to balance 1,000-step Fast convergence against sparse-view generalization.
+const PHOTO_SH_REST_LR_DIVISOR: f64 = 10.0;
 
 /// Standard 3DGS (`getNerfppNorm`) camera-rig spatial scale from world-space
 /// training camera centers: `1.1 * max_i ||C_i - mean(C)||`, clamped to `>= 1.0`.
@@ -486,6 +503,9 @@ fn photo_training_schedule(config: TrainingConfig, spatial_scale: f64) -> Schedu
     let mut initial = config.rates;
     initial.position = (initial.position * PHOTO_POSITION_LR_SCALE_FACTOR * scale)
         .min(crate::training_session::MAX_LEARNING_RATE);
+    initial.color_rest = (initial.color_dc / PHOTO_SH_REST_LR_DIVISOR)
+        .max(f64::from(f32::MIN_POSITIVE))
+        .min(initial.color_rest);
     Schedule::with_position_decay(initial, config.max_steps, PHOTO_POSITION_DECAY_RATIO)
 }
 
@@ -502,7 +522,8 @@ fn train(
     let id = session.session_id();
     let mut trainer = brush
         .photo_trainer(id, seed(&data.model))?
-        .with_densification(DensificationConfig::for_total_steps(config.max_steps))?;
+        .with_densification(DensificationConfig::for_total_steps(config.max_steps))?
+        .with_sh_degree_interval(sh_degree_interval_for_total_steps(config.max_steps));
     session.start()?;
     let mut queue = Queue::new(session);
     let (train_views, _) = split_training_validation(&data.views)?;
@@ -1398,8 +1419,17 @@ mod tests {
         assert_eq!(fields.log_scales.len(), 3 * n);
         assert_eq!(fields.rotations_wxyz.len(), 4 * n);
         assert_eq!(fields.opacity_logits.len(), n);
-        assert_eq!(fields.sh_count, 1);
+        let expected_sh_count = sh_coeffs_for_degree(DEFAULT_PHOTO_SH_DEGREE);
+        assert_eq!(fields.sh_count, expected_sh_count);
+        assert_eq!(fields.sh.len(), 3 * expected_sh_count * n);
         assert!(fields.log_scales.iter().all(|v| v.is_finite()));
+        for i in 0..n {
+            let point_sh = &fields.sh[i * 3 * expected_sh_count..(i + 1) * 3 * expected_sh_count];
+            assert!(
+                point_sh[3..].iter().all(|&v| v.to_bits() == 0),
+                "expected zero-initialized higher-order SH bands for point {i}"
+            );
+        }
 
         for i in 0..n {
             let s0 = fields.log_scales[3 * i];
@@ -1475,10 +1505,9 @@ mod tests {
                 assert_eq!(r_last.rotation.to_bits(), config.rates.rotation.to_bits());
                 assert_eq!(r_last.scale.to_bits(), config.rates.scale.to_bits());
                 assert_eq!(r_last.color_dc.to_bits(), config.rates.color_dc.to_bits());
-                assert_eq!(
-                    r_last.color_rest.to_bits(),
-                    config.rates.color_rest.to_bits()
-                );
+                let expected_color_rest =
+                    (config.rates.color_dc / PHOTO_SH_REST_LR_DIVISOR).min(config.rates.color_rest);
+                assert_eq!(r_last.color_rest.to_bits(), expected_color_rest.to_bits());
                 assert_eq!(r_last.opacity.to_bits(), config.rates.opacity.to_bits());
             } else {
                 assert_eq!(schedule.rates(0), Ok(schedule.initial));

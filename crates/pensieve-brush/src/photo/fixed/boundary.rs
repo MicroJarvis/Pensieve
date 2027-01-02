@@ -865,4 +865,193 @@ mod tests {
                 .collect::<Vec<_>>()
         );
     }
+
+    #[test]
+    fn photo_boundary_progressive_sh3_and_legacy_dc_resume_bit_exact() {
+        if std::env::var_os("PENSIEVE_BOUNDARY_SH3_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::photo_boundary_progressive_sh3_and_legacy_dc_resume_bit_exact"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                    "--nocapture",
+                ])
+                .env("PENSIEVE_BOUNDARY_SH3_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let source = block_on(GpuSource::request(wgpu::Backends::METAL)).unwrap();
+        let gpu = Gpu::register(block_on(source.open()).unwrap()).unwrap();
+        let (brush, preview) = BrushViewer::attach(&gpu).unwrap();
+        drop(preview);
+
+        let (_dir, base_model, views, binding) =
+            pensieve_application::pipeline::metal_photo_fixture(16).unwrap();
+        let initial = pensieve_application::TrainingConfig::default().rates;
+
+        let build_model = |sh_count: usize| -> PackedGaussians {
+            let n = base_model.len();
+            let mut sh = vec![0.0_f32; n * sh_count * 3];
+            for i in 0..n {
+                let src = &base_model.sh()[i * base_model.sh_count() * 3..][..3];
+                sh[i * sh_count * 3..][..3].copy_from_slice(src);
+            }
+            PackedGaussians::from_parts(
+                n,
+                sh_count,
+                base_model.transforms().to_vec(),
+                sh,
+                base_model.opacity_logits().to_vec(),
+            )
+            .unwrap()
+        };
+
+        let assert_planes_exact =
+            |a: &pensieve_engine::retrain::AdamState, b: &pensieve_engine::retrain::AdamState| {
+                for (pa, pb) in a
+                    .first
+                    .iter()
+                    .chain(&a.second)
+                    .zip(b.first.iter().chain(&b.second))
+                {
+                    assert_eq!(pa.shape, pb.shape);
+                    assert_eq!(
+                        pa.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        pb.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    );
+                }
+            };
+
+        // Case A: Legacy DC-only (sh_count = 1) checkpoint N+M bit-exact resume.
+        // Case B: Progressive SH3 (sh_count = 16, interval = 2) across mid-degree (cut=3)
+        //         and exact degree-transition boundary (cut=4).
+        for (sh_count, interval, steps, cuts) in [
+            (1usize, 0u32, 6u32, vec![3u32]),
+            (16usize, 2u32, 8u32, vec![3u32, 4u32]),
+        ] {
+            let model = build_model(sh_count);
+            let schedule = pensieve_engine::retrain::Schedule::with_position_decay(
+                pensieve_engine::LearningRates {
+                    color_rest: initial.color_dc / 20.0,
+                    ..initial
+                },
+                steps,
+                0.05,
+            );
+
+            let mut continuous = brush
+                .photo_trainer(binding.run, model.clone().into())
+                .unwrap()
+                .with_sh_degree_interval(interval);
+            let mut cont_gate = continuous
+                .step_boundary(&gpu, binding.clone(), &views, schedule)
+                .unwrap();
+            let mut cont_reports = Vec::with_capacity(steps as usize);
+            let mut saved_cuts = Vec::new();
+            for step in 1..=steps {
+                cont_gate.begin_step().unwrap();
+                let report = cont_gate.finish_step().unwrap();
+                cont_gate.flush().unwrap();
+                if cuts.contains(&step) {
+                    saved_cuts.push((step, cont_gate.capture().unwrap(), report));
+                }
+                cont_reports.push(report);
+            }
+            let cont_final = cont_gate.capture().unwrap();
+            let cont_active = cont_gate.preview_trainer().unwrap().active_sh_degree();
+            drop(cont_gate);
+            drop(continuous);
+
+            for (cut, snap, cut_report) in saved_cuts {
+                let mut resumed = brush
+                    .photo_trainer(binding.run, model.clone().into())
+                    .unwrap()
+                    .with_sh_degree_interval(interval);
+                let mut res_gate = resumed
+                    .step_boundary(&gpu, binding.clone(), &views, schedule)
+                    .unwrap();
+                res_gate.restore(snap, cut_report, None, None).unwrap();
+                assert_eq!(
+                    res_gate.preview_trainer().unwrap().active_sh_degree(),
+                    crate::active_sh_degree_for_step(cut, interval, (sh_count.isqrt() - 1) as u32)
+                );
+                for step in (cut + 1)..=steps {
+                    res_gate.begin_step().unwrap();
+                    let report = res_gate.finish_step().unwrap();
+                    res_gate.flush().unwrap();
+                    assert_eq!(
+                        report.loss.to_bits(),
+                        cont_reports[step as usize - 1].loss.to_bits()
+                    );
+                }
+                let res_final = res_gate.capture().unwrap();
+                assert_eq!(
+                    res_gate.preview_trainer().unwrap().active_sh_degree(),
+                    cont_active
+                );
+                assert_eq!(res_final.model.sh_count(), sh_count);
+                assert_eq!(
+                    res_final
+                        .model
+                        .transforms()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    cont_final
+                        .model
+                        .transforms()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    res_final
+                        .model
+                        .sh()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    cont_final
+                        .model
+                        .sh()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    res_final
+                        .model
+                        .opacity_logits()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    cont_final
+                        .model
+                        .opacity_logits()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                );
+                assert_planes_exact(&res_final.adam, &cont_final.adam);
+                drop(res_gate);
+                drop(resumed);
+            }
+        }
+
+        drop(brush);
+        gpu.handles().wait(None).unwrap();
+        let host = gpu.asset_store().cpu_ledger().snapshot();
+        let dev = gpu.ledger().snapshot();
+        assert_eq!(
+            (host.active, host.reserved, dev.active, dev.reserved),
+            (0, 0, 0, 0)
+        );
+    }
 }
