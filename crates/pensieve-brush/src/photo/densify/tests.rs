@@ -127,10 +127,34 @@ fn opacity_reset_schedule_windows_across_step_budgets() {
     // Medium 3,000-step run: resets at 1,000 and 2,000 (1,000 recovery steps left).
     let medium = DensificationConfig::for_total_steps(3_000);
     medium.validate().unwrap();
+    assert_eq!(medium.refine_stop, 2_250);
     assert_eq!(medium.opacity_reset_every, 1_000);
-    assert!(medium.should_reset_opacity(1_000));
-    assert!(medium.should_reset_opacity(2_000));
-    assert!(!medium.should_reset_opacity(3_000));
+    assert_eq!(medium.opacity_reset_stop, 2_250);
+    assert!((medium.opacity_reset_value - 0.05).abs() < 1e-6);
+    assert!((medium.adam_prune_fraction - DEFAULT_ADAM_PRUNE_FRACTION).abs() < 1e-6);
+    let medium_resets: Vec<u32> = (1..=3_000)
+        .filter(|&s| medium.should_reset_opacity(s))
+        .collect();
+    assert_eq!(medium_resets, vec![1_000, 2_000]);
+    assert!(medium.should_refine(2_200));
+    assert!(!medium.should_refine(2_300));
+
+    // Quality 7,000-step run: classic 3,000 cadence fires at 3,000 only (4,000
+    // recovery steps left) and never triggers a destructive reset at 6,000.
+    let quality = DensificationConfig::for_total_steps(7_000);
+    quality.validate().unwrap();
+    assert_eq!(quality.refine_stop, 5_250);
+    assert_eq!(quality.opacity_reset_every, 3_000);
+    assert_eq!(quality.opacity_reset_stop, 4_750);
+    assert!((quality.opacity_reset_value - 0.01).abs() < 1e-6);
+    assert!((quality.adam_prune_fraction - DEFAULT_ADAM_PRUNE_FRACTION).abs() < 1e-6);
+    let quality_resets: Vec<u32> = (1..=7_000)
+        .filter(|&s| quality.should_reset_opacity(s))
+        .collect();
+    assert_eq!(quality_resets, vec![3_000]);
+    assert!(quality.should_refine(5_200));
+    assert!(!quality.should_refine(5_300));
+    assert!(!quality.should_reset_opacity(6_000));
 
     // Long 30,000-step run: classic 3,000 cadence stopping >= 500 steps before refine_stop.
     let long = DensificationConfig::for_total_steps(30_000);

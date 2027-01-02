@@ -8,7 +8,7 @@ use pensieve_application::{
     pipeline::{
         Control, DEFAULT_MAX_FRAMES, Error, InspectionSummary, JobConfig, LocalSolver, MAX_PHOTOS,
         MAX_VIDEO_FRAMES, MIN_PHOTOS, MIN_VIDEO_FRAMES, Observer, Pipeline, Report, Stage,
-        is_video_path, read_config,
+        TrainingQualityPreset, is_video_path, read_config,
     },
 };
 use pensieve_core::Cancellation;
@@ -381,7 +381,7 @@ impl Default for Workspace {
             photos: String::new(),
             output: String::new(),
             auto_output: None,
-            steps: 1000,
+            steps: TrainingQualityPreset::Fast.steps(),
             max_frames: DEFAULT_MAX_FRAMES,
             max_frames_override: None,
             export: "model.ply".into(),
@@ -700,11 +700,18 @@ impl Workspace {
                 ui.label(pensieve_ui::i18n::text("photos.steps", language).unwrap());
                 ui.add(egui::DragValue::new(&mut self.steps));
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(pensieve_ui::i18n::text("photos.steps_presets", language).unwrap());
-                for steps in [1_000, 10_000, 30_000] {
-                    if ui.button(steps.to_string()).clicked() {
-                        self.steps = steps;
+                for preset in TrainingQualityPreset::ALL {
+                    let selected = self.steps == preset.steps();
+                    let label = pensieve_ui::i18n::text(preset.i18n_key(), language).unwrap();
+                    let hint = pensieve_ui::i18n::text(preset.tooltip_key(), language).unwrap();
+                    if ui
+                        .selectable_label(selected, label)
+                        .on_hover_text(hint)
+                        .clicked()
+                    {
+                        self.steps = preset.steps();
                     }
                 }
             });
@@ -1406,7 +1413,13 @@ mod tests {
             output: "/tmp/job-output".into(),
             ..Default::default()
         };
-        for (steps, expected) in [(1_000, 1_000), (10_000, 10_000), (30_000, 30_000)] {
+        for (steps, expected) in [
+            (TrainingQualityPreset::Fast.steps(), 1_000),
+            (TrainingQualityPreset::Balanced.steps(), 3_000),
+            (TrainingQualityPreset::Quality.steps(), 7_000),
+            (10_000, 10_000),
+            (30_000, 30_000),
+        ] {
             ws.steps = steps;
             assert_eq!(ws.config().steps, expected);
         }
@@ -1644,5 +1657,69 @@ mod tests {
         let reason = ws_rel.preflight_reason_with_home(None).unwrap();
         assert!(reason.contains("输出目录必须是绝对路径"));
         assert!(reason.contains("Output folder must resolve to an absolute path"));
+    }
+
+    #[test]
+    fn quality_presets_bilingual_labels_and_legacy_config_compatibility() {
+        use super::*;
+        use pensieve_ui::i18n::{self, Language};
+
+        i18n::validate_catalog().unwrap();
+        assert_eq!(Workspace::default().steps, 1_000);
+        assert_eq!(
+            TrainingQualityPreset::ALL,
+            [
+                TrainingQualityPreset::Fast,
+                TrainingQualityPreset::Balanced,
+                TrainingQualityPreset::Quality,
+            ]
+        );
+
+        for preset in TrainingQualityPreset::ALL {
+            let step_str = preset.steps().to_string();
+            for lang in [Language::Zh, Language::En] {
+                let label = i18n::text(preset.i18n_key(), lang)
+                    .unwrap_or_else(|| panic!("missing preset label {}", preset.i18n_key()));
+                let hint = i18n::text(preset.tooltip_key(), lang)
+                    .unwrap_or_else(|| panic!("missing preset hint {}", preset.tooltip_key()));
+                assert!(label.contains(&step_str), "{label} missing {step_str}");
+                assert!(!hint.trim().is_empty());
+            }
+            assert_ne!(
+                i18n::text(preset.i18n_key(), Language::Zh),
+                i18n::text(preset.i18n_key(), Language::En)
+            );
+        }
+
+        // Disabled-control tooltip keys used in photos.rs resolve cleanly in both languages.
+        for key in [
+            "photos.steps_presets",
+            "photos.confirm_disabled",
+            "photos.cancel_requested",
+            "photos.locked_edit_inspect_disabled",
+            "export.busy_hint",
+        ] {
+            for lang in [Language::Zh, Language::En] {
+                assert!(
+                    i18n::text(key, lang).is_some_and(|s| !s.trim().is_empty()),
+                    "missing i18n key {key} for {lang:?}"
+                );
+            }
+        }
+
+        // Historical job.json files with custom / legacy step counts remain valid.
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_job = dir.path().join("legacy_job.json");
+        std::fs::write(
+            &legacy_job,
+            r#"{"photos":"/tmp/photos","output_dir":"/tmp/out","steps":30000}"#,
+        )
+        .unwrap();
+        let mut ws = Workspace::default();
+        ws.drop_path(&legacy_job);
+        assert_eq!(ws.steps, 30_000);
+        assert_eq!(TrainingQualityPreset::from_steps(ws.steps), None);
+        assert!(ws.error.is_none());
+        assert!(ws.config().validate().is_ok());
     }
 }

@@ -498,7 +498,25 @@ entries![
         "Uniformly sample 3 to 64 frames across the full video duration (default 32)."
     ),
     ("photos.steps", "步数", "Steps"),
-    ("photos.steps_presets", "步数预设", "Step presets"),
+    ("photos.steps_presets", "质量预设", "Quality presets"),
+    ("photos.preset.fast", "快速 (1000)", "Fast (1000)"),
+    (
+        "photos.preset.fast_hint",
+        "快速预览：1000 步，数秒完成并启用渐进式 SH 0→3。",
+        "Fast preview: 1,000 steps in seconds with progressive SH 0→3."
+    ),
+    ("photos.preset.balanced", "均衡 (3000)", "Balanced (3000)"),
+    (
+        "photos.preset.balanced_hint",
+        "均衡档位：3000 步，兼顾细节质量与训练耗时。",
+        "Balanced quality and runtime: 3,000 steps."
+    ),
+    ("photos.preset.quality", "高质量 (7000)", "Quality (7000)"),
+    (
+        "photos.preset.quality_hint",
+        "高质量重建：7000 步，更锐利的细节与视角一致性。",
+        "High-detail reconstruction: 7,000 steps for sharper details and view consistency."
+    ),
     (
         "photos.path_hint",
         "相对导出路径使用输出目录，已有文件会保留。",

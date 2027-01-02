@@ -1,5 +1,6 @@
 //! One photo-to-model job. Both front ends own the registered GPU and choose
 //! what to do with the published version (import into Studio or release).
+pub mod benchmark;
 mod config;
 mod knn_seed;
 mod solver;
@@ -11,7 +12,7 @@ use crate::{
     },
     scheduling::TrainingScheduler,
 };
-pub use config::{BatchConfig, JobConfig, read_config};
+pub use config::{BatchConfig, JobConfig, TrainingQualityPreset, read_config};
 use pensieve_brush::{
     BrushViewer, DEFAULT_PHOTO_SH_DEGREE, DensificationConfig, PhotoTrainer, SplatFields,
     sh_coeffs_for_degree, sh_degree_interval_for_total_steps,
@@ -514,6 +515,7 @@ fn train(
     gpu: &Gpu,
     brush: &BrushViewer,
     data: &solver::Dataset,
+    train_views: &[pensieve_io::dataset::View],
     config: TrainingConfig,
     asset: AssetId,
     job: &mut Job<'_>,
@@ -526,7 +528,6 @@ fn train(
         .with_sh_degree_interval(sh_degree_interval_for_total_steps(config.max_steps));
     session.start()?;
     let mut queue = Queue::new(session);
-    let (train_views, _) = split_training_validation(&data.views)?;
     let schedule = photo_training_schedule(config, spatial_lr_scale(train_views));
     let binding = Binding {
         dataset: Sha256::digest(data.digest.as_bytes()).into(),
@@ -904,7 +905,8 @@ impl Pipeline<'_> {
             );
         }
         let data = data.confirm()?;
-        let (queue, trainer) = train(self.gpu, self.brush, &data, config, asset, job)?;
+        let (train_views, validation_views) = split_training_validation(&data.views)?;
+        let (queue, trainer) = train(self.gpu, self.brush, &data, train_views, config, asset, job)?;
         job.check()?;
         let session = queue.session();
         if session.completed_steps() == 0 {
@@ -937,7 +939,6 @@ impl Pipeline<'_> {
             .insert("solver".into(), self.solver.name().into());
         eval.external
             .insert("inspection".into(), data.digest.into());
-        let (_, validation_views) = split_training_validation(&data.views)?;
         let snapshot_before = renderer.snapshot();
         let evaluation_archive =
             match offline_eval::evaluate(&eval, validation_views, &mut renderer, job.cancel) {
@@ -1468,7 +1469,7 @@ mod tests {
     #[test]
     fn photo_training_schedule_decays_position_lr_exponentially() {
         let spatial_scale = 5.5;
-        for max_steps in [1_u32, 1_000, 3_000, 30_000] {
+        for max_steps in [1_u32, 1_000, 3_000, 7_000, 30_000] {
             let config = TrainingConfig {
                 max_steps,
                 ..Default::default()
@@ -1513,5 +1514,91 @@ mod tests {
                 assert_eq!(schedule.rates(0), Ok(schedule.initial));
             }
         }
+    }
+
+    #[test]
+    fn quality_presets_schedule_and_checkpoint_roundtrip_consistency() {
+        use pensieve_brush::active_sh_degree_for_step;
+
+        assert_eq!(
+            TrainingQualityPreset::ALL.map(TrainingQualityPreset::steps),
+            [1_000, 3_000, 7_000]
+        );
+        let spatial_scale = 3.25;
+        for preset in TrainingQualityPreset::ALL {
+            let total = preset.steps();
+            assert_eq!(TrainingQualityPreset::from_steps(total), Some(preset));
+            let job = JobConfig {
+                photos: PathBuf::from("/tmp/photos"),
+                output_dir: PathBuf::from("/tmp/out"),
+                steps: total,
+                export_path: Some(PathBuf::from("model.ply")),
+                sog_path: None,
+                sog_version: None,
+                cancel_file: None,
+                max_frames: None,
+            };
+            let roundtrip: JobConfig =
+                serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
+            assert_eq!(roundtrip, job);
+            let cfg = roundtrip.validate().unwrap();
+            assert_eq!(cfg.max_steps, total);
+
+            // E3: position LR decay reaches exact final rate and survives
+            // binary64 checkpoint round-trip bit-for-bit.
+            let schedule = photo_training_schedule(cfg, spatial_scale);
+            let resumed = Schedule {
+                initial: pensieve_engine::LearningRates {
+                    position: f64::from_bits(schedule.initial.position.to_bits()),
+                    rotation: f64::from_bits(schedule.initial.rotation.to_bits()),
+                    scale: f64::from_bits(schedule.initial.scale.to_bits()),
+                    color_dc: f64::from_bits(schedule.initial.color_dc.to_bits()),
+                    color_rest: f64::from_bits(schedule.initial.color_rest.to_bits()),
+                    opacity: f64::from_bits(schedule.initial.opacity.to_bits()),
+                },
+                position_end: f64::from_bits(schedule.position_end.to_bits()),
+                steps: schedule.steps,
+            };
+            assert_eq!(
+                schedule.position_rate_at(total).to_bits(),
+                schedule.position_end.to_bits()
+            );
+            for probe in [0, 1, total / 4, total / 2, (total * 3) / 4, total - 1] {
+                let a = schedule.rates(probe).unwrap();
+                let b = resumed.rates(probe).unwrap();
+                assert_eq!(a.position.to_bits(), b.position.to_bits());
+                assert_eq!(a.color_rest.to_bits(), b.color_rest.to_bits());
+            }
+
+            // E5: densify stops cleanly at 75% and opacity resets leave >= 500
+            // recovery steps before `total`.
+            let densify = DensificationConfig::for_total_steps(total);
+            densify.validate().unwrap();
+            assert_eq!(densify.refine_stop, (total * 3) / 4);
+            let reset_steps: Vec<u32> = (1..=total)
+                .filter(|&s| densify.should_reset_opacity(s))
+                .collect();
+            assert!(!reset_steps.is_empty(), "expected reset for {preset:?}");
+            for &rs in &reset_steps {
+                assert!(densify.should_refine(rs));
+                assert!(
+                    total - rs >= 500,
+                    "reset at {rs} leaves < 500 recovery steps for total={total}"
+                );
+            }
+
+            // E6: progressive SH 0->3 reaches full degree 3 well before finish.
+            let sh_interval = sh_degree_interval_for_total_steps(total);
+            assert_eq!(
+                active_sh_degree_for_step(0, sh_interval, DEFAULT_PHOTO_SH_DEGREE),
+                0
+            );
+            assert_eq!(
+                active_sh_degree_for_step(total - 1, sh_interval, DEFAULT_PHOTO_SH_DEGREE),
+                DEFAULT_PHOTO_SH_DEGREE
+            );
+        }
+        assert_eq!(TrainingQualityPreset::from_steps(10_000), None);
+        assert_eq!(TrainingQualityPreset::from_steps(30_000), None);
     }
 }

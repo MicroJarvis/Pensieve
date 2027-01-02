@@ -37,6 +37,20 @@ pub fn synthetic_views(
     views(model, root, clip)
 }
 
+/// Views over a validated COLMAP reconstruction staged by the caller.
+/// Preserves the provenance guard on [`synthetic_views`] while enabling
+/// read-only offline evaluation and benchmark harnesses on COLMAP datasets.
+pub fn colmap_views(
+    model: &Reconstruction,
+    root: &Path,
+    clip: ClipPlanes,
+) -> Result<Vec<View>, ViewError> {
+    if !matches!(model.manifest().source, Source::Colmap) {
+        return Err(ViewError::UnsupportedSource);
+    }
+    views(model, root, clip)
+}
+
 // Entry points enforce their respective provenance and usage restrictions.
 pub(crate) fn views(
     model: &Reconstruction,

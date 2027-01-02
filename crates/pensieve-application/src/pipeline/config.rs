@@ -14,6 +14,55 @@ use std::{
 const MAX_CONFIG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_JOBS: usize = 4096;
 
+/// Standard real photo/video 3DGS training quality presets shared between
+/// Studio UI and the photo pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrainingQualityPreset {
+    /// Fast preview / rapid iteration (`1,000` steps).
+    Fast,
+    /// Balanced quality and runtime (`3,000` steps).
+    Balanced,
+    /// High-detail quality reconstruction (`7,000` steps).
+    Quality,
+}
+
+impl TrainingQualityPreset {
+    pub const ALL: [Self; 3] = [Self::Fast, Self::Balanced, Self::Quality];
+
+    pub const fn steps(self) -> u32 {
+        match self {
+            Self::Fast => 1_000,
+            Self::Balanced => 3_000,
+            Self::Quality => 7_000,
+        }
+    }
+
+    pub const fn from_steps(steps: u32) -> Option<Self> {
+        match steps {
+            1_000 => Some(Self::Fast),
+            3_000 => Some(Self::Balanced),
+            7_000 => Some(Self::Quality),
+            _ => None,
+        }
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Fast => "photos.preset.fast",
+            Self::Balanced => "photos.preset.balanced",
+            Self::Quality => "photos.preset.quality",
+        }
+    }
+
+    pub const fn tooltip_key(self) -> &'static str {
+        match self {
+            Self::Fast => "photos.preset.fast_hint",
+            Self::Balanced => "photos.preset.balanced_hint",
+            Self::Quality => "photos.preset.quality_hint",
+        }
+    }
+}
+
 fn check_size(bytes: &[u8]) -> Result<(), Error> {
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err("configuration exceeds 16 MiB".into());

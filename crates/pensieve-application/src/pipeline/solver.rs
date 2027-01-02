@@ -218,27 +218,43 @@ impl Solver for LocalSolver {
 }
 
 pub(super) struct Dataset {
-    _job: tempfile::TempDir,
+    _job: Option<tempfile::TempDir>,
     pub model: Reconstruction,
     pub views: Vec<View>,
     pub digest: String,
-    wizard: Wizard,
-    revision: Revision,
+    wizard: Option<Wizard>,
+    revision: Option<Revision>,
     summary: crate::pipeline::InspectionSummary,
 }
 
 impl Dataset {
+    pub fn from_colmap(model: Reconstruction, views: Vec<View>, digest: String) -> Self {
+        let count = views.len();
+        Self {
+            _job: None,
+            model,
+            views,
+            digest,
+            wizard: None,
+            revision: None,
+            summary: inspection_summary(count, count),
+        }
+    }
+
     pub fn inspection_summary(&self) -> crate::pipeline::InspectionSummary {
         self.summary.clone()
     }
 
     pub fn confirm(mut self) -> Result<Self, Error> {
-        self.wizard
-            .confirm(&self.revision)
+        let (Some(mut wizard), Some(revision)) = (self.wizard.take(), self.revision.take()) else {
+            return Ok(self);
+        };
+        wizard
+            .confirm(&revision)
             .map_err(|e| format!("confirmation: {e:?}"))?;
         let mut delivered = None;
-        self.wizard
-            .deliver(&self.revision, Some(Purpose::Training), |_, model| {
+        wizard
+            .deliver(&revision, Some(Purpose::Training), |_, model| {
                 delivered = Some(model.clone())
             })
             .map_err(|e| format!("delivery: {e:?}"))?;
@@ -247,12 +263,17 @@ impl Dataset {
     }
 }
 
-fn photos(folder: &Path) -> Result<Vec<PathBuf>, Error> {
+fn photos_with_symlinks(folder: &Path, follow_symlinks: bool) -> Result<Vec<PathBuf>, Error> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))? {
         let entry = entry?;
         let path = entry.path();
-        if entry.file_type()?.is_file()
+        let is_file = if follow_symlinks {
+            fs::metadata(&path).is_ok_and(|meta| meta.is_file())
+        } else {
+            entry.file_type()?.is_file()
+        };
+        if is_file
             && path
                 .extension()
                 .and_then(|v| v.to_str())
@@ -284,17 +305,33 @@ pub fn stage_photos(
 }
 
 fn stage(folder: &Path, images: &Path, cancel: &Cancellation) -> Result<Vec<[u8; 32]>, Error> {
+    stage_with_options(folder, images, 384, false, cancel).map(|(hashes, _)| hashes)
+}
+
+fn stage_with_options(
+    folder: &Path,
+    images: &Path,
+    long_side: u32,
+    follow_symlinks: bool,
+    cancel: &Cancellation,
+) -> Result<(Vec<[u8; 32]>, [u32; 2]), Error> {
     cancel.check()?;
     fs::create_dir(images)?;
+    let blocks = (long_side / 16).max(1) as f64;
     let mut hashes = Vec::new();
     let mut size = None;
-    for (i, path) in photos(folder)?.into_iter().enumerate() {
+    let mut source_hw = None;
+    for (i, path) in photos_with_symlinks(folder, follow_symlinks)?
+        .into_iter()
+        .enumerate()
+    {
         cancel.check()?;
         let (mut image, orientation) =
             media::decode(&path).map_err(|e| format!("{}: {e:?}", path.display()))?;
         image.apply_orientation(orientation);
         let (w, h) = (image.width(), image.height());
-        let side = |v: u32| ((v as f64 * 24. / w.max(h) as f64).round() as u32).max(1) * 16;
+        source_hw.get_or_insert([h, w]);
+        let side = |v: u32| ((v as f64 * blocks / w.max(h) as f64).round() as u32).max(1) * 16;
         let grid = (side(w), side(h));
         if size.replace(grid).is_some_and(|previous| previous != grid) {
             return Err("photos must share the same upright aspect ratio".into());
@@ -306,19 +343,41 @@ fn stage(folder: &Path, images: &Path, cancel: &Cancellation) -> Result<Vec<[u8;
             .save(&out)?;
         hashes.push(Sha256::digest(fs::read(out)?).into());
     }
-    Ok(hashes)
+    Ok((hashes, source_hw.unwrap_or([0, 0])))
 }
 
 pub(super) fn prepare(
     folder: &Path,
     solver: &dyn Solver,
     cancel: &Cancellation,
-    mut stage_changed: impl FnMut(Stage),
+    stage_changed: impl FnMut(Stage),
 ) -> Result<Dataset, Error> {
+    prepare_with_options(folder, solver, 384, false, cancel, stage_changed).map(|(data, _)| data)
+}
+
+pub(super) fn prepare_benchmark_loopmap(
+    folder: &Path,
+    solver: &dyn Solver,
+    long_side: u32,
+    cancel: &Cancellation,
+    stage_changed: impl FnMut(Stage),
+) -> Result<(Dataset, [u32; 2]), Error> {
+    prepare_with_options(folder, solver, long_side, true, cancel, stage_changed)
+}
+
+fn prepare_with_options(
+    folder: &Path,
+    solver: &dyn Solver,
+    long_side: u32,
+    follow_symlinks: bool,
+    cancel: &Cancellation,
+    mut stage_changed: impl FnMut(Stage),
+) -> Result<(Dataset, [u32; 2]), Error> {
     let job = tempfile::tempdir()?;
     let root = job.path().canonicalize()?;
     let images = root.join("images");
-    let hashes = stage(folder, &images, cancel)?;
+    let (hashes, source_hw) =
+        stage_with_options(folder, &images, long_side, follow_symlinks, cancel)?;
     stage_changed(Stage::Solving);
     cancel.check()?;
     let samples = solver.solve(&images, cancel)?;
@@ -374,18 +433,21 @@ pub(super) fn prepare(
     let model = inspection.model().clone();
     let clip = camera_space_clip_planes(&model)?;
     let views = imported.views(clip).map_err(|e| format!("views: {e:?}"))?;
-    Ok(Dataset {
-        _job: job,
-        model,
-        views,
-        digest: revision.digest().into(),
-        wizard,
-        revision,
-        summary,
-    })
+    Ok((
+        Dataset {
+            _job: Some(job),
+            model,
+            views,
+            digest: revision.digest().into(),
+            wizard: Some(wizard),
+            revision: Some(revision),
+            summary,
+        },
+        source_hw,
+    ))
 }
 
-fn camera_space_clip_planes(model: &Reconstruction) -> Result<ClipPlanes, Error> {
+pub(super) fn camera_space_clip_planes(model: &Reconstruction) -> Result<ClipPlanes, Error> {
     let manifest = model.manifest();
     let mut transforms = BTreeMap::new();
     for frame in &manifest.frames {
