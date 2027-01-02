@@ -1903,7 +1903,12 @@ impl Studio {
         bake: bool,
     ) {
         let source = self.path.clone().unwrap_or_default();
-        if self.shell.budget_recovery_seen {
+        if self.shell.budget_recovery_seen
+            || self
+                .budget_recovery
+                .as_ref()
+                .is_some_and(|recovery| !recovery.visible)
+        {
             return;
         }
         self.shell.budget_recovery_seen = true;
