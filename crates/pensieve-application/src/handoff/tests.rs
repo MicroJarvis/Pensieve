@@ -119,6 +119,81 @@ fn missing_original_rasters_do_not_block_existing_fingerprint() {
     assert_eq!(fingerprint(&root, Source::Existing, None).unwrap(), digest);
 }
 
+#[test]
+fn photo_job_confirmation_ignores_ttl_expiry_while_enforcing_digest_and_fixture_ttl() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("job");
+    fs::create_dir_all(root.join("images")).unwrap();
+    let mut views = Vec::new();
+    for i in 0..3 {
+        let name = format!("{i:03}.png");
+        image::RgbImage::new(384, 256)
+            .save(root.join("images").join(&name))
+            .unwrap();
+        views.push(json!({
+            "name": name,
+            "size": [384, 256],
+            "camera_to_world": [[1, 0, 0, i], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+            "intrinsics": [[160, 0, 192], [0, 160, 128], [0, 0, 1]]
+        }));
+    }
+    let mut tracks = Vec::new();
+    for idx in 0..40 {
+        let x = 120 + idx * 3;
+        let z = 16.;
+        let world_x = f64::from(x - 192) * z / 160.;
+        let mut track = Vec::new();
+        for j in 0..3 {
+            let px = ((world_x - f64::from(j)) * 160. / z + 192.).round() as i32;
+            track.push(json!({
+                "view": j,
+                "pixel": [px, 128],
+                "xyz": [world_x, 0., z],
+                "rgb": [0, 0, 0]
+            }));
+        }
+        tracks.push(track);
+    }
+    let samples = serde_json::to_vec(&json!({
+        "grid": [384, 256],
+        "views": views,
+        "tracks": tracks
+    }))
+    .unwrap();
+    let imported = pensieve_io::loopmap::import(
+        &samples,
+        &root,
+        ScalePolicy::AllowUnknown,
+        pensieve_reconstruction::loopmap::Profile::LocalJob,
+    )
+    .unwrap();
+
+    // Even with a zero-duration TTL window, an untampered PhotoJob confirms and delivers.
+    let mut w = Wizard::new(Duration::ZERO);
+    w.inspect_job(&root, imported.model()).unwrap();
+    let id = w.current().unwrap().revision().clone();
+    w.confirm(&id).unwrap();
+    let mut delivered = false;
+    w.deliver(&id, Some(Purpose::Training), |_, _| delivered = true)
+        .unwrap();
+    assert!(delivered);
+
+    // Modifying a job photo still invalidates confirmation via job_digest.
+    w.inspect_job(&root, imported.model()).unwrap();
+    let id2 = w.current().unwrap().revision().clone();
+    fs::write(root.join("images/000.png"), b"tampered").unwrap();
+    assert_eq!(w.confirm(&id2), Err(Error::Stale));
+
+    // External fixtures still enforce TTL expiration.
+    let fixture_root = dir.path().join("frontend");
+    frontend(&fixture_root);
+    let mut ext = Wizard::new(Duration::ZERO);
+    ext.inspect(Source::ReviewedFrontend, &fixture_root)
+        .unwrap();
+    let ext_id = ext.current().unwrap().revision().clone();
+    assert_eq!(ext.confirm(&ext_id), Err(Error::Stale));
+}
+
 #[cfg(unix)]
 #[test]
 fn job_failure_revokes_and_success_requires_new_confirmation() {

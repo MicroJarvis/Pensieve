@@ -588,6 +588,11 @@ entries![
         "Output folder is required."
     ),
     (
+        "photos.reason_output_absolute",
+        "输出目录必须是绝对路径，请填写完整路径或先选择绝对路径输入。",
+        "Output folder must resolve to an absolute path."
+    ),
+    (
         "photos.reason_steps",
         "步数必须大于 0。",
         "Steps must be greater than 0."
@@ -616,6 +621,11 @@ entries![
         "photos.reason_max_images",
         "最多支持 {max} 张有效图片，当前 {count} 张。",
         "At most {max} valid images are supported, found {count}."
+    ),
+    (
+        "photos.reason_aspect_ratio",
+        "照片旋转后的宽高比不一致，请统一横屏或竖屏方向。",
+        "Photos have inconsistent upright aspect ratios; use consistent orientation."
     ),
     (
         "inspection.reason_path",

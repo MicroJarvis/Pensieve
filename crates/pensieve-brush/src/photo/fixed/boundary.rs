@@ -56,6 +56,7 @@ pub struct StepBoundary<'a> {
     contract: Contract,
     phase: Phase<'a>,
     report: Option<StepReport>,
+    last_error: Option<String>,
     #[cfg(feature = "internal-training")]
     event: Option<pensieve_engine::refinement::Refinement>,
 }
@@ -181,6 +182,7 @@ impl<'a> StepBoundary<'a> {
             contract,
             phase: Phase::Initial,
             report: None,
+            last_error: None,
             #[cfg(feature = "internal-training")]
             event: None,
         };
@@ -244,9 +246,14 @@ impl<'a> StepBoundary<'a> {
         TrainingSample(order[step as usize % order.len()])
     }
 
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
     /// Reserve exactly the next delivered sample. No snapshot may observe
     /// the interval between delivery and optimizer/refinement commit.
     pub fn begin_step(&mut self) -> Result<TrainingSample, Rejection> {
+        self.last_error = None;
         if !matches!(self.phase, Phase::Initial | Phase::Ready | Phase::Pending) {
             return Err(Rejection::InStep);
         }
@@ -275,6 +282,18 @@ impl<'a> StepBoundary<'a> {
         Ok(report)
     }
 
+    /// Finish the reserved step, preserving the underlying photo step error
+    /// message (such as `CameraConversionError::ViewPrecisionLoss`, decode
+    /// failure, non-finite loss, or Adam error) instead of flattening it into
+    /// a generic `Rejection::Readback`.
+    pub fn finish_step_detailed(&mut self) -> Result<StepReport, String> {
+        self.finish_step()
+            .map_err(|rejection| match &self.last_error {
+                Some(detail) => detail.clone(),
+                None => format!("{rejection:?}"),
+            })
+    }
+
     /// Transform, SH and opacity gradients, reduced SH square, and (only
     /// for fixed training) the three real refinement observations.
     pub fn audited_step(&mut self) -> Result<(StepReport, Vec<Plane>), Rejection> {
@@ -282,6 +301,7 @@ impl<'a> StepBoundary<'a> {
     }
 
     fn advance(&mut self, audit: bool) -> Result<(StepReport, Vec<Plane>), Rejection> {
+        self.last_error = None;
         let mut input = None;
         let mut photo = None;
         let report = match (&mut self.source, &self.phase) {
@@ -300,11 +320,17 @@ impl<'a> StepBoundary<'a> {
                     report
                 } else {
                     f.advance(*id, batch.as_ref(), audit.then_some(&mut input))
-                        .map_err(Self::step_error)?
+                        .map_err(|error| {
+                            self.last_error = Some(format!("{error:?}"));
+                            Self::step_error(error)
+                        })?
                 }
                 #[cfg(not(feature = "internal-training"))]
                 f.advance(*id, batch.as_ref(), audit.then_some(&mut input))
-                    .map_err(Self::step_error)?
+                    .map_err(|error| {
+                        self.last_error = Some(format!("{error:?}"));
+                        Self::step_error(error)
+                    })?
             }
             (Source::Photo(p, _), Phase::View(view)) => {
                 let rates = self
@@ -314,7 +340,10 @@ impl<'a> StepBoundary<'a> {
                     .map_err(|_| Rejection::Configuration)?;
                 let metrics = p
                     .advance_photo(view, rates, audit.then_some(&mut photo))
-                    .map_err(|_| Rejection::Readback)?;
+                    .map_err(|error| {
+                        self.last_error = Some(error.to_string());
+                        Rejection::Readback
+                    })?;
                 StepReport {
                     step: p.step,
                     sample: TrainingSample(view.id().0),
@@ -578,3 +607,129 @@ impl<'a> StepBoundary<'a> {
 
 mod resume;
 pub use resume::SplitHistory;
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use image::RgbImage;
+    use pensieve_gpu::Source as GpuSource;
+    use pensieve_reconstruction::{
+        Calibration, Camera as Sensor, CameraId, Frame, Image, ImageId, Manifest, Raster,
+        Reconstruction, Scale, ScalePolicy, Source as ReconstructionSource,
+        VERSION as RECON_VERSION, WorldFrame, WorldToCamera,
+    };
+    use pensieve_scene::camera::ClipPlanes;
+
+    #[test]
+    fn photo_boundary_preserves_underlying_step_error_detail() {
+        if std::env::var_os("PENSIEVE_BOUNDARY_ERROR_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::photo_boundary_preserves_underlying_step_error_detail"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                    "--nocapture",
+                ])
+                .env("PENSIEVE_BOUNDARY_ERROR_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let source = block_on(GpuSource::request(wgpu::Backends::METAL)).unwrap();
+        let gpu = Gpu::register(block_on(source.open()).unwrap()).unwrap();
+        let (brush, preview) = BrushViewer::attach(&gpu).unwrap();
+        drop(preview);
+
+        let dir = tempfile::tempdir().unwrap();
+        RgbImage::new(16, 16)
+            .save(dir.path().join("0.png"))
+            .unwrap();
+        let manifest = Manifest {
+            version: RECON_VERSION,
+            source: ReconstructionSource::External("pensieve-synthetic".into()),
+            source_version: "boundary-error".into(),
+            world_frame: WorldFrame::RightHandedXRightYDownZForward,
+            scale: Scale::Unknown,
+            cameras: vec![Sensor {
+                id: CameraId(1),
+                calibration: Calibration {
+                    width: 16,
+                    height: 16,
+                    model: "PINHOLE".into(),
+                    parameters: vec![200., 200., 8., 8.],
+                },
+            }],
+            images: vec![Image {
+                id: ImageId(1),
+                original: Raster {
+                    path: "0.png".into(),
+                    width: 16,
+                    height: 16,
+                },
+                mask: None,
+                keypoints: vec![],
+            }],
+            frames: vec![Frame {
+                image_id: ImageId(1),
+                camera_id: CameraId(1),
+                world_to_camera: WorldToCamera {
+                    rotation_wxyz: [1., 0., 0., 0.],
+                    translation: [3., 0., 0.],
+                },
+            }],
+            points: vec![],
+        };
+        let recon = Reconstruction::new(manifest, dir.path(), ScalePolicy::AllowUnknown).unwrap();
+        // Tiny near plane with large camera translation triggers ViewPrecisionLoss.
+        let views = pensieve_io::dataset::synthetic_views(
+            &recon,
+            dir.path(),
+            ClipPlanes::new(1e-6, 100.).unwrap(),
+        )
+        .unwrap();
+        let model = PackedGaussians::from_parts(
+            1,
+            1,
+            vec![0., 0., 2., 1., 0., 0., 0., -2., -2., -2.],
+            vec![0., 0., 0.],
+            vec![0.],
+        )
+        .unwrap();
+        let mut trainer = brush.photo_trainer(1, model.into()).unwrap();
+        let binding = Binding {
+            dataset: [1; 32],
+            run: 1,
+            asset: 1,
+            lineage: None,
+        };
+        let initial = pensieve_application::TrainingConfig::default().rates;
+        let schedule = pensieve_engine::retrain::Schedule {
+            initial,
+            position_end: initial.position,
+            steps: 2,
+        };
+        let mut gate = trainer
+            .step_boundary(&gpu, binding, &views, schedule)
+            .unwrap();
+        // Unreserved finish_step still preserves Rejection::NotReady semantics.
+        assert_eq!(gate.finish_step(), Err(Rejection::NotReady));
+        assert_eq!(gate.last_error(), None);
+
+        gate.begin_step().unwrap();
+        let detail = gate.finish_step_detailed().unwrap_err();
+        assert!(
+            detail.contains("ViewPrecisionLoss"),
+            "expected ViewPrecisionLoss in error detail, got: {detail}"
+        );
+        assert!(
+            gate.last_error()
+                .is_some_and(|e| e.contains("ViewPrecisionLoss"))
+        );
+    }
+}

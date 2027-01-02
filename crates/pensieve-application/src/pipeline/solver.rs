@@ -3,9 +3,10 @@ use crate::handoff::{Purpose, Revision, Wizard};
 use pensieve_core::Cancellation;
 use pensieve_io::{dataset::View, loopmap, media};
 use pensieve_reconstruction::{Reconstruction, ScalePolicy, loopmap::Profile};
-use pensieve_scene::camera::ClipPlanes;
+use pensieve_scene::{DVec3, camera::ClipPlanes};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -149,8 +150,13 @@ impl Solver for LocalSolver {
             cmd
         };
         command.current_dir(work.path()).arg(images).arg(&out);
-        crate::external::monitor_solver(&mut command, cancel)
-            .map_err(|e| format!("loopmap-local: {e:?}"))?;
+        crate::external::monitor_solver(&mut command, cancel).map_err(|(problem, stderr)| {
+            if stderr.is_empty() {
+                format!("loopmap-local: {problem:?}")
+            } else {
+                format!("loopmap-local: {problem:?}\n{stderr}")
+            }
+        })?;
         if !out.symlink_metadata()?.is_file() {
             return Err("expected regular solver output".into());
         }
@@ -321,14 +327,7 @@ pub(super) fn prepare(
     let summary = inspection_summary(inspection.views().len(), registered_views);
     cancel.check()?;
     let model = inspection.model().clone();
-    let min_depth = model
-        .manifest()
-        .points
-        .iter()
-        .map(|p| p.xyz[2])
-        .filter(|&z| z > 0.)
-        .fold(f64::INFINITY, f64::min);
-    let clip = ClipPlanes::new(min_depth * 0.25, min_depth * 1e5)?;
+    let clip = camera_space_clip_planes(&model)?;
     let views = imported.views(clip).map_err(|e| format!("views: {e:?}"))?;
     Ok(Dataset {
         _job: job,
@@ -339,6 +338,59 @@ pub(super) fn prepare(
         revision,
         summary,
     })
+}
+
+fn camera_space_clip_planes(model: &Reconstruction) -> Result<ClipPlanes, Error> {
+    let manifest = model.manifest();
+    let mut transforms = BTreeMap::new();
+    for frame in &manifest.frames {
+        let pose = frame
+            .world_to_camera
+            .pose()
+            .map_err(|e| format!("frame pose: {e:?}"))?;
+        transforms.insert(frame.image_id, pose.world_to_camera());
+    }
+    let mut min_cam_depth = f64::INFINITY;
+    let mut max_cam_depth = 0.0_f64;
+    for point in &manifest.points {
+        let world = DVec3::from_array(point.xyz);
+        for obs in &point.observations {
+            if let Some(transform) = transforms.get(&obs.image_id) {
+                let z = transform.transform_point3(world).z;
+                if z.is_finite() && z > 0.0 {
+                    min_cam_depth = min_cam_depth.min(z);
+                    max_cam_depth = max_cam_depth.max(z);
+                }
+            }
+        }
+    }
+    if !min_cam_depth.is_finite() || max_cam_depth <= 0.0 {
+        for transform in transforms.values() {
+            for point in &manifest.points {
+                let z = transform.transform_point3(DVec3::from_array(point.xyz)).z;
+                if z.is_finite() && z > 0.0 {
+                    min_cam_depth = min_cam_depth.min(z);
+                    max_cam_depth = max_cam_depth.max(z);
+                }
+            }
+        }
+    }
+    let (min_depth, max_depth) = if min_cam_depth.is_finite()
+        && min_cam_depth > 0.0
+        && max_cam_depth.is_finite()
+        && max_cam_depth >= min_cam_depth
+    {
+        (min_cam_depth, max_cam_depth)
+    } else {
+        (1e-2, 100.0)
+    };
+    let near = if min_depth > 1e-3 {
+        (min_depth * 0.25).max(1e-3)
+    } else {
+        (min_depth * 0.25).max(f64::from(f32::MIN_POSITIVE) * 1024.0)
+    };
+    let far = (max_depth * 10.0).max(near * 1000.0);
+    Ok(ClipPlanes::new(near, far)?)
 }
 
 #[cfg(test)]
@@ -393,5 +445,287 @@ mod tests {
             warning.contains("注册率较低") && warning.contains("Low registration rate")
         }));
         assert!(inspection_summary(3, 3).warning.is_none());
+    }
+
+    #[test]
+    fn camera_space_clip_planes_passes_render_camera_for_360_turntable_spanning_world_z_zero() {
+        use pensieve_brush::{CameraConversionError, RenderCamera};
+        use serde_json::json;
+
+        // 4 cameras arranged 360° around (0, 0, 2) at radius 2.0 looking inward.
+        // Camera 0 is at world origin with identity camera_to_world (matching LoopMap's contract).
+        let angles = [
+            0.0_f64,
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+            3.0 * std::f64::consts::FRAC_PI_2,
+        ];
+        let radius = 2.0_f64;
+        let width = 384u32;
+        let height = 256u32;
+        let fx = 120.0_f64;
+        let fy = 120.0_f64;
+        let cx = 192.0_f64;
+        let cy = 128.0_f64;
+
+        let make_c2w = |theta: f64| -> [[f64; 4]; 4] {
+            let (s, c) = theta.sin_cos();
+            // Center C = (R sin(theta), 0, R - R cos(theta)) -> at theta=0, C=(0,0,0) and R=I.
+            // Forward (+Z_cam) = (-sin(theta), 0, cos(theta)) -> points at (0, 0, R)
+            // Down (+Y_cam) = (0, 1, 0)
+            // Right (+X_cam) = (cos(theta), 0, sin(theta))
+            [
+                [c, 0.0, -s, radius * s],
+                [0.0, 1.0, 0.0, 0.0],
+                [s, 0.0, c, radius - radius * c],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        };
+        let project = |c2w: &[[f64; 4]; 4], pt: [f64; 3]| -> ([f64; 2], f64) {
+            let dx = pt[0] - c2w[0][3];
+            let dy = pt[1] - c2w[1][3];
+            let dz = pt[2] - c2w[2][3];
+            // cam = R^T * (pt - C)
+            let xc = c2w[0][0] * dx + c2w[1][0] * dy + c2w[2][0] * dz;
+            let yc = c2w[0][1] * dx + c2w[1][1] * dy + c2w[2][1] * dz;
+            let zc = c2w[0][2] * dx + c2w[1][2] * dy + c2w[2][2] * dz;
+            ([xc / zc * fx + cx, yc / zc * fy + cy], zc)
+        };
+
+        struct TurntableSolver {
+            payload: Vec<u8>,
+        }
+        impl Solver for TurntableSolver {
+            fn solve(&self, _: &Path, _: &Cancellation) -> Result<Vec<u8>, Error> {
+                Ok(self.payload.clone())
+            }
+        }
+
+        let photos_dir = tempfile::tempdir().unwrap();
+        for name in ["0.png", "1.png", "2.png", "3.png"] {
+            image::RgbImage::new(width, height)
+                .save(photos_dir.path().join(name))
+                .unwrap();
+        }
+        let c2ws: Vec<_> = angles.iter().map(|&a| make_c2w(a)).collect();
+        let views: Vec<_> = c2ws
+            .iter()
+            .enumerate()
+            .map(|(i, pose)| {
+                json!({
+                    "name": format!("{i:03}.png"),
+                    "size": [width, height],
+                    "camera_to_world": pose,
+                    "intrinsics": [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]]
+                })
+            })
+            .collect();
+
+        let unproject = |c2w: &[[f64; 4]; 4], px: [u32; 2], zc: f64| -> [f64; 3] {
+            let xc = (f64::from(px[0]) - cx) * zc / fx;
+            let yc = (f64::from(px[1]) - cy) * zc / fy;
+            [
+                c2w[0][0] * xc + c2w[0][1] * yc + c2w[0][2] * zc + c2w[0][3],
+                c2w[1][0] * xc + c2w[1][1] * yc + c2w[1][2] * zc + c2w[1][3],
+                c2w[2][0] * xc + c2w[2][1] * yc + c2w[2][2] * zc + c2w[2][3],
+            ]
+        };
+        // Points near (0,0,2) are seen by all 4 views; additional points at world Z <= 0 and
+        // world Z = 1e-4 are seen by cameras 1, 2, 3 with positive camera-space depth (~2..4.4).
+        let mut tracks = Vec::new();
+        let mut used = std::collections::BTreeSet::new();
+        let mut push_track = |a: usize, b: usize, pt: [f64; 3]| {
+            let (p0, z0) = project(&c2ws[a], pt);
+            let (p1, z1) = project(&c2ws[b], pt);
+            if z0 <= 1.0 || z1 <= 1.0 {
+                return;
+            }
+            if p0[0] < 1.0
+                || p0[1] < 1.0
+                || p1[0] < 1.0
+                || p1[1] < 1.0
+                || p0[0] >= f64::from(width - 1)
+                || p0[1] >= f64::from(height - 1)
+                || p1[0] >= f64::from(width - 1)
+                || p1[1] >= f64::from(height - 1)
+            {
+                return;
+            }
+            let px0 = [p0[0].round() as u32, p0[1].round() as u32];
+            let px1 = [p1[0].round() as u32, p1[1].round() as u32];
+            if !used.insert((a, px0[0], px0[1])) || !used.insert((b, px1[0], px1[1])) {
+                return;
+            }
+            let xyz0 = unproject(&c2ws[a], px0, z0);
+            let xyz1 = unproject(&c2ws[b], px1, z1);
+            tracks.push(json!([
+                {"view": a, "pixel": px0, "xyz": xyz0, "rgb": [0, 0, 0]},
+                {"view": b, "pixel": px1, "xyz": xyz1, "rgb": [0, 0, 0]}
+            ]));
+        };
+
+        for zi in 0..4 {
+            for xi in 0..6 {
+                let wx = -0.5 + 0.2 * f64::from(xi);
+                let wy = -0.3 + 0.2 * f64::from(zi);
+                let wz = 1.6 + 0.25 * f64::from(zi);
+                let pt = [wx, wy, wz];
+                for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+                    push_track(a, b, pt);
+                }
+            }
+        }
+        // Points crossing world Z <= 0 and world Z = 1e-4 anchored in camera 2 (facing -Z),
+        // so unprojecting at z0 = 4.0 - wz yields exact world Z = wz.
+        for (yi, &wz) in [-0.4_f64, -0.1, 0.0, 1e-4].iter().enumerate() {
+            for xi in 0..5 {
+                let wx = -0.4 + 0.2 * f64::from(xi);
+                let wy = -0.3 + 0.2 * (yi as f64);
+                let pt = [wx, wy, wz];
+                push_track(2, 1, pt);
+                push_track(2, 3, pt);
+            }
+        }
+        assert!(tracks.len() >= 32);
+        let payload = serde_json::to_vec(&json!({
+            "grid": [width, height],
+            "views": views,
+            "tracks": tracks
+        }))
+        .unwrap();
+
+        let dataset = prepare(
+            photos_dir.path(),
+            &TurntableSolver { payload },
+            &Cancellation::default(),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(dataset.views.len(), 4);
+        assert!(
+            dataset
+                .model
+                .manifest()
+                .points
+                .iter()
+                .any(|p| p.xyz[2] <= 0.0)
+        );
+        assert!(
+            dataset
+                .model
+                .manifest()
+                .points
+                .iter()
+                .any(|p| (p.xyz[2] - 1e-4).abs() < 1e-9)
+        );
+
+        // Verify the regression: the old world-Z clip plane (min_z = 1e-4) fails with ViewPrecisionLoss
+        // on non-identity turntable cameras.
+        let legacy_clip = ClipPlanes::new(1e-4 * 0.25, 1e-4 * 1e5).unwrap();
+        let mut legacy_cam = dataset.views[2].camera();
+        legacy_cam.clip = legacy_clip;
+        assert_eq!(
+            RenderCamera::try_from(legacy_cam).err(),
+            Some(CameraConversionError::ViewPrecisionLoss)
+        );
+
+        // With camera-space depth clip planes, every generated view passes RenderCamera::try_from.
+        for view in &dataset.views {
+            assert!(
+                RenderCamera::try_from(view.camera()).is_ok(),
+                "view {:?} failed RenderCamera::try_from with clip {:?}",
+                view.id(),
+                view.camera().clip
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loopmap_local_skips_stationary_zero_baseline_frames_and_rejects_all_static() {
+        use std::process::Command;
+
+        let script = include_str!("loopmap_local.py");
+        let check = Command::new("python3")
+            .args(["-B", "-c", "import numpy, PIL"])
+            .status();
+        if !check.is_ok_and(|s| s.success()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script_path = dir.path().join("loopmap_local.py");
+        fs::write(&script_path, script).unwrap();
+        let images_dir = dir.path().join("images");
+        fs::create_dir(&images_dir).unwrap();
+        for i in 0..4 {
+            image::RgbImage::new(64, 48)
+                .save(images_dir.join(format!("{i:03}.png")))
+                .unwrap();
+        }
+        let driver = r#"
+import importlib.util, json, sys
+from pathlib import Path
+import numpy as np
+
+spec = importlib.util.spec_from_file_location("loopmap_local", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+images_dir = Path(sys.argv[2])
+paths = sorted(images_dir.glob("*.png"))
+w, h = 64, 48
+fx, fy, cx, cy = 50.0, 50.0, 32.0, 24.0
+K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+def build_arrays(xs):
+    n = len(xs)
+    poses = np.repeat(np.eye(4, dtype=np.float64)[None], n, axis=0)
+    for i, x0 in enumerate(xs):
+        poses[i, 0, 3] = x0
+    ks = np.repeat(K[None], n, axis=0)
+    ys, xs_grid = np.mgrid[0:h, 0:w]
+    z = 8.0
+    points = np.zeros((n, h, w, 3), dtype=np.float64)
+    for i, x0 in enumerate(xs):
+        points[i, :, :, 0] = x0 + (xs_grid - cx) * z / fx
+        points[i, :, :, 1] = (ys - cy) * z / fy
+        points[i, :, :, 2] = z
+    return {"camera_to_world": poses, "intrinsics": ks, "points": points}
+
+out_dir = Path(sys.argv[3])
+for name, xs in [("leading_static", [0.0, 0.0, 0.5, 1.0]), ("trailing_static", [0.0, 0.5, 1.0, 1.0])]:
+    res = mod.samples(paths, build_arrays(xs), w, h)
+    (out_dir / f"{name}.json").write_text(json.dumps(res))
+
+try:
+    mod.samples(paths, build_arrays([0.0, 0.0, 0.0, 0.0]), w, h)
+except ValueError as exc:
+    assert "near-zero baseline" in str(exc), str(exc)
+else:
+    raise AssertionError("expected ValueError for all-stationary frames")
+"#;
+        let output = Command::new("python3")
+            .args(["-B", "-c", driver])
+            .arg(&script_path)
+            .arg(&images_dir)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "python check failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for case in ["leading_static.json", "trailing_static.json"] {
+            let bytes = fs::read(dir.path().join(case)).unwrap();
+            let imported = loopmap::import(
+                &bytes,
+                dir.path(),
+                ScalePolicy::AllowUnknown,
+                Profile::LocalJob,
+            )
+            .unwrap_or_else(|e| panic!("{case} failed Rust LoopMap import: {e}"));
+            assert_eq!(imported.model().manifest().images.len(), 4);
+        }
     }
 }

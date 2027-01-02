@@ -2186,6 +2186,9 @@ impl Studio {
         if self.work_panel.is_some() && next != Mode::Train {
             self.work_panel = None;
         }
+        if next == Mode::Train && !Self::synthetic_training_available() {
+            self.open_work_panel(super::WorkPanel::Photos);
+        }
         if next == self.shell.mode {
             return;
         }
@@ -2662,6 +2665,10 @@ impl Studio {
         }
     }
 
+    fn menu_entry_visible(item: Item) -> bool {
+        item != Item::Training || Self::synthetic_training_available()
+    }
+
     fn menu(&mut self, ui: &mut Ui) -> Option<Item> {
         ui.set_width(theme::MENU_WIDTH - 14.);
         ui.spacing_mut().item_spacing.y = 1.;
@@ -2677,7 +2684,9 @@ impl Studio {
         ]
         .into_iter()
         .flatten()
-        .filter_map(|&(item, _)| self.disabled(item).is_none().then_some(item))
+        .filter_map(|&(item, _)| {
+            (Self::menu_entry_visible(item) && self.disabled(item).is_none()).then_some(item)
+        })
         .collect();
         let mut chosen = None;
         if ui.input(|i| {
@@ -2722,7 +2731,9 @@ impl Studio {
                         self.settings(ui, &mut chosen);
                     }
                     for &entry in entries {
-                        self.menu_button(ui, entry, &mut chosen);
+                        if Self::menu_entry_visible(entry.0) {
+                            self.menu_button(ui, entry, &mut chosen);
+                        }
                     }
                 }
             });
@@ -3307,7 +3318,9 @@ impl Studio {
                             if ui.button(self.tr("menu.photos")).clicked() {
                                 self.open_work_panel(super::WorkPanel::Photos);
                             }
-                            if ui.button(self.tr("menu.training")).clicked() {
+                            if Self::synthetic_training_available()
+                                && ui.button(self.tr("menu.training")).clicked()
+                            {
                                 self.open_work_panel(super::WorkPanel::Training);
                             }
                         });
@@ -4210,6 +4223,12 @@ impl Studio {
         let narrow = width < 960.;
         self.retain_live_selections();
         self.job_frame(ui);
+        let mut close_photos = false;
+        if let Some(mut workspace) = self.photos.take() {
+            close_photos =
+                workspace.poll_worker(self, ui.ctx()) == photos::WorkerPoll::CompletedClose;
+            self.photos = Some(workspace);
+        }
         let photos_task = self.photos.as_ref().and_then(photos::Workspace::task_state);
         let training_task = self
             .training
@@ -4221,6 +4240,12 @@ impl Studio {
         self.shell
             .jobs
             .sync_training(TrainingSlot::Workspace, training_task);
+        if close_photos {
+            self.photos = None;
+            if self.work_panel == Some(super::WorkPanel::Photos) {
+                self.work_panel = None;
+            }
+        }
         if self.preferences.language != initial.language {
             self.set_language(ui.ctx(), self.preferences.language);
         }
@@ -4366,6 +4391,29 @@ fn fixed_layout_mode_shell_metal() {
     println!("{stdout}");
     eprintln!("{}", String::from_utf8_lossy(&result.stderr));
     assert!(result.status.success() && stdout.contains("SHELL METAL Existing"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unify_training_entry_redirects_to_photos_in_default_build() {
+    if std::env::var_os("PENSIEVE_UNIFY_TRAINING_METAL_CHILD").is_some() {
+        tests::exercise_unify_training_entry();
+        return;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "app::shell::unify_training_entry_redirects_to_photos_in_default_build",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("PENSIEVE_UNIFY_TRAINING_METAL_CHILD", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    println!("{stdout}");
+    eprintln!("{}", String::from_utf8_lossy(&result.stderr));
+    assert!(result.status.success());
 }
 
 #[cfg(all(test, target_os = "macos"))]

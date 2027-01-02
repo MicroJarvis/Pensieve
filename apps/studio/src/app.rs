@@ -2413,7 +2413,16 @@ impl Studio {
         self.editor = Some(Default::default());
     }
 
+    pub(super) fn synthetic_training_available() -> bool {
+        pensieve_brush::capabilities().training.is_ok()
+    }
+
     fn open_work_panel(&mut self, panel: WorkPanel) {
+        let panel = if panel == WorkPanel::Training && !Self::synthetic_training_available() {
+            WorkPanel::Photos
+        } else {
+            panel
+        };
         match panel {
             WorkPanel::Photos => {
                 self.photos.get_or_insert_default();
@@ -2426,6 +2435,24 @@ impl Studio {
             }
         }
         self.work_panel = Some(panel);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn open_training_panel_for_test(&mut self) {
+        self.open_work_panel(WorkPanel::Training);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn is_photos_panel_open_for_test(&self) -> bool {
+        self.work_panel == Some(WorkPanel::Photos) && self.photos.is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn is_synthetic_training_open_for_test(&self) -> bool {
+        self.work_panel == Some(WorkPanel::Training) || self.training.is_some()
     }
 
     fn active_work_panel(&self) -> bool {
@@ -4483,10 +4510,11 @@ impl Studio {
                     self.open_editor();
                     ui.ctx().request_repaint();
                 }
-                if ui
-                    .add_enabled(!busy, egui::Link::new(self.tr("menu.training")))
-                    .on_disabled_hover_text(self.tr("menu.busy"))
-                    .clicked()
+                if Self::synthetic_training_available()
+                    && ui
+                        .add_enabled(!busy, egui::Link::new(self.tr("menu.training")))
+                        .on_disabled_hover_text(self.tr("menu.busy"))
+                        .clicked()
                 {
                     self.open_work_panel(WorkPanel::Training);
                     ui.ctx().request_repaint();

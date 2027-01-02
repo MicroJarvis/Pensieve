@@ -456,6 +456,11 @@ fn overlays_backdrop_native_metal() {
             (Mode::Inspect, Key::Num1),
         ] {
             d.press(n, false);
+            if mode == Mode::Train && pensieve_brush::capabilities().training.is_err() {
+                d.draw(vec![]);
+                d.label("Train from photos / video");
+                d.click(d.label("Close"));
+            }
             settle(d);
             assert_eq!(d.native.app.input.as_ref().unwrap().context.mode, mode);
             trigger(d);
