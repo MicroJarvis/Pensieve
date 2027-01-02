@@ -282,7 +282,7 @@ type Renderer = Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>;
 type WorldBounds = ([f64; 3], [f64; 3]);
 
 use pensieve_editor::document::{Document, Instance, Kind, Node, ReplaceReport, Scene};
-use pensieve_project::{GaussianAsset, MediaKind, Project, ProjectError, Workflow, Workspace};
+use pensieve_project::{GaussianAsset, MediaKind, Project, ProjectError, Run, Workflow, Workspace};
 use pensieve_scene::{
     InstanceState, LocalTransform, NodeKind as SceneNodeKind, Project as SceneProject, SceneId,
     SceneNode,
@@ -316,6 +316,12 @@ pub(crate) struct RunCard {
     pub damaged: bool,
     pub archived: bool,
     pub exact_resume: bool,
+}
+
+struct RunCardsCache {
+    project_id: String,
+    revision: i64,
+    cards: Option<Vec<RunCard>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1250,65 +1256,150 @@ impl Studio {
     /// Checkpoint validation is deliberately performed for every run so a
     /// damaged record is shown as damaged and can never be treated as a
     /// resumable checkpoint.
-    pub(crate) fn training_run_cards(&self) -> Result<Vec<RunCard>, ProjectError> {
+    fn invalidate_training_run_cache(&mut self) {
+        self.run_cards_cache = None;
+    }
+
+    pub(crate) fn training_run_cards(&mut self) -> Result<Vec<RunCard>, ProjectError> {
         let mounted = self
             .document
             .mounted
             .as_ref()
             .ok_or(ProjectError::Invalid("project lease missing"))?;
+        let project_id = mounted.metadata.project_id.clone();
+        let revision = mounted.metadata.revision;
+        if let Some(cache) = &self.run_cards_cache
+            && cache.project_id == project_id
+            && cache.revision == revision
+        {
+            return cache
+                .cards
+                .clone()
+                .ok_or(ProjectError::Invalid("run catalog unavailable"));
+        }
         let lease = mounted
             .lease
             .as_ref()
             .ok_or(ProjectError::Invalid("project lease missing"))?;
-        let mut cards = Vec::new();
-        for id in lease.run_ids()? {
-            let Ok(run) = lease.run(&id) else {
+        let result = (|| {
+            let mut cards = Vec::new();
+            for id in lease.run_ids()? {
+                let Ok(run) = lease.run(&id) else {
+                    cards.push(RunCard {
+                        id,
+                        branch: String::new(),
+                        parent: None,
+                        checkpoints: Vec::new(),
+                        damaged_checkpoints: Vec::new(),
+                        damaged: true,
+                        archived: false,
+                        exact_resume: false,
+                    });
+                    continue;
+                };
+                let (summary, summary_failed) = match lease.checkpoint_summary(&id) {
+                    Ok(summary) => (summary, false),
+                    Err(_) => (
+                        pensieve_project::checkpoint::CheckpointSummary::default(),
+                        true,
+                    ),
+                };
+                let archived = run
+                    .metrics
+                    .last()
+                    .is_some_and(|metric| metric.step >= run.config.max_steps);
                 cards.push(RunCard {
                     id,
-                    branch: String::new(),
-                    parent: None,
-                    checkpoints: Vec::new(),
-                    damaged_checkpoints: Vec::new(),
-                    damaged: true,
-                    archived: false,
-                    exact_resume: false,
+                    branch: run.config.branch,
+                    parent: run.config.parent_run,
+                    checkpoints: summary.healthy_steps,
+                    damaged_checkpoints: summary.damaged_steps.clone(),
+                    damaged: summary_failed || !summary.damaged_steps.is_empty(),
+                    archived,
+                    exact_resume: summary.exact_resume,
                 });
-                continue;
-            };
-            let summary = lease.checkpoint_summary(&id).unwrap_or_else(|_| {
-                pensieve_project::checkpoint::CheckpointSummary {
-                    healthy_steps: Vec::new(),
-                    damaged_steps: Vec::new(),
-                    exact_resume: false,
-                }
-            });
-            let archived = run
-                .metrics
-                .last()
-                .is_some_and(|metric| metric.step >= run.config.max_steps);
-            cards.push(RunCard {
-                id,
-                branch: run.config.branch,
-                parent: run.config.parent_run,
-                checkpoints: summary.healthy_steps,
-                damaged_checkpoints: summary.damaged_steps.clone(),
-                damaged: !summary.damaged_steps.is_empty(),
-                archived,
-                exact_resume: summary.exact_resume,
-            });
+            }
+            cards.sort_by(|left, right| left.id.cmp(&right.id));
+            Ok(cards)
+        })();
+        match result {
+            Ok(cards) => {
+                self.run_cards_cache = Some(RunCardsCache {
+                    project_id,
+                    revision,
+                    cards: Some(cards.clone()),
+                });
+                Ok(cards)
+            }
+            Err(error) => {
+                self.run_cards_cache = Some(RunCardsCache {
+                    project_id,
+                    revision,
+                    cards: None,
+                });
+                Err(error)
+            }
         }
-        cards.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok(cards)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn exact_resume_active(&self) -> bool {
-        self.document
+    fn derive_run_branch(&mut self, run_id: &str) -> Result<String, ProjectError> {
+        let mounted = self
+            .document
             .mounted
-            .as_ref()
-            .and_then(|mounted| mounted.workspace.as_ref())
-            .and_then(|workspace| workspace.workflow.retrain.as_ref())
-            .is_some()
+            .as_mut()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        if mounted.reader {
+            return Err(ProjectError::Invalid("read-only project"));
+        }
+        let lease = mounted
+            .lease
+            .take()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        let mut project = match Arc::try_unwrap(lease) {
+            Ok(project) => project,
+            Err(lease) => {
+                mounted.lease = Some(lease);
+                return Err(ProjectError::Busy);
+            }
+        };
+        let result = (|| {
+            let source = project.run(run_id)?;
+            if !source
+                .metrics
+                .last()
+                .is_some_and(|metric| metric.step >= source.config.max_steps)
+            {
+                return Err(ProjectError::Invalid("run is not archived"));
+            }
+            let base = format!("{run_id}-branch");
+            let existing = project.run_ids()?;
+            let mut id = base.clone();
+            for suffix in 2..=10_000 {
+                if existing.iter().all(|candidate| candidate != &id) {
+                    break;
+                }
+                id = format!("{base}-{suffix}");
+            }
+            if existing.iter().any(|candidate| candidate == &id) {
+                return Err(ProjectError::Invalid("run branch id exhausted"));
+            }
+            let mut config = source.config;
+            config.run_id = id.clone();
+            config.branch = format!("{}-derived", config.branch);
+            config.parent_run = Some(run_id.to_owned());
+            project.save_run(&Run {
+                config,
+                metrics: Vec::new(),
+                evaluations: Vec::new(),
+            })?;
+            Ok(id)
+        })();
+        mounted.metadata = project.metadata().clone();
+        mounted.lease = Some(Arc::new(project));
+        if result.is_ok() {
+            self.invalidate_training_run_cache();
+        }
+        result
     }
 
     fn project_path(&self) -> Option<&Path> {
@@ -1931,6 +2022,7 @@ impl Studio {
                 });
                 if result.serial == self.document.save_serial {
                     self.document.mounted = Some(result.mounted);
+                    self.invalidate_training_run_cache();
                     self.document.committed_generation = Some(result.generation);
                     self.document.autosave_scene = Some(result.scene.clone());
                     self.document.autosave_last = Some(Instant::now());
@@ -2055,6 +2147,7 @@ pub(crate) struct Studio {
     pub(crate) asset_panel: pensieve_ui::AssetPanel,
     released_assets: Vec<ReleasedAsset>,
     released_project_id: Option<String>,
+    run_cards_cache: Option<RunCardsCache>,
     run_selected: Option<String>,
     replace_confirmation: Option<(Target, pensieve_application::viewer::PointVersion)>,
     shared_toast: Option<(String, Instant)>,
@@ -2426,6 +2519,7 @@ impl Studio {
             asset_panel: Default::default(),
             released_assets: Vec::new(),
             released_project_id: None,
+            run_cards_cache: None,
             run_selected: None,
             replace_confirmation: None,
             shared_toast: None,
@@ -2978,6 +3072,27 @@ impl Studio {
         }
     }
 
+    fn open_error_key(error: &ProjectError) -> &'static str {
+        match error {
+            ProjectError::Invalid(reason)
+                if reason.contains("remount source missing")
+                    || reason.contains("scene asset")
+                    || reason.contains("asset version") =>
+            {
+                "project.remount_source_missing"
+            }
+            ProjectError::Invalid(reason)
+                if reason.contains("checksum")
+                    || reason.contains("manifest")
+                    || reason.contains("Gaussian")
+                    || reason.contains("chunk") =>
+            {
+                "project.remount_checksum_failed"
+            }
+            _ => "project.open_failed",
+        }
+    }
+
     fn remount_asset(&mut self, version: pensieve_scene::PointVersion) -> Result<(), ProjectError> {
         let (snapshot, parent, sources) = {
             let project = self
@@ -3025,6 +3140,11 @@ impl Studio {
                 pensieve_gpu::AssetError::Missing(_) => "GPU asset missing after remount",
                 _ => "GPU asset remount failed",
             }));
+        }
+        self.released_assets
+            .retain(|asset| asset.version != version);
+        if self.released_assets.is_empty() {
+            self.released_project_id = None;
         }
         Ok(())
     }
@@ -3081,12 +3201,10 @@ impl Studio {
                         pensieve_ui::WelcomeCard::Model,
                     ));
                 }),
-            AssetAction::Reload(version) | AssetAction::Remount(version) => {
-                self.remount_asset(version).map_err(|error| {
-                    remount_failure = Some(Self::remount_error_key(&error));
-                    scene_bridge::SceneBridgeError::Gpu(error.to_string())
-                })
-            }
+            AssetAction::Reload(version) => self.remount_asset(version).map_err(|error| {
+                remount_failure = Some(Self::remount_error_key(&error));
+                scene_bridge::SceneBridgeError::Gpu(error.to_string())
+            }),
         };
         if result.is_ok() && self.scene_bridge.cursor() > history_before {
             self.note_history_operation(HistoryKind::Scene);
@@ -3758,7 +3876,7 @@ impl Studio {
 
     #[cfg(test)]
     #[allow(dead_code)]
-    pub(crate) fn test_training_run_cards(&self) -> Result<Vec<RunCard>, String> {
+    pub(crate) fn test_training_run_cards(&mut self) -> Result<Vec<RunCard>, String> {
         self.training_run_cards().map_err(|error| error.to_string())
     }
 
@@ -3772,12 +3890,6 @@ impl Studio {
     #[allow(dead_code)]
     pub(crate) fn test_viewer_asset_count(&self) -> usize {
         self.viewer.asset_cards().len()
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn test_exact_resume_active(&self) -> bool {
-        self.exact_resume_active()
     }
 
     #[cfg(test)]

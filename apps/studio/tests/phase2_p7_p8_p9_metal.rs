@@ -18,6 +18,17 @@ use pensieve_project::{Project, Workflow};
 use pensieve_scene::{AssetId, AssetPoints};
 use std::{path::Path, sync::Arc, time::Duration};
 
+#[derive(Debug)]
+struct DropPath(std::path::PathBuf);
+impl egui::DroppedFile for DropPath {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        panic!("path only")
+    }
+}
+
 fn model() -> PackedGaussians {
     PackedGaussians::from_parts(
         1,
@@ -79,7 +90,7 @@ impl Harness {
         ))
         .unwrap();
         let mut studio = Studio::new(owner.clone(), state.renderer.clone()).unwrap();
-        studio.test_prepare_harness();
+        studio.input = Some(Default::default());
         let mut frame = eframe::Frame::_new_kittest();
         frame.wgpu_render_state = Some(state);
         let context = egui::Context::default();
@@ -111,6 +122,23 @@ impl Harness {
         output
     }
 
+    fn drop_project(&mut self, path: &Path) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960., 640.),
+            )),
+            time: Some(self.context.cumulative_frame_nr() as f64 * 0.016),
+            dropped_files: vec![Arc::new(DropPath(path.to_owned()))],
+            ..Default::default()
+        };
+        self.studio.raw_input_hook(&self.context, &mut input);
+        let mut output = self
+            .context
+            .run_ui(input, |ui| self.studio.ui(ui, &mut self.frame));
+        output.textures_delta.clear();
+    }
+
     fn frame(&mut self) {
         let _ = self.draw(Vec::new());
     }
@@ -124,6 +152,23 @@ impl Harness {
                 _ => None,
             })
             .collect()
+    }
+
+    fn key(&mut self, key: egui::Key) {
+        self.draw(vec![egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        self.draw(vec![egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
     }
 
     fn click(&mut self, label: &str) {
@@ -190,21 +235,43 @@ fn phase2_p7_p8_p9_real_darkroom_metal_paths() {
     Project::create(&empty, "empty", "empty").unwrap();
 
     let mut harness = Harness::new();
-    harness.studio.test_mount_document(project.clone());
+    harness.drop_project(&project);
     harness.settle();
-    assert!(harness.studio.test_error_is_none());
-    assert_eq!(harness.studio.test_project_external(), Some(false));
-    assert_eq!(harness.studio.test_released_asset_count(), 0);
     assert_eq!(harness.studio.viewer.rows().len(), 2);
-    assert_eq!(harness.studio.test_viewer_asset_count(), 1);
+    assert_eq!(harness.studio.viewer.asset_cards().len(), 1);
+    assert!(harness.studio.test_error_is_none());
+    assert!(
+        harness
+            .text()
+            .iter()
+            .all(|item| !item.contains("Task failed"))
+    );
+
+    // The production export modal keeps static PLY/SOG export available while
+    // exposing an explicit, disabled exact-resume entry with its hover copy.
+    harness.click("Export");
+    harness.settle();
+    let export_text = harness.text();
+    assert!(
+        export_text
+            .iter()
+            .any(|item| item.contains("Resume exactly from static export"))
+    );
+    harness.key(egui::Key::Escape);
+    harness.settle();
 
     // A second mount must not leak the first project's scalar metadata into
     // the active project catalog.
-    harness.studio.test_mount_document(empty.clone());
+    harness.drop_project(&empty);
     harness.settle();
+    assert_eq!(harness.studio.viewer.asset_cards().len(), 0);
     assert!(harness.studio.test_error_is_none());
-    assert_eq!(harness.studio.test_viewer_asset_count(), 0);
-    assert_eq!(harness.studio.test_released_asset_count(), 0);
+    assert!(
+        harness
+            .text()
+            .iter()
+            .all(|item| !item.contains("Task failed"))
+    );
 
     // The History dock is the production dark-room run/branch surface and is
     // read-only when no project run records are present.
@@ -212,38 +279,44 @@ fn phase2_p7_p8_p9_real_darkroom_metal_paths() {
     let text = harness.text();
     assert!(text.iter().any(|item| item.contains("Training runs")));
     assert!(text.iter().any(|item| item.contains("no training runs")));
-    assert!(!harness.studio.test_exact_resume_active());
+    harness.key(egui::Key::Escape);
+    assert!(harness.studio.test_error_is_none());
 
     // Remove the source asset after opening the valid scene. Remount preflight
     // rejects it before GPU instantiation and keeps the existing empty scene
     // and history intact.
     let asset_dir = project.join("assets/gaussian-77-0-0");
     std::fs::remove_dir_all(asset_dir).unwrap();
-    harness.studio.test_remount_current(project.clone());
+    harness.drop_project(&project);
     harness.settle();
+    assert!(
+        harness
+            .text()
+            .iter()
+            .any(|item| item.contains("source model or version is missing"))
+    );
     assert_eq!(
         harness.studio.test_warning(),
         Some("project.remount_source_missing")
     );
     assert!(harness.studio.test_error_is_none());
+    assert!(
+        harness
+            .text()
+            .iter()
+            .all(|item| !item.contains("Task failed"))
+    );
 
     // Both language entries are present and use the same production keys.
-    assert_eq!(
-        pensieve_ui::i18n::text(
-            "export.exact_resume_blocked",
-            pensieve_ui::i18n::Language::En
-        ),
-        Some(
-            "Exact-resume projects cannot export to PLY/SOG. Save the .pensieve checkpoint to preserve optimizer state."
-        )
-    );
-    assert!(
-        pensieve_ui::i18n::text(
-            "export.exact_resume_blocked",
-            pensieve_ui::i18n::Language::Zh
-        )
-        .is_some()
-    );
+    for key in [
+        "export.ply_exact_resume_blocked",
+        "export.sog_exact_resume_blocked",
+        "runs.archived_resume_blocked",
+        "runs.derive_branch",
+    ] {
+        assert!(pensieve_ui::i18n::text(key, pensieve_ui::i18n::Language::En).is_some());
+        assert!(pensieve_ui::i18n::text(key, pensieve_ui::i18n::Language::Zh).is_some());
+    }
     pensieve_ui::i18n::validate_catalog().unwrap();
 
     harness.finish();

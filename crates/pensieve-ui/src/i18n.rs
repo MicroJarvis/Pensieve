@@ -455,14 +455,35 @@ entries![
         "No verified checkpoint is available"
     ),
     (
-        "runs.resume_unavailable",
-        "续训入口将在检查点工作区中打开。",
-        "Resume entry opens from the checkpoint workspace."
+        "runs.archived_resume_blocked",
+        "已封存 Run 不能原地续训，请派生新分支。",
+        "Archived runs cannot resume in place. Derive a new branch."
+    ),
+    ("runs.derive_branch", "派生新分支", "Derive new branch"),
+    (
+        "runs.derive_branch_hint",
+        "从只读检查点派生新分支，不修改已封存 Run。",
+        "Derive a new branch from the read-only checkpoint without changing the archived run."
     ),
     (
-        "export.exact_resume_blocked",
-        "精确续训工程不能导出为 PLY/SOG。请保存 .pensieve 检查点以保留优化器状态。",
-        "Exact-resume projects cannot export to PLY/SOG. Save the .pensieve checkpoint to preserve optimizer state."
+        "runs.derive_branch_created",
+        "已派生分支 {id}",
+        "Derived branch {id}"
+    ),
+    (
+        "runs.derive_branch_failed",
+        "派生分支失败，已封存 Run 保持不变。",
+        "Branch derivation failed. The archived run is unchanged."
+    ),
+    (
+        "runs.exact_resume_static_blocked",
+        "PLY/SOG 是静态导出，不能作为精确续训输入。",
+        "PLY/SOG are static exports and cannot be used as exact training resume inputs."
+    ),
+    (
+        "runs.static_export_resume",
+        "以 PLY/SOG 精确续训",
+        "Resume exactly from PLY/SOG"
     ),
     (
         "dock.history_redo_disabled",
@@ -1098,8 +1119,8 @@ entries![
     ),
     (
         "asset.metadata_hint",
-        "仅保留元数据，P7 开放后可重新挂载高斯缓冲",
-        "Only metadata is available. GPU remounting requires P7."
+        "仅保留元数据，请先重载至 GPU",
+        "Only metadata is available. Reload the asset to GPU first."
     ),
     (
         "asset.lock",
@@ -1649,6 +1670,21 @@ entries![
         "export.contract_notice",
         "PLY/SOG 为交付交换格式，不含稳定点 ID 与优化器动量，不可用于精确断点续训。需续训请保存 .pensieve 工程。",
         "PLY/SOG are delivery and interchange formats. They omit stable point IDs and optimizer momentum and cannot resume training exactly from a checkpoint. Save a .pensieve project to resume training."
+    ),
+    (
+        "export.exact_resume_entry",
+        "从静态导出精确续训",
+        "Resume exactly from static export"
+    ),
+    (
+        "export.ply_exact_resume_blocked",
+        "PLY 不包含优化器状态，不能作为精确续训输入。",
+        "PLY does not contain optimizer state and cannot be used for exact training resume."
+    ),
+    (
+        "export.sog_exact_resume_blocked",
+        "SOG 不包含优化器状态，不能作为精确续训输入。",
+        "SOG does not contain optimizer state and cannot be used for exact training resume."
     ),
     ("export.title", "导出", "Export"),
     ("export.wizard", "导出 3DGS 模型", "Export 3DGS model"),

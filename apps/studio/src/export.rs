@@ -10,6 +10,15 @@ use pensieve_studio::dialogs::{Dialogs, Native, Outcome, SaveAs};
 use pensieve_ui::export::{Draft, Format, Preflight, Scope, Sources, Stats};
 use std::{fs, io::ErrorKind, path::Path};
 
+pub(super) fn exact_resume_blocked(format: Format) -> bool {
+    match format {
+        Format::Ply => pensieve_io::ply_export::validate_for_exact_training_resume(&[]).is_err(),
+        Format::SogV2 | Format::SogV3 => {
+            pensieve_io::sog::validate_for_exact_training_resume(&[]).is_err()
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ScopeInfo {
     pub sources: Sources,

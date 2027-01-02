@@ -2256,6 +2256,7 @@ impl Studio {
     }
 
     fn clear_document_state(&mut self, close_viewer: bool) -> bool {
+        self.invalidate_training_run_cache();
         let old_project_id = self
             .document
             .mounted
@@ -2368,6 +2369,17 @@ impl Studio {
         if self.recovery_bypass.take().as_ref() != Some(&requested_path) {
             match pensieve_project::Project::startup(&requested_path) {
                 Ok(pensieve_project::save_generation::Startup::ReadOnly(_)) => {
+                    // A read-only startup diagnosis can still expose a concrete
+                    // scene-asset failure. Surface that remount warning instead
+                    // of masking it behind the generic recovery modal.
+                    if let Err(error) = pensieve_project::Project::open_read_only(&requested_path) {
+                        let key = Studio::open_error_key(&error);
+                        if key != "project.open_failed" {
+                            self.recent_relocation = None;
+                            self.shell.warning = Some(key);
+                            return;
+                        }
+                    }
                     self.recovery_prompt = Some(super::RecoveryPrompt {
                         path: requested_path,
                         candidates: Vec::new(),
@@ -2451,7 +2463,7 @@ impl Studio {
             }
             Err(error) => {
                 self.recent_relocation = None;
-                self.shell.warning = Some(Studio::remount_error_key(&error));
+                self.shell.warning = Some(Studio::open_error_key(&error));
             }
         }
     }
@@ -2479,6 +2491,7 @@ impl Studio {
                         .and_then(|lease| lease.missing_media().ok())
                         .map_or(0, |items| items.len());
                     self.document.mounted = Some(mounted);
+                    self.invalidate_training_run_cache();
                     if self.released_project_id.as_deref()
                         != self
                             .document
@@ -3837,6 +3850,7 @@ impl Studio {
             ui.weak(self.tr("runs.empty"));
             return;
         }
+        let mut derive_branch = None;
         for card in &cards {
             let selected = self.run_selected.as_deref() == Some(card.id.as_str());
             let status = if card.damaged {
@@ -3922,7 +3936,11 @@ impl Studio {
                     ui.label(self.tr("runs.inspect"));
                     let mut ancestry = vec![card.id.as_str()];
                     let mut parent = card.parent.as_deref();
+                    let mut seen = std::collections::BTreeSet::from([card.id.as_str()]);
                     while let Some(id) = parent {
+                        if !seen.insert(id) {
+                            break;
+                        }
                         ancestry.push(id);
                         parent = cards
                             .iter()
@@ -3937,21 +3955,49 @@ impl Studio {
                         )
                         .unwrap(),
                     );
-                    let resumable = !card.damaged && !card.checkpoints.is_empty();
+                    if card.exact_resume {
+                        ui.add_enabled(false, Button::new(self.tr("runs.static_export_resume")))
+                            .on_disabled_hover_text(self.tr("runs.exact_resume_static_blocked"));
+                    }
+                    let resumable = !card.damaged && !card.archived && !card.checkpoints.is_empty();
                     let resume = ui
                         .add_enabled(resumable, Button::new(self.tr("runs.resume")))
-                        .on_disabled_hover_text(if card.damaged {
+                        .on_disabled_hover_text(if card.archived {
+                            self.tr("runs.archived_resume_blocked")
+                        } else if card.damaged {
                             self.tr("runs.damaged")
                         } else {
                             self.tr("runs.no_checkpoint")
                         });
-                    if resume.clicked() {
-                        self.notice = Some(self.tr("runs.resume_unavailable").into());
+                    let _ = resume.clicked();
+                    if card.archived {
+                        let derive = ui
+                            .button(self.tr("runs.derive_branch"))
+                            .on_hover_text(self.tr("runs.derive_branch_hint"));
+                        if derive.clicked() {
+                            derive_branch = Some(card.id.clone());
+                        }
                     }
                 }
             });
             if clicked {
                 self.run_selected = Some(card.id.clone());
+            }
+        }
+        if let Some(run_id) = derive_branch {
+            match self.derive_run_branch(&run_id) {
+                Ok(id) => {
+                    self.run_selected = Some(id.clone());
+                    self.notice = Some(
+                        pensieve_ui::i18n::format(
+                            "runs.derive_branch_created",
+                            language,
+                            [("id", id.as_str())].as_slice(),
+                        )
+                        .unwrap(),
+                    );
+                }
+                Err(_) => self.notice = Some(self.tr("runs.derive_branch_failed").into()),
             }
         }
     }
@@ -4012,6 +4058,9 @@ impl Studio {
         pensieve_ui::scene::cancel_drag(ctx);
         let scope = self.export_scope();
         let language = self.preferences.language;
+        let exact_resume_entry = self.tr("export.exact_resume_entry").to_owned();
+        let ply_exact_resume_blocked = self.tr("export.ply_exact_resume_blocked").to_owned();
+        let sog_exact_resume_blocked = self.tr("export.sog_exact_resume_blocked").to_owned();
         let session = self.export.as_mut().expect("open export session");
         let response = egui::Modal::new(egui::Id::new("studio.export")).show(ctx, |ui| {
             if session.picking {
@@ -4020,13 +4069,22 @@ impl Studio {
             if let Some(key) = session.warning {
                 ui.colored_label(theme::WARNING, i18n::text(key, language).unwrap());
             }
-            wizard::wizard(
+            let action = wizard::wizard(
                 ui,
                 language,
                 &mut session.draft,
                 scope.sources,
                 export::inspect,
-            )
+            );
+            if export::exact_resume_blocked(session.draft.format) {
+                let hint = match session.draft.format {
+                    wizard::Format::Ply => &ply_exact_resume_blocked,
+                    wizard::Format::SogV2 | wizard::Format::SogV3 => &sog_exact_resume_blocked,
+                };
+                ui.add_enabled(false, Button::new(&exact_resume_entry))
+                    .on_disabled_hover_text(hint);
+            }
+            action
         });
         if response.inner == Some(wizard::Action::Browse) {
             session.browse = true;

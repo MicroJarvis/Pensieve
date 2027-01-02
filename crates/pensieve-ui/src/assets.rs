@@ -217,6 +217,7 @@ impl AssetPanel {
             let replace_hint = match target {
                 None => Some("asset.need_instance"),
                 Some(t) if t.expected == version => Some("asset.same"),
+                Some(_) if metadata => Some("asset.metadata_hint"),
                 Some(_) => unavailable,
             };
             let card_id = (version.asset.0, version.topology, version.data);

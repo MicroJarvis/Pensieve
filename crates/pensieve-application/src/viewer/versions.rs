@@ -95,8 +95,6 @@ pub enum AssetAction {
     Reimport(Target),
     /// Rebind a retained metadata record to a freshly verified GPU payload.
     Reload(PointVersion),
-    /// Alias used by the Studio remount card for the same transactional path.
-    Remount(PointVersion),
 }
 
 impl Viewer {

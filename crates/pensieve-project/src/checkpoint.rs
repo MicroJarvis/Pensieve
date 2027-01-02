@@ -313,12 +313,16 @@ impl Project {
         let mut summary = CheckpointSummary::default();
         for step in directory::steps(self, run)? {
             match directory::read(self, &config, step) {
-                Ok(checkpoint) => {
-                    summary.healthy_steps.push(step);
-                    let path = checkpoint.index.identity.contract(&config)?.path;
-                    summary.exact_resume |=
-                        matches!(path, TrainingPath::Internal | TrainingPath::Replacement);
-                }
+                Ok(checkpoint) => match checkpoint.index.identity.contract(&config) {
+                    Ok(contract) => {
+                        summary.healthy_steps.push(step);
+                        summary.exact_resume |= matches!(
+                            contract.path,
+                            TrainingPath::Internal | TrainingPath::Replacement
+                        );
+                    }
+                    Err(_) => summary.damaged_steps.push(step),
+                },
                 Err(_) => summary.damaged_steps.push(step),
             }
         }
@@ -440,7 +444,15 @@ impl Project {
 
     fn check_publication(&self, checkpoint: &Checkpoint) -> Result<()> {
         let id = &checkpoint.index.identity;
-        let config = self.run(&id.run)?.config;
+        let run = self.run(&id.run)?;
+        if run
+            .metrics
+            .last()
+            .is_some_and(|metric| metric.step >= run.config.max_steps)
+        {
+            return Err(Invalid("archived run requires a derived branch"));
+        }
+        let config = run.config;
         let [near, far] = id.layout.clip_bits.map(f64::from_bits);
         let clip = ClipPlanes::new(near, far).map_err(|_| Invalid("checkpoint clip"))?;
         id.matches(&self.identity(&id.contract(&config)?, clip)?)?;
