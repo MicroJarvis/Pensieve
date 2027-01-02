@@ -993,7 +993,7 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             .expect("K4 history cursor");
         edit_modifier_number(
             desktop,
-            &i18n::text("edit.modifier_ev", Language::En).unwrap(),
+            i18n::text("edit.modifier_ev", Language::En).unwrap(),
             "1.25",
         );
         assert_eq!(
@@ -1012,7 +1012,7 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
         let history_after_ev = desktop.native.app.phase2_editor_history_cursor().unwrap();
         edit_modifier_number(
             desktop,
-            &i18n::text("edit.modifier_temperature", Language::En).unwrap(),
+            i18n::text("edit.modifier_temperature", Language::En).unwrap(),
             "-0.50",
         );
         assert_eq!(
@@ -1029,7 +1029,7 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
         let history_after_temperature = desktop.native.app.phase2_editor_history_cursor().unwrap();
         edit_modifier_number(
             desktop,
-            &i18n::text("edit.modifier_opacity_scale", Language::En).unwrap(),
+            i18n::text("edit.modifier_opacity_scale", Language::En).unwrap(),
             "0.50",
         );
         assert_eq!(
@@ -1054,7 +1054,7 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
         let esc_frame = sampled_parameter_bytes(desktop);
         let bias_position = modifier_number_position(
             desktop,
-            &i18n::text("edit.modifier_bias", Language::En).unwrap(),
+            i18n::text("edit.modifier_bias", Language::En).unwrap(),
         ) + eframe::egui::vec2(-25., -12.);
         desktop.draw(vec![Event::PointerMoved(bias_position)]);
         desktop.draw(vec![Event::PointerButton {
@@ -1121,7 +1121,7 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
         let global_id = global_opacity.id;
         edit_modifier_number(
             desktop,
-            &i18n::text("edit.modifier_opacity_scale", Language::En).unwrap(),
+            i18n::text("edit.modifier_opacity_scale", Language::En).unwrap(),
             "0.25",
         );
         let bytes_before_reorder = sampled_parameter_bytes(desktop);
@@ -1149,7 +1149,7 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             let move_up = card_control_position(
                 desktop,
                 &format!("#{}", global_id.0),
-                &i18n::text("edit.modifier_up", Language::En).unwrap(),
+                i18n::text("edit.modifier_up", Language::En).unwrap(),
             );
             desktop.draw(vec![Event::PointerMoved(move_up)]);
             desktop.draw(vec![Event::PointerButton {
