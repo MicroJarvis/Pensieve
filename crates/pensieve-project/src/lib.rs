@@ -218,15 +218,35 @@ impl Project {
             return Err(ProjectError::Overlap);
         }
         let existing = match destination.symlink_metadata() {
-            Ok(_) => Some(Self::open(&*destination)?),
+            Ok(_) => match Self::open(&*destination) {
+                Ok(project) => Some(project),
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&*staged);
+                    return Err(error);
+                }
+            },
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                let _ = fs::remove_dir_all(&*staged);
+                return Err(error.into());
+            }
         };
-        staged.verify_ancestors()?;
-        destination.verify_ancestors()?;
-        storage::publish(&staged, &destination, existing.is_some())?;
+        if let Err(error) = staged.verify_ancestors() {
+            let _ = fs::remove_dir_all(&*staged);
+            return Err(error);
+        }
+        if let Err(error) = destination.verify_ancestors() {
+            let _ = fs::remove_dir_all(&*staged);
+            return Err(error);
+        }
+        if let Err(error) = storage::publish(&staged, &destination, existing.is_some()) {
+            let _ = fs::remove_dir_all(&*staged);
+            return Err(error);
+        }
         storage::sync_parent(&destination)?;
-        if existing.is_some() {
+        let had_existing = existing.is_some();
+        drop(existing);
+        if had_existing {
             fs::remove_dir_all(&*staged)?;
         }
         Ok(())

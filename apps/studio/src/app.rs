@@ -541,9 +541,6 @@ impl FrozenScene {
         let parent = path
             .parent()
             .ok_or(ProjectError::Invalid("save-as parent"))?;
-        // Confirm the destination's system lock before touching its tree.
-        // A busy or malformed destination is left byte-for-byte intact.
-        let _existing = path.exists().then(|| Project::open(path)).transpose()?;
         let temporary = parent.join(format!(
             ".pensieve-save-as-{}-{}.pensieve",
             std::process::id(),
@@ -687,6 +684,15 @@ impl FrozenScene {
         if cancel.load(Ordering::Acquire) {
             writer.cancel();
             return Err(ProjectError::Invalid("save cancelled"));
+        }
+        while !writer.is_finished() {
+            if cancel.load(Ordering::Acquire) {
+                writer.cancel();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if cancel.load(Ordering::Acquire) {
+            writer.cancel();
         }
         let receipt = writer.finish()?;
         if cancel.load(Ordering::Acquire) {
@@ -1261,6 +1267,13 @@ impl Studio {
     }
 
     fn begin_save(&mut self, destination: Option<PathBuf>, for_exit: bool) -> bool {
+        let destination = destination.map(|path| std::path::absolute(&path).unwrap_or(path));
+        let destination = destination.filter(|path| {
+            self.document
+                .mounted
+                .as_ref()
+                .is_none_or(|mounted| mounted.path != *path)
+        });
         let external = self.document.mounted.as_ref().is_some_and(|m| m.external);
         if self.document.saving.is_some()
             || !self.has_document()
@@ -1507,6 +1520,7 @@ impl Studio {
                     Ok(Err(ProjectError::Invalid("project tools required"))) => {
                         "project.unsupported"
                     }
+                    Ok(Err(ProjectError::Busy)) => "project.save_busy",
                     Ok(Err(ProjectError::Invalid("save cancelled"))) => "project.save_cancelled",
                     Ok(Err(ProjectError::Io(error)))
                         if error.kind() == std::io::ErrorKind::StorageFull =>
@@ -2895,6 +2909,15 @@ impl Studio {
     #[allow(dead_code)]
     pub(crate) fn test_project_failure(&self) -> Option<&'static str> {
         self.document.failure
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_project_external(&self) -> Option<bool> {
+        self.document
+            .mounted
+            .as_ref()
+            .map(|mounted| mounted.external)
     }
 
     #[cfg(test)]

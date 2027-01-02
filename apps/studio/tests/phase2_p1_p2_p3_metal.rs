@@ -161,8 +161,10 @@ fn phase2_p1_p2_p3_real_metal_frames() {
     h.studio.test_open_project(empty);
     h.frame();
     assert!(h.studio.viewer.project().is_none());
+    assert_eq!(h.studio.test_project_external(), Some(false));
     h.studio.test_open_project(existing.clone());
     h.frame();
+    assert_eq!(h.studio.test_project_external(), Some(false));
     assert_eq!(h.studio.viewer.rows().len(), 2);
     assert_eq!(h.studio.viewer.versions().len(), 1);
     assert!(
@@ -198,12 +200,21 @@ fn phase2_p1_p2_p3_real_metal_frames() {
         h.studio.test_project_status(),
         pensieve_ui::chrome::ProjectStatus::Dirty
     );
-    if let Some((phase, completed, total)) = h.studio.test_project_progress()
-        && phase == "staging"
-    {
-        assert!(total != 0 || completed == 0);
-    }
+    assert!(h.studio.test_project_failure().is_none());
     assert!(Project::open_read_only(&save_as).is_ok());
+    let first_copy = Project::open_read_only(&save_as).unwrap();
+    assert_eq!(
+        first_copy
+            .load_scene()
+            .unwrap()
+            .unwrap()
+            .document
+            .live()
+            .scene()
+            .nodes
+            .len(),
+        2
+    );
     assert!(h.studio.test_begin_project_save(None));
     let before_cancel = std::fs::read(save_as.join("project.json")).unwrap();
     h.studio.test_cancel_project_save();
@@ -216,20 +227,74 @@ fn phase2_p1_p2_p3_real_metal_frames() {
         before_cancel,
         std::fs::read(save_as.join("project.json")).unwrap()
     );
-    assert!(h.studio.test_begin_project_save(Some(save_as.clone())));
+    assert!(h.studio.exit_dirty());
+
+    let locked = root.path().join("locked.pensieve");
+    Project::create(&locked, "locked", "locked").unwrap();
+    let locked_lease = Project::open(&locked).unwrap();
+    let temporary_before = std::fs::read_dir(root.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".pensieve-save-as-")
+        })
+        .count();
+    assert!(h.studio.test_begin_project_save(Some(locked.clone())));
     h.settle_save();
-    assert!(Project::open_read_only(&save_as).is_ok());
+    assert_eq!(h.studio.test_project_failure(), Some("project.save_busy"));
+    let temporary_after = std::fs::read_dir(root.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".pensieve-save-as-")
+        })
+        .count();
+    assert_eq!(temporary_after, temporary_before);
+    drop(locked_lease);
+
+    let overwrite = root.path().join("overwrite.pensieve");
+    let copied = Project::restore(&save_as, &overwrite).unwrap();
+    drop(copied);
+    assert!(h.studio.test_begin_project_save(Some(overwrite.clone())));
+    h.settle_save();
+    assert!(h.studio.test_project_failure().is_none());
+    assert!(Project::open_read_only(&overwrite).is_ok());
+    assert!(h.studio.test_begin_project_save(Some(overwrite.clone())));
+    h.settle_save();
+    assert!(h.studio.test_project_failure().is_none());
     println!("P2 single-writer/second-edit/cancel/staging passed");
 
     // P-3 Save As is an independent openable copy. The frame path above also
     // exercises the real publication receipt and leaves no partial scene.
-    let copy = Project::open_read_only(&save_as).unwrap();
+    let copy = Project::open_read_only(&overwrite).unwrap();
     assert_eq!(
         copy.metadata().format_version,
         pensieve_project::FORMAT_VERSION
     );
     let copy_scene = copy.load_scene().unwrap().unwrap();
-    assert_eq!(copy_scene.document.live().scene().nodes.len(), 2);
+    assert_eq!(copy_scene.document.live().scene().nodes.len(), 3);
+    assert_eq!(
+        h.studio.test_project_status(),
+        pensieve_ui::chrome::ProjectStatus::Saved
+    );
+    assert!(h.studio.viewer.add_group().is_ok());
+    assert_eq!(
+        h.studio.test_project_status(),
+        pensieve_ui::chrome::ProjectStatus::Dirty
+    );
+    assert!(h.studio.test_begin_project_save(None));
+    h.settle_save();
+    assert!(h.studio.test_project_failure().is_none());
+    assert_eq!(
+        h.studio.test_project_status(),
+        pensieve_ui::chrome::ProjectStatus::Saved
+    );
     println!("P3 Save As independent round trip passed");
 
     let Harness {
