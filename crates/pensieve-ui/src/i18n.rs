@@ -1273,7 +1273,6 @@ entries![
     ("edit.modifier_publish", "发布", "Publish"),
     ("edit.modifier_new_run", "新运行", "New run"),
     ("edit.modifier_steps", "步数", "Steps"),
-    ("edit.modifier_retrain", "再训练", "Retrain"),
     ("edit.form_run", "运行", "Run"),
     ("edit.form_saved_step", "已保存步骤", "Saved step"),
     ("edit.form_instance", "实例", "Instance"),
@@ -1351,11 +1350,6 @@ entries![
         "editor.worker",
         "Metal 编辑命令正在工作线程运行。",
         "The Metal edit command is running on the worker thread."
-    ),
-    (
-        "editor.started_run",
-        "已开始运行 {run}，包含 {points} 个点。源数据已封存。",
-        "Started run {run} with {points} points. Source sealed."
     ),
     (
         "editor.branch_started",

@@ -17,7 +17,9 @@ use brush_render::{
 use cubecl::wgpu::{AutoCompiler, WgpuServer, wgpu::*};
 use glam::{DMat3, DQuat, DVec3, Mat4, UVec2};
 use pensieve_engine::PackedGaussians;
-use pensieve_gpu::{Allocation, AssetError, AssetStore, Gpu, Handles, PlyStorage};
+use pensieve_gpu::{
+    Allocation, AssetError, AssetReleaseHook, AssetStore, Gpu, Handles, PlyStorage,
+};
 use pensieve_scene::Mask;
 use pensieve_viewport::picking::{axial_depth, draw_order};
 use pensieve_viewport::{
@@ -29,8 +31,36 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 static SOURCE_SLICES: AtomicU64 = AtomicU64::new(0);
+static PREVIEW_UPLOADS: AtomicU64 = AtomicU64::new(0);
 
 type CenterPipelines = Arc<Mutex<HashMap<(u32, u32), RenderPipeline>>>;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct PreviewKey {
+    asset: pensieve_scene::AssetId,
+    source_version: [u64; 2],
+    evaluation: Option<([usize; 3], u64, usize)>,
+    local: [u32; 16],
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct SceneParameterKey {
+    pub(super) asset: pensieve_scene::AssetId,
+    pub(super) source_version: [u64; 2],
+    pub(super) evaluation: Option<([usize; 3], u64, usize)>,
+    pub(super) local: [u32; 16],
+}
+
+struct CachedPreview {
+    model: Model,
+    parameters: Arc<PackedGaussians>,
+}
+
+#[derive(Default)]
+struct PreviewCache {
+    entries: HashMap<PreviewKey, Arc<CachedPreview>>,
+    scene_parameters: HashMap<SceneParameterKey, Arc<PackedGaussians>>,
+}
 
 mod overlay;
 mod picking;
@@ -46,6 +76,8 @@ pub struct BrushViewer {
     pub(crate) device: CubeDevice,
     scatter_pipeline: std::sync::Arc<OnceLock<ComputePipeline>>,
     center_pipelines: CenterPipelines,
+    preview_cache: Arc<Mutex<PreviewCache>>,
+    asset_release_hook: Option<Arc<AssetReleaseHook>>,
 }
 
 impl BrushViewer {
@@ -55,7 +87,18 @@ impl BrushViewer {
             return Err("internal-training requires Metal".into());
         }
         let (device, preview) = with_scalar(gpu, |scalar| scalar.render())?;
-        Ok((Self::from_device(device), preview))
+        let mut viewer = Self::from_device(device);
+        let cache = Arc::downgrade(&viewer.preview_cache);
+        let hook: Arc<AssetReleaseHook> = Arc::new(move |asset| {
+            if let Some(cache) = cache.upgrade() {
+                let mut cache = cache.lock().unwrap();
+                cache.entries.retain(|key, _| key.asset != asset);
+                cache.scene_parameters.retain(|key, _| key.asset != asset);
+            }
+        });
+        gpu.register_asset_release_hook(hook.clone());
+        viewer.asset_release_hook = Some(hook);
+        Ok((viewer, preview))
     }
 
     pub(crate) fn from_device(device: CubeDevice) -> Self {
@@ -63,6 +106,8 @@ impl BrushViewer {
             device,
             scatter_pipeline: Default::default(),
             center_pipelines: Default::default(),
+            preview_cache: Default::default(),
+            asset_release_hook: None,
         }
     }
 
@@ -84,6 +129,26 @@ impl BrushViewer {
     /// models and the adapter's scratch tensors are excluded.
     pub fn source_allocations() -> u64 {
         SOURCE_SLICES.load(Ordering::Relaxed)
+    }
+
+    /// Count uploads into transient cached preview parameter buffers.
+    /// Camera-only frames and cache hits do not increment this counter.
+    pub fn preview_uploads(&self) -> u64 {
+        PREVIEW_UPLOADS.load(Ordering::Relaxed)
+    }
+
+    /// Release every cached transient preview and its ledger charge.
+    pub fn clear_preview_cache(&self) {
+        let mut cache = self.preview_cache.lock().unwrap();
+        cache.entries.clear();
+        cache.scene_parameters.clear();
+    }
+
+    /// Release cached previews for one retired or replaced asset.
+    pub fn release_preview_asset(&self, asset: pensieve_scene::AssetId) {
+        let mut cache = self.preview_cache.lock().unwrap();
+        cache.entries.retain(|key, _| key.asset != asset);
+        cache.scene_parameters.retain(|key, _| key.asset != asset);
     }
 
     /// Explicit diagnostics only. Compare all three device slices bit-for-bit
@@ -216,8 +281,17 @@ impl BrushViewer {
             let (command, scene) =
                 if transformed || evaluated.is_some_and(|s| s.has_parameter_override()) {
                     // Never write into a resident asset, even for one frame.
-                    let source =
-                        evaluated.map_or_else(|| host.points().parameters(), |s| s.parameters());
+                    // Keep the transformed parameter plane with the cached
+                    // model so camera-only frames do no CPU rebuild or upload.
+                    let key = PreviewKey {
+                        asset,
+                        source_version: [
+                            host.points().version().topology,
+                            host.points().version().data,
+                        ],
+                        evaluation: request.evaluation_identity(),
+                        local: local.matrix().to_cols_array().map(f32::to_bits),
+                    };
                     let bytes = model.n as u64 * (11 + 3 * model.k as u64) * 4;
                     let charge = gpu
                         .ledger()
@@ -226,27 +300,61 @@ impl BrushViewer {
                         pensieve_gpu::AllocationKind::Sorting,
                         model.n as u64 * 4 + if transformed { bytes } else { 0 },
                     )?;
-                    let mut world;
-                    let p = if transformed {
-                        world = source.clone();
-                        local.transform_preview(&mut world)?;
-                        &world
-                    } else {
-                        source
-                    };
-                    let max = image.device().limits().max_storage_buffer_binding_size;
-                    let preview = Model::new(&self.device, model.n, model.k, max)?;
                     let charge = charge.commit_checked()?;
-                    preview.finish(p)?;
-                    let fields = [p.transforms(), p.sh(), p.opacity_logits()];
-                    preview.write(
-                        gpu.handles(),
-                        0,
-                        fields.map(brush_cube::bytemuck::cast_slice),
+                    let cached = self
+                        .preview_cache
+                        .lock()
+                        .unwrap()
+                        .entries
+                        .get(&key)
+                        .cloned();
+                    let cached = if let Some(cached) = cached {
+                        cached
+                    } else {
+                        let source = evaluated
+                            .map_or_else(|| host.points().parameters(), |s| s.parameters());
+                        let mut parameters = source.clone();
+                        if transformed {
+                            local.transform_preview(&mut parameters)?;
+                        }
+                        let parameters = Arc::new(parameters);
+                        let max = image.device().limits().max_storage_buffer_binding_size;
+                        let preview = Model::new(&self.device, model.n, model.k, max)?;
+                        preview.finish(&parameters)?;
+                        preview.write(
+                            gpu.handles(),
+                            0,
+                            [
+                                parameters.transforms(),
+                                parameters.sh(),
+                                parameters.opacity_logits(),
+                            ]
+                            .map(brush_cube::bytemuck::cast_slice),
+                        )?;
+                        PREVIEW_UPLOADS.fetch_add(1, Ordering::Relaxed);
+                        let cached = Arc::new(CachedPreview {
+                            model: preview,
+                            parameters,
+                        });
+                        let mut cache = self.preview_cache.lock().unwrap();
+                        // A new source revision supersedes older transient
+                        // models for this asset. In-flight submissions retain
+                        // their Arc until the completion callback runs.
+                        cache
+                            .entries
+                            .retain(|candidate, _| candidate.asset != asset);
+                        cache.entries.insert(key, cached.clone());
+                        cached
+                    };
+                    let (command, scene) = cached.model.encode(
+                        &self.device,
+                        &request,
+                        image,
+                        gpu,
+                        &cached.parameters,
+                        &center_pipelines,
                     )?;
-                    let (command, scene) =
-                        preview.encode(&self.device, &request, image, gpu, p, &center_pipelines)?;
-                    command.on_submitted_work_done(move || drop((preview, charge)));
+                    command.on_submitted_work_done(move || drop((cached, charge)));
                     (command, scene)
                 } else {
                     model.encode(

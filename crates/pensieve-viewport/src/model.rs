@@ -50,6 +50,7 @@ pub struct ModelRequest {
     box_guide: Option<pensieve_gpu::BoxSelectQuery>,
     center_overlay: bool,
     center_opacity: f32,
+    interactive_preview: bool,
     selected_ids: Arc<BTreeMap<SceneNodeId, BTreeSet<StablePointId>>>,
     isolated_ids: Arc<BTreeMap<SceneNodeId, BTreeSet<StablePointId>>>,
 }
@@ -100,6 +101,7 @@ impl PartialEq for ModelRequest {
             && self.crop_overlay == other.crop_overlay
             && self.center_overlay == other.center_overlay
             && self.center_opacity == other.center_opacity
+            && self.interactive_preview == other.interactive_preview
             && self.selected_ids == other.selected_ids
             && self.isolated_ids == other.isolated_ids
             && self.navigation == other.navigation
@@ -141,6 +143,7 @@ impl ModelRequest {
             box_guide: None,
             center_overlay: false,
             center_opacity: 1.0,
+            interactive_preview: false,
             selected_ids: Arc::default(),
             isolated_ids: Arc::default(),
         })
@@ -194,6 +197,7 @@ impl ModelRequest {
             box_guide: None,
             center_overlay: false,
             center_opacity: 1.0,
+            interactive_preview: false,
             selected_ids: Arc::default(),
             isolated_ids: Arc::default(),
         })
@@ -308,6 +312,7 @@ impl ModelRequest {
             box_guide: None,
             center_overlay: false,
             center_opacity: 1.0,
+            interactive_preview: false,
             selected_ids: Arc::default(),
             isolated_ids: Arc::default(),
         }
@@ -330,6 +335,7 @@ impl ModelRequest {
             box_guide: None,
             center_overlay: false,
             center_opacity: 1.0,
+            interactive_preview: false,
             selected_ids: Arc::default(),
             isolated_ids: Arc::default(),
         }
@@ -496,11 +502,23 @@ impl ModelRequest {
         self.center_overlay
     }
 
+    /// Mark a frame as an interaction preview. Renderers may omit expensive
+    /// diagnostic passes while the gesture is active and the next committed
+    /// frame returns to the normal quality path.
+    pub fn with_interactive_preview(mut self, active: bool) -> Self {
+        self.interactive_preview = active;
+        self
+    }
+
+    pub fn interactive_preview(&self) -> bool {
+        self.interactive_preview
+    }
+
     /// Draw the center pass when it is enabled globally or when a selected
     /// point needs the warm-gold marker to remain visible with M disabled.
     /// Zero opacity is an explicit hide state and suppresses both paths.
     pub fn draw_centers(&self) -> bool {
-        if self.center_opacity <= 0.0 {
+        if self.interactive_preview || self.center_opacity <= 0.0 {
             return false;
         }
         let selected = match (self.node, self.scene.as_deref()) {

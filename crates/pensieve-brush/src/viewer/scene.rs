@@ -37,7 +37,7 @@ impl Batch<'_> {
 struct Batch<'a> {
     instance: &'a SceneInstance,
     host: Arc<HostPoints>,
-    world: PackedGaussians,
+    world: Arc<PackedGaussians>,
     rows: Vec<u32>,
     ranks: Vec<u32>,
 }
@@ -116,10 +116,20 @@ impl BrushViewer {
             if evaluated.is_some_and(|s| !s.matches_source(points)) {
                 return Err("stale instance publication".into());
             }
-            // Copy-on-write: an affine changes only the transform plane.
-            let world = evaluated
-                .map_or_else(|| points.parameters(), |s| s.parameters())
-                .clone();
+            let local = instance.state.local;
+            let key = SceneParameterKey {
+                asset: instance.asset,
+                source_version: [points.version().topology, points.version().data],
+                evaluation: evaluated.map(|scene| {
+                    (
+                        scene.parameter_identity(),
+                        scene.generation(),
+                        scene.revision_identity(),
+                    )
+                }),
+                local: local.matrix().to_cols_array().map(f32::to_bits),
+            };
+            let world = self.scene_parameters(key, evaluated, points, local)?;
             total = total
                 .checked_add(world.len())
                 .ok_or("scene size overflow")?;
@@ -142,10 +152,6 @@ impl BrushViewer {
         let mut min = DVec3::splat(f64::INFINITY);
         let mut max = -min;
         for batch in &mut batches {
-            let local = batch.instance.state.local;
-            if local != Default::default() {
-                local.transform_preview(&mut batch.world)?;
-            }
             for (row, t) in batch
                 .world
                 .transforms()
@@ -257,6 +263,39 @@ impl BrushViewer {
             order,
             host,
         })
+    }
+
+    fn scene_parameters(
+        &self,
+        key: SceneParameterKey,
+        evaluated: Option<&pensieve_scene::EvaluatedScene>,
+        points: &pensieve_scene::AssetPoints,
+        local: pensieve_scene::LocalTransform,
+    ) -> Result<Arc<PackedGaussians>, Failure> {
+        if let Some(world) = self
+            .preview_cache
+            .lock()
+            .unwrap()
+            .scene_parameters
+            .get(&key)
+            .cloned()
+        {
+            return Ok(world);
+        }
+        let source = evaluated.map_or_else(|| points.parameters(), |scene| scene.parameters());
+        let mut world = source.clone();
+        if local != Default::default() {
+            local.transform_preview(&mut world)?;
+        }
+        let world = Arc::new(world);
+        let mut cache = self.preview_cache.lock().unwrap();
+        cache.scene_parameters.retain(|candidate, _| {
+            candidate.asset != key.asset
+                || (candidate.source_version == key.source_version
+                    && candidate.evaluation == key.evaluation)
+        });
+        cache.scene_parameters.insert(key, world.clone());
+        Ok(world)
     }
 
     fn scene_projection(

@@ -751,7 +751,7 @@ impl Panel {
             1,
         );
         if ui
-            .button(i18n::text("edit.modifier_retrain", self.language).unwrap())
+            .button(i18n::text("modifier.retrain", self.language).unwrap())
             .clicked()
         {
             *action = Some(Action::Retrain {

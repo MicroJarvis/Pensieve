@@ -150,6 +150,11 @@ pub struct Desktop {
 }
 impl Desktop {
     fn apply_response(&mut self, state: Value, centers: Vec<Center>) {
+        let current_epoch = self.state["epoch"].as_u64().unwrap_or_default();
+        let response_epoch = state["epoch"].as_u64().unwrap_or_default();
+        if response_epoch < current_epoch {
+            return;
+        }
         self.state = state;
         self.centers = centers;
         self.failed = false;

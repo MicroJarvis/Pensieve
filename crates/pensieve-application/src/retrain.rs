@@ -349,10 +349,17 @@ impl<'a> RunStore<'a> {
     pub fn restore(&self, id: TrainingRunId, step: u32) -> Result<Run<'_>, Error> {
         let record = self.record(id)?;
         let model = self.asset(&record)?;
-        let source = if record.lineage.is_some() {
-            self.pin_source(self.verify_baseline(id)?)?
-        } else {
-            None
+        // A cold branch has no resident source pin, but its verified lineage
+        // still locks the source checkpoint. Keep the two states distinct so
+        // restore cannot silently turn a sealed branch into an editable one.
+        let baseline = record
+            .lineage
+            .is_some()
+            .then(|| self.verify_baseline(id))
+            .transpose()?;
+        let source = match baseline.as_ref() {
+            Some(baseline) => self.pin_source(baseline.clone())?,
+            None => None,
         };
         let trainer = if step == 0 {
             self.brush.fixed_trainer(model, record.schedule())?
@@ -361,7 +368,7 @@ impl<'a> RunStore<'a> {
             self.brush.restore_fixed(state, record.schedule())?
         };
         Ok(Run {
-            locked: source.is_some(),
+            locked: record.lineage.is_some(),
             source,
             store: self,
             record,

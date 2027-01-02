@@ -382,7 +382,9 @@ impl Gpu {
         if self.assets.references(id) != 0 {
             return Err(AssetError::Referenced(id));
         }
-        self.assets.retire(id, false)
+        self.assets.retire(id, false)?;
+        Gpu::notify_asset_release(id);
+        Ok(())
     }
 
     /// Call after polling or waiting on the registered device. A failed wait or

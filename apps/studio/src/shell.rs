@@ -587,6 +587,7 @@ impl Studio {
         if self.scene_read_only() {
             return;
         }
+        let (sequence, _, started) = self.next_preview_stamp();
         let Some(document) = self.editor_document.as_ref() else {
             return;
         };
@@ -609,13 +610,20 @@ impl Studio {
         }
         match evaluator.evaluate(points) {
             Ok(scene) => {
+                if sequence != self.preview_sequence {
+                    self.preview_feedback.stale_rejected =
+                        self.preview_feedback.stale_rejected.saturating_add(1);
+                    return;
+                }
                 self.evaluated_instances
                     .insert(node, std::sync::Arc::new(scene));
                 self.modifier_preview = Some(super::ModifierPreview {
                     node,
                     modifier,
                     value,
+                    sequence,
                 });
+                self.preview_feedback.record(started);
             }
             Err(error) => self.error = Some(error.to_string()),
         }
@@ -625,6 +633,9 @@ impl Studio {
         let Some(preview) = self.modifier_preview.take() else {
             return;
         };
+        if preview.sequence == self.preview_sequence {
+            self.preview_sequence = self.preview_sequence.saturating_add(1);
+        }
         if let Err(error) = self.refresh_evaluated_instances([preview.node]) {
             self.error = Some(error);
         }
@@ -634,6 +645,9 @@ impl Studio {
         let Some(preview) = self.modifier_preview.take() else {
             return;
         };
+        if preview.sequence == self.preview_sequence {
+            self.preview_sequence = self.preview_sequence.saturating_add(1);
+        }
         self.commit_modifier_adjustment(
             preview.node,
             ModifierAdjustment::Update {

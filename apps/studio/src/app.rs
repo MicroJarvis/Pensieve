@@ -1968,6 +1968,9 @@ pub(crate) struct Studio {
     editor_document: Option<StudioDocument>,
     modifier_preview: Option<ModifierPreview>,
     viewport_drag: Option<ViewportDrag>,
+    preview_sequence: u64,
+    preview_generation: u64,
+    preview_feedback: PreviewFeedback,
     pending_pointer_events: Vec<egui::Event>,
     gizmo_tool: GizmoTool,
     gizmo_space: pensieve_viewport::gizmo::GizmoSpace,
@@ -2085,6 +2088,7 @@ enum GizmoTool {
 enum ViewportDrag {
     Gizmo {
         node: pensieve_application::viewer::SceneNodeId,
+        sequence: u64,
         modifier: pensieve_scene::modifiers::ModifierId,
         handle: pensieve_viewport::gizmo::Handle,
         space: pensieve_viewport::gizmo::GizmoSpace,
@@ -2097,6 +2101,7 @@ enum ViewportDrag {
     },
     Crop {
         node: pensieve_application::viewer::SceneNodeId,
+        sequence: u64,
         modifier: pensieve_scene::modifiers::ModifierId,
         handle: pensieve_viewport::crop::CropHandle,
         start: pensieve_viewport::Ray,
@@ -2124,6 +2129,25 @@ struct ModifierPreview {
     node: pensieve_application::viewer::SceneNodeId,
     modifier: pensieve_scene::modifiers::ModifierId,
     value: pensieve_scene::modifiers::Modifier,
+    sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PreviewFeedback {
+    samples: u64,
+    within_50ms: u64,
+    stale_rejected: u64,
+    last_ms: f64,
+}
+
+impl PreviewFeedback {
+    fn record(&mut self, started: Instant) {
+        self.samples = self.samples.saturating_add(1);
+        self.last_ms = started.elapsed().as_secs_f64() * 1_000.;
+        if self.last_ms <= 50. {
+            self.within_50ms = self.within_50ms.saturating_add(1);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2350,6 +2374,9 @@ impl Studio {
             editor_document: None,
             modifier_preview: None,
             viewport_drag: None,
+            preview_sequence: 0,
+            preview_generation: 0,
+            preview_feedback: Default::default(),
             pending_pointer_events: Vec::new(),
             gizmo_tool: GizmoTool::Translate,
             gizmo_space: pensieve_viewport::gizmo::GizmoSpace::World,
@@ -2591,6 +2618,7 @@ impl Studio {
                 || self.evaluated_instances.get(&node).is_some_and(|old| {
                     old.source_version() == scene.source_version()
                         && old.stack_version() == scene.stack_version()
+                        && old.revision_identity() == scene.revision_identity()
                 });
             if !keep {
                 self.evaluated_instances.insert(node, scene);
@@ -2728,6 +2756,16 @@ impl Studio {
         {
             self.evaluated_instances.insert(node, Arc::new(scene));
         }
+    }
+
+    fn next_preview_stamp(&mut self) -> (u64, u64, Instant) {
+        self.preview_sequence = self.preview_sequence.saturating_add(1);
+        self.preview_generation = self.preview_generation.saturating_add(1);
+        (
+            self.preview_sequence,
+            self.preview_generation,
+            Instant::now(),
+        )
     }
 
     fn sync_editor_selection(
@@ -6679,6 +6717,7 @@ impl Studio {
         let Some(hit) = self.pointer_hit(position) else {
             return;
         };
+        let (sequence, _, _) = self.next_preview_stamp();
         match hit {
             PointerHit::Gizmo {
                 modifier,
@@ -6692,6 +6731,7 @@ impl Studio {
                 let snap = modifiers.ctrl.then_some(snap_step).flatten();
                 self.viewport_drag = Some(ViewportDrag::Gizmo {
                     node,
+                    sequence,
                     modifier,
                     handle,
                     space: self.gizmo_space,
@@ -6710,6 +6750,7 @@ impl Studio {
             } => {
                 self.viewport_drag = Some(ViewportDrag::Crop {
                     node,
+                    sequence,
                     modifier,
                     handle,
                     start,
@@ -6721,6 +6762,7 @@ impl Studio {
     }
 
     fn update_viewport_drag(&mut self, position: egui::Pos2) {
+        let started = Instant::now();
         let Some(current_ray) = self.viewport_ray(position) else {
             return;
         };
@@ -6730,6 +6772,7 @@ impl Studio {
         match drag {
             ViewportDrag::Gizmo {
                 node,
+                sequence,
                 modifier,
                 handle,
                 space,
@@ -6753,14 +6796,21 @@ impl Studio {
                 ) else {
                     return;
                 };
+                if sequence != self.preview_sequence {
+                    self.preview_feedback.stale_rejected =
+                        self.preview_feedback.stale_rejected.saturating_add(1);
+                    return;
+                }
                 if let Some(ViewportDrag::Gizmo { current, .. }) = self.viewport_drag.as_mut() {
                     *current = value;
                 }
                 self.evaluated_instances
                     .insert(node, std::sync::Arc::new(scene));
+                self.preview_feedback.record(started);
             }
             ViewportDrag::Crop {
                 node,
+                sequence,
                 modifier,
                 handle,
                 start,
@@ -6781,11 +6831,17 @@ impl Studio {
                     else {
                         return;
                     };
+                    if sequence != self.preview_sequence {
+                        self.preview_feedback.stale_rejected =
+                            self.preview_feedback.stale_rejected.saturating_add(1);
+                        return;
+                    }
                     if let Some(ViewportDrag::Crop { current, .. }) = self.viewport_drag.as_mut() {
                         *current = value;
                     }
                     self.evaluated_instances
                         .insert(node, std::sync::Arc::new(scene));
+                    self.preview_feedback.record(started);
                 }
             }
         }
@@ -6858,6 +6914,7 @@ impl Studio {
         let Some(drag) = self.viewport_drag.take() else {
             return;
         };
+        self.preview_sequence = self.preview_sequence.saturating_add(1);
         let (node, modifier, initial, current) = match drag {
             ViewportDrag::Gizmo {
                 node,
@@ -6900,6 +6957,7 @@ impl Studio {
         let Some(drag) = self.viewport_drag.take() else {
             return;
         };
+        self.preview_sequence = self.preview_sequence.saturating_add(1);
         let node = match drag {
             ViewportDrag::Gizmo { node, .. } | ViewportDrag::Crop { node, .. } => node,
         };
@@ -7316,6 +7374,9 @@ impl Studio {
                 .with_center_overlay(
                     self.preferences.overlays.centers,
                     self.preferences.overlays.centers_opacity(),
+                )
+                .with_interactive_preview(
+                    self.modifier_preview.is_some() || self.viewport_drag.is_some(),
                 )
                 .with_crop_overlay(self.shell.is_edit_mode() && self.crop_wireframe);
             let presented_instances = request
@@ -8021,6 +8082,35 @@ impl Studio {
         let host = self.assets.cpu_ledger().snapshot();
         let gpu = self.viewer.gpu().ledger().snapshot();
         (host.active, host.reserved, gpu.active, gpu.reserved)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_preview_uploads(&self) -> u64 {
+        self.brush.preview_uploads()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_preview_feedback(&self) -> (u64, u64, u64, f64) {
+        (
+            self.preview_feedback.samples,
+            self.preview_feedback.within_50ms,
+            self.preview_feedback.stale_rejected,
+            self.preview_feedback.last_ms,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_preview_fence(&self) -> (u64, u64) {
+        (self.preview_generation, self.preview_sequence)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_clear_preview_cache(&self) {
+        self.brush.clear_preview_cache();
     }
 
     fn has_transform_modifier(&self) -> bool {

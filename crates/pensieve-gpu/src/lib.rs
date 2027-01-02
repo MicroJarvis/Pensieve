@@ -5,7 +5,7 @@ const _: fn(naga::Module) -> wgpu::ShaderSource<'static> =
 
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 
@@ -41,6 +41,13 @@ pub use managed::{AllocationError, Managed, VIEWPORT_FORMAT, VIEWPORT_USAGE};
 pub use opacity_select::{OpacityReplay, OpacitySelectError, OpacitySelectQuery, OpacitySelection};
 pub use scheduling::{Dispatch, DispatchToken, Priority, Scheduler, Work};
 pub use sphere_select::{SphereSelectError, SphereSelectQuery, SphereSelection};
+
+pub type AssetReleaseHook = dyn Fn(pensieve_scene::AssetId) + Send + Sync + 'static;
+static ASSET_RELEASE_HOOKS: OnceLock<Mutex<Vec<Weak<AssetReleaseHook>>>> = OnceLock::new();
+
+fn asset_release_hooks() -> &'static Mutex<Vec<Weak<AssetReleaseHook>>> {
+    ASSET_RELEASE_HOOKS.get_or_init(|| Mutex::new(Vec::new()))
+}
 
 /// A factory with no constructor accepting external adapters or instances.
 pub struct Source {
@@ -258,6 +265,26 @@ static OWNER: OnceLock<(Handles, AllocationLedger)> = OnceLock::new();
 static HOST_OWNER: OnceLock<AllocationLedger> = OnceLock::new();
 
 impl Gpu {
+    /// Register a weak callback for transient caches owned by a higher-level
+    /// renderer. The callback is notified after an asset is retired.
+    pub fn register_asset_release_hook(&self, hook: Arc<AssetReleaseHook>) {
+        asset_release_hooks()
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&hook));
+    }
+
+    pub(crate) fn notify_asset_release(id: pensieve_scene::AssetId) {
+        let mut hooks = asset_release_hooks().lock().unwrap();
+        hooks.retain(|weak| {
+            let Some(hook) = weak.upgrade() else {
+                return false;
+            };
+            hook(id);
+            true
+        });
+    }
+
     pub fn register(handles: Handles) -> Result<Self, Rejection> {
         Self::register_with_budget(handles, Budget::default())
     }
