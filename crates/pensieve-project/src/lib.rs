@@ -243,6 +243,10 @@ impl Project {
             let _ = fs::remove_dir_all(&*staged);
             return Err(error);
         }
+        // Keep the exchanged tree available to recovery when the parent
+        // directory cannot be made durable.  The caller may retry after
+        // resolving the storage fault, and the old tree is no longer a
+        // separately named inode after EXCHANGE.
         storage::sync_parent(&destination)?;
         let had_existing = existing.is_some();
         drop(existing);
@@ -250,6 +254,13 @@ impl Project {
             fs::remove_dir_all(&*staged)?;
         }
         Ok(())
+    }
+
+    /// Compute the same SHA-256 identity used by dataset media references.
+    /// Keeping this boundary in the project crate avoids a second hashing
+    /// implementation in Studio while retaining the existing dependency set.
+    pub fn media_sha256(path: impl AsRef<Path>) -> Result<[u8; 32]> {
+        records::hash_file(path.as_ref())
     }
 
     /// Upgrade v1 once. Returns the retained sibling backup, or None for v2.

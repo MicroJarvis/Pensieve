@@ -280,7 +280,7 @@ type Renderer = Arc<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>;
 type WorldBounds = ([f64; 3], [f64; 3]);
 
 use pensieve_editor::document::{Document, Instance, Kind, Node, ReplaceReport, Scene};
-use pensieve_project::{GaussianAsset, Project, ProjectError, Workflow, Workspace};
+use pensieve_project::{GaussianAsset, MediaKind, Project, ProjectError, Workflow, Workspace};
 use pensieve_scene::{
     InstanceState, LocalTransform, NodeKind as SceneNodeKind, Project as SceneProject, SceneId,
     SceneNode,
@@ -1668,6 +1668,41 @@ pub(crate) struct Studio {
     image: egui::TextureId,
     completed: Arc<AtomicUsize>,
     pub(crate) preferences: pensieve_studio::preferences::UiPreferences,
+    #[cfg(test)]
+    _metal_test_lock: MetalTestLock,
+}
+
+#[cfg(test)]
+struct MetalTestLock {
+    path: PathBuf,
+    _file: std::fs::File,
+}
+
+#[cfg(test)]
+impl MetalTestLock {
+    fn acquire() -> Self {
+        let path = std::env::temp_dir().join("pensieve-studio-metal.lock");
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => return Self { path, _file: file },
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("cannot acquire Studio Metal test lock: {error}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for MetalTestLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 struct StudioDocument {
@@ -1809,6 +1844,8 @@ impl Studio {
         owner: Handles,
         renderer: Renderer,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        #[cfg(test)]
+        let metal_test_lock = MetalTestLock::acquire();
         let gpu = Gpu::register(owner.clone())?;
         renderer
             .write()
@@ -1917,6 +1954,8 @@ impl Studio {
             image,
             completed: Arc::default(),
             preferences: Default::default(),
+            #[cfg(test)]
+            _metal_test_lock: metal_test_lock,
             document: Default::default(),
             preference_file: None,
             fonts: Default::default(),
@@ -3062,6 +3101,123 @@ impl Studio {
         let host = self.assets.cpu_ledger().snapshot();
         let gpu = self.viewer.gpu().ledger().snapshot();
         [host.active, host.reserved, gpu.active, gpu.reserved]
+    }
+
+    /// Reconnect one mounted project's external media without mutating the
+    /// project until every image and mask has an exact content-hash match.
+    /// The project layer then publishes each dataset record atomically, so a
+    /// cancelled or rejected selection leaves both metadata and disk bytes
+    /// untouched.
+    #[allow(dead_code)]
+    pub(crate) fn reconnect_media_root(
+        &mut self,
+        root: &std::path::Path,
+        cancelled: bool,
+    ) -> Result<usize, ProjectError> {
+        if cancelled {
+            return Err(ProjectError::Invalid("media reconnect cancelled"));
+        }
+        let root = root.canonicalize().map_err(ProjectError::from)?;
+        if !root.is_dir() {
+            return Err(ProjectError::Invalid("media root missing"));
+        }
+        let mounted = self
+            .document
+            .mounted
+            .as_mut()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        if mounted.reader {
+            return Err(ProjectError::Busy);
+        }
+        let lease = mounted
+            .lease
+            .as_mut()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+
+        fn files(root: &std::path::Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                let path = entry.path();
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    files(&path, out)?;
+                } else if kind.is_file() {
+                    out.push(path);
+                }
+            }
+            Ok(())
+        }
+
+        let mut candidates = Vec::new();
+        files(&root, &mut candidates).map_err(ProjectError::from)?;
+        let ids = lease.dataset_ids()?;
+        let mut plans = Vec::new();
+        for id in ids {
+            let dataset = lease.dataset(&id)?;
+            let mut renamed = std::collections::BTreeMap::new();
+            let mut used = std::collections::BTreeSet::new();
+            for image in &dataset.index().references {
+                for (kind, file) in [
+                    (MediaKind::Image, Some(&image.image)),
+                    (MediaKind::Mask, image.mask.as_ref()),
+                ] {
+                    let Some(file) = file else { continue };
+                    let Some(candidate) = candidates.iter().find(|candidate| {
+                        !used.contains(*candidate)
+                            && Project::media_sha256(candidate)
+                                .is_ok_and(|hash| hash == file.sha256)
+                    }) else {
+                        return Err(ProjectError::Invalid("media hash mismatch"));
+                    };
+                    let relative = candidate
+                        .strip_prefix(&root)
+                        .ok()
+                        .and_then(|path| path.to_str())
+                        .filter(|path| !path.is_empty() && !path.contains(['\\', ':']))
+                        .ok_or(ProjectError::Invalid("invalid media path"))?
+                        .replace(std::path::MAIN_SEPARATOR, "/");
+                    used.insert(candidate.clone());
+                    renamed.insert((image.image_id, kind), relative);
+                }
+            }
+            plans.push((id, renamed));
+        }
+
+        let mut count = 0;
+        let project = Arc::get_mut(lease).ok_or(ProjectError::Busy)?;
+        for (id, renamed) in plans {
+            count += renamed.len();
+            project.reconnect_dataset(&id, &root, renamed)?;
+        }
+        mounted.workspace = project.load_scene()?;
+        mounted.metadata = project.metadata().clone();
+        Ok(count)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_missing_media(&self) -> Result<usize, ProjectError> {
+        let mounted = self
+            .document
+            .mounted
+            .as_ref()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        let lease = mounted
+            .lease
+            .as_ref()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        Ok(lease.missing_media()?.len())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_reconnect_media(
+        &mut self,
+        root: PathBuf,
+        cancelled: bool,
+    ) -> Result<usize, String> {
+        self.reconnect_media_root(&root, cancelled)
+            .map_err(|error| error.to_string())
     }
 
     #[cfg(test)]
