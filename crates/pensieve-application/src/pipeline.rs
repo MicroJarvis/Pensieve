@@ -1,6 +1,7 @@
 //! One photo-to-model job. Both front ends own the registered GPU and choose
 //! what to do with the published version (import into Studio or release).
 mod config;
+mod knn_seed;
 mod solver;
 mod video;
 use crate::{
@@ -386,26 +387,35 @@ fn seed(model: &pensieve_reconstruction::Reconstruction) -> SplatFields {
     let points = &model.manifest().points;
     let n = points.len();
     let mut positions = Vec::with_capacity(3 * n);
+    let mut coords = Vec::with_capacity(n);
     let mut sh = Vec::with_capacity(3 * n);
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
     for p in points {
+        let mut xyz = [0.0_f32; 3];
         for (i, x) in p.xyz.into_iter().enumerate() {
             let x = x as f32;
             lo[i] = lo[i].min(x);
             hi[i] = hi[i].max(x);
+            xyz[i] = x;
             positions.push(x);
         }
+        coords.push(xyz);
         sh.extend(p.rgb.map(|v| (v as f32 / 255. - 0.5) / 0.2820948));
     }
     let extent = (0..3).map(|i| hi[i] - lo[i]).fold(0f32, f32::max);
-    let radius = (extent / (n as f32).sqrt() * 0.6).max(1e-5);
+    let radii = knn_seed::knn_initial_radii(&coords, extent);
+    let mut log_scales = Vec::with_capacity(3 * n);
+    for radius in radii {
+        let ln_r = radius.ln();
+        // As in #128, break spherical symmetry without changing volume so
+        // the rotation gradient is identifiable from the first update.
+        log_scales.extend_from_slice(&[ln_r - 0.125, ln_r, ln_r + 0.125]);
+    }
     SplatFields {
         positions,
         rotations_wxyz: [1., 0., 0., 0.].repeat(n),
-        // As in #128, break spherical symmetry without changing volume so
-        // the rotation gradient is identifiable from the first update.
-        log_scales: [radius.ln() - 0.125, radius.ln(), radius.ln() + 0.125].repeat(n),
+        log_scales,
         sh,
         opacity_logits: vec![0.; n],
         sh_count: 1,
@@ -1191,5 +1201,155 @@ mod tests {
         assert!(commit_export(tmp, &target, &token).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"foreign-PLY-sentinel");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn seed_uses_knn_local_scales_and_preserves_symmetry_break() {
+        use pensieve_reconstruction::{
+            Calibration, Camera as Sensor, CameraId, Frame, Image, ImageId, Manifest, Observation,
+            PointId, Raster, Reconstruction, Scale, ScalePolicy, Source as ReconstructionSource,
+            SparsePoint, VERSION, WorldFrame, WorldToCamera,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let side = 16u32;
+        for name in ["0.png", "1.png"] {
+            image::RgbImage::new(side, side)
+                .save(dir.path().join(name))
+                .unwrap();
+        }
+        let mut points = Vec::new();
+        let mut keypoints = Vec::new();
+        let mut push_point = |xyz: [f64; 3], rgb: [u8; 3]| {
+            let kp_idx = keypoints.len() as u32;
+            keypoints.push([8.0, 8.0]);
+            points.push(SparsePoint {
+                id: PointId(u64::from(kp_idx) + 1),
+                xyz,
+                rgb,
+                error_px: 0.1,
+                observations: vec![
+                    Observation {
+                        image_id: ImageId(1),
+                        keypoint_index: kp_idx,
+                    },
+                    Observation {
+                        image_id: ImageId(2),
+                        keypoint_index: kp_idx,
+                    },
+                ],
+            });
+        };
+        // Dense cluster near origin (spacing 0.02)
+        for ix in 0..2 {
+            for iy in 0..2 {
+                for iz in 0..2 {
+                    push_point(
+                        [ix as f64 * 0.02, iy as f64 * 0.02, 2.0 + iz as f64 * 0.02],
+                        [200, 100, 50],
+                    );
+                }
+            }
+        }
+        let dense_count = 8usize;
+        // Sparse cluster shifted along +X (spacing 0.4)
+        for ix in 0..2 {
+            for iy in 0..2 {
+                for iz in 0..2 {
+                    push_point(
+                        [
+                            4.0 + ix as f64 * 0.4,
+                            iy as f64 * 0.4,
+                            2.0 + iz as f64 * 0.4,
+                        ],
+                        [50, 150, 220],
+                    );
+                }
+            }
+        }
+        // Coincident duplicate of the first point must stay finite
+        push_point([0.0, 0.0, 2.0], [200, 100, 50]);
+
+        let manifest = Manifest {
+            version: VERSION,
+            source: ReconstructionSource::External("unit-test".into()),
+            source_version: "1".into(),
+            world_frame: WorldFrame::RightHandedXRightYDownZForward,
+            scale: Scale::Unknown,
+            cameras: vec![Sensor {
+                id: CameraId(1),
+                calibration: Calibration {
+                    width: side,
+                    height: side,
+                    model: "PINHOLE".into(),
+                    parameters: vec![20., 20., 8., 8.],
+                },
+            }],
+            images: vec![
+                Image {
+                    id: ImageId(1),
+                    original: Raster {
+                        path: "0.png".into(),
+                        width: side,
+                        height: side,
+                    },
+                    mask: None,
+                    keypoints: keypoints.clone(),
+                },
+                Image {
+                    id: ImageId(2),
+                    original: Raster {
+                        path: "1.png".into(),
+                        width: side,
+                        height: side,
+                    },
+                    mask: None,
+                    keypoints,
+                },
+            ],
+            frames: vec![
+                Frame {
+                    image_id: ImageId(1),
+                    camera_id: CameraId(1),
+                    world_to_camera: WorldToCamera {
+                        rotation_wxyz: [1., 0., 0., 0.],
+                        translation: [0., 0., 0.],
+                    },
+                },
+                Frame {
+                    image_id: ImageId(2),
+                    camera_id: CameraId(1),
+                    world_to_camera: WorldToCamera {
+                        rotation_wxyz: [1., 0., 0., 0.],
+                        translation: [0.1, 0., 0.],
+                    },
+                },
+            ],
+            points,
+        };
+        let reconstruction =
+            Reconstruction::new(manifest, dir.path(), ScalePolicy::AllowUnknown).unwrap();
+        let fields = seed(&reconstruction);
+        let n = reconstruction.manifest().points.len();
+        assert_eq!(fields.positions.len(), 3 * n);
+        assert_eq!(fields.log_scales.len(), 3 * n);
+        assert_eq!(fields.rotations_wxyz.len(), 4 * n);
+        assert_eq!(fields.opacity_logits.len(), n);
+        assert_eq!(fields.sh_count, 1);
+        assert!(fields.log_scales.iter().all(|v| v.is_finite()));
+
+        for i in 0..n {
+            let s0 = fields.log_scales[3 * i];
+            let s1 = fields.log_scales[3 * i + 1];
+            let s2 = fields.log_scales[3 * i + 2];
+            assert!(((s0 - (s1 - 0.125)).abs()) < 1e-6);
+            assert!(((s2 - (s1 + 0.125)).abs()) < 1e-6);
+        }
+        let dense_scale = fields.log_scales[1].exp();
+        let sparse_scale = fields.log_scales[3 * dense_count + 1].exp();
+        assert!(
+            dense_scale * 5.0 < sparse_scale,
+            "dense_scale={dense_scale} should be << sparse_scale={sparse_scale}"
+        );
     }
 }
