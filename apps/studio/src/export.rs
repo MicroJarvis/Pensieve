@@ -169,11 +169,11 @@ impl Studio {
                     .is_some_and(|record| record.version == version))
             })
             .map(|row| row.id);
-        if let Some(node) = node {
-            if self.refresh_evaluated_instances([node]).is_err() {
-                self.notice = Some(self.tr("export.unavailable").into());
-                return;
-            }
+        if let Some(node) = node
+            && self.refresh_evaluated_instances([node]).is_err()
+        {
+            self.notice = Some(self.tr("export.unavailable").into());
+            return;
         }
         let source_result = if node.is_some() {
             match node.and_then(|node| {
