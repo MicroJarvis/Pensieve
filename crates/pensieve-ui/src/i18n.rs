@@ -1579,6 +1579,11 @@ entries![
         "Write failed. Check the path, permissions and free space."
     ),
     ("export.failed", "导出失败", "Export failed"),
+    (
+        "export.conflicting_options",
+        "导出选项冲突，请选择一种逻辑删除输出模式。",
+        "Export options conflict. Choose one logical-delete output mode."
+    ),
     ("export.details", "查看原因", "View reason"),
     ("export.copy_details", "复制详情", "Copy details"),
     ("export.locate", "定位结果", "Locate result"),

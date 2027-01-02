@@ -41,6 +41,14 @@ impl Studio {
         self.export_scope().sources
     }
 
+    pub(crate) fn export_available(&self) -> bool {
+        let sources = self.export_sources();
+        sources.scene.points > 0
+            || sources
+                .modes
+                .is_some_and(|modes| modes.scene.preserve.points > 0)
+    }
+
     pub(super) fn export_scope(&self) -> ScopeInfo {
         let mut info = ScopeInfo::default();
         let mut modes = pensieve_ui::export::ModeSources::default();
@@ -81,23 +89,28 @@ impl Studio {
             let instance = InstanceRef {
                 node: row.id,
                 version: record.version,
-                points,
+                points: if row.effective { points } else { 0 },
                 sh_count: params.sh_count(),
             };
             let include = |stats: &mut Stats| {
                 stats.points = stats.points.saturating_add(instance.points);
                 stats.sh_count = stats.sh_count.max(instance.sh_count);
             };
-            include(&mut info.sources.scene);
-            modes.scene.compact.points = modes.scene.compact.points.saturating_add(points);
+            modes.scene.compact.points = modes.scene.compact.points.saturating_add(instance.points);
             modes.scene.compact.sh_count = modes.scene.compact.sh_count.max(instance.sh_count);
             modes.scene.preserve.points =
                 modes.scene.preserve.points.saturating_add(preserve_points);
             modes.scene.preserve.sh_count = modes.scene.preserve.sh_count.max(instance.sh_count);
             info.scene.push(instance);
+            if row.effective {
+                include(&mut info.sources.scene);
+            }
             if current == Some(row.id) {
-                include(&mut info.sources.current);
-                modes.current.compact.points = modes.current.compact.points.saturating_add(points);
+                if row.effective {
+                    include(&mut info.sources.current);
+                }
+                modes.current.compact.points =
+                    modes.current.compact.points.saturating_add(instance.points);
                 modes.current.compact.sh_count =
                     modes.current.compact.sh_count.max(instance.sh_count);
                 modes.current.preserve.points = modes
@@ -110,9 +123,14 @@ impl Studio {
                 info.current.push(instance);
             }
             if selected || selected_group.is_some() {
-                include(&mut info.sources.selected);
-                modes.selected.compact.points =
-                    modes.selected.compact.points.saturating_add(points);
+                if row.effective {
+                    include(&mut info.sources.selected);
+                }
+                modes.selected.compact.points = modes
+                    .selected
+                    .compact
+                    .points
+                    .saturating_add(instance.points);
                 modes.selected.compact.sh_count =
                     modes.selected.compact.sh_count.max(instance.sh_count);
                 modes.selected.preserve.points = modes

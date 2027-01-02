@@ -274,21 +274,6 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             .find(|(label, _)| label == "Color correction")
             .map(|(_, position)| *position)
             .unwrap();
-        select_all(desktop);
-        desktop.click(color_add);
-        for _ in 0..3 {
-            desktop.draw(vec![]);
-        }
-        desktop.draw(vec![Event::PointerMoved(eframe::egui::pos2(1250., 800.))]);
-        for _ in 0..4 {
-            desktop.draw(vec![Event::MouseWheel {
-                unit: eframe::egui::MouseWheelUnit::Point,
-                delta: eframe::egui::vec2(0., -640.),
-                phase: eframe::egui::TouchPhase::Move,
-                modifiers: eframe::egui::Modifiers::NONE,
-            }]);
-        }
-        desktop.draw(vec![]);
         let opacity_add = desktop
             .labels
             .iter()
@@ -296,7 +281,26 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             .find(|(label, _)| label == "Opacity adjustment")
             .map(|(_, position)| *position)
             .unwrap();
-        desktop.click(opacity_add);
+        select_all(desktop);
+        let mut add_events = vec![Event::PointerMoved(color_add)];
+        for position in [color_add, opacity_add] {
+            add_events.extend([
+                Event::PointerMoved(position),
+                Event::PointerButton {
+                    pos: position,
+                    pressed: true,
+                    button: eframe::egui::PointerButton::Primary,
+                    modifiers: eframe::egui::Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: position,
+                    pressed: false,
+                    button: eframe::egui::PointerButton::Primary,
+                    modifiers: eframe::egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        desktop.draw(add_events);
         for _ in 0..3 {
             desktop.draw(vec![]);
         }

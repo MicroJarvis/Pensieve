@@ -3471,6 +3471,26 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        let escape = input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                }
+            )
+        });
+        if escape && self.overwrite.is_some() {
+            self.overwrite = None;
+            ctx.request_discard("export overwrite closed");
+        } else if escape && self.export.is_some() {
+            self.export = None;
+            self.close_dialog();
+        } else if escape && self.dialog_open() {
+            self.close_dialog();
+        }
         if self.exit_guard.pending().is_some() || self.leaving.is_some() {
             self.controls.cancel();
             if let Some(dispatch) = &mut self.input {
@@ -5983,64 +6003,6 @@ impl Studio {
             .map_err(str::to_owned)?;
         document.refresh_history_bytes();
         self.pending_selection_restore.insert(node);
-        self.refresh_evaluated_instances([node])
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn phase2_seed_noise_modifier(
-        &mut self,
-        node: pensieve_application::viewer::SceneNodeId,
-    ) -> Result<(), String> {
-        let (target, selected, id) = {
-            let document = self
-                .editor_document
-                .as_mut()
-                .ok_or("Studio document is unavailable")?;
-            let target = document.document.target(node.0).map_err(str::to_owned)?;
-            let state = document
-                .document
-                .live()
-                .editor(node.0)
-                .map_err(str::to_owned)?;
-            let selected = state.selected.clone();
-            if selected.is_empty() {
-                return Err("fixture point selection is empty".to_owned());
-            }
-            let id = state
-                .modifiers
-                .nodes()
-                .iter()
-                .map(|entry| entry.id.0)
-                .max()
-                .and_then(|value| value.checked_add(1))
-                .ok_or("modifier id exhausted")?;
-            (target, selected, id)
-        };
-        let document = self
-            .editor_document
-            .as_mut()
-            .ok_or("Studio document is unavailable")?;
-        let mut modifier = pensieve_editor::ModifierNode::new(
-            pensieve_scene::modifiers::ModifierId(id),
-            pensieve_scene::modifiers::Modifier::NoiseRemoval(pensieve_editor::OutlierQuery::new(
-                1., 1.,
-            )),
-        );
-        modifier.scope = pensieve_scene::modifiers::ModifierScope::ids(selected.clone());
-        document
-            .document
-            .modify_and_select(
-                pensieve_editor::ModifierAdjustment::Add {
-                    target,
-                    node: modifier,
-                    merge_key: None,
-                },
-                selected,
-                std::collections::BTreeSet::new(),
-            )
-            .map_err(str::to_owned)?;
-        document.refresh_history_bytes();
         self.refresh_evaluated_instances([node])
     }
 

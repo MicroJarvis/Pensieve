@@ -1204,7 +1204,8 @@ impl Studio {
                     Modifier::OpacityAdjustment(Default::default()),
                 ),
             ] {
-                let requires_point_selection = true;
+                let requires_point_selection =
+                    matches!(&modifier, Modifier::Hide | Modifier::LogicalDelete);
                 let add = ui.add_enabled(
                     !self.scene_read_only()
                         && (!requires_point_selection || point_selection_available)
@@ -1246,7 +1247,11 @@ impl Studio {
                         })
                         .unwrap_or_default();
                     let mut modifier_node = ModifierNode::new(ModifierId(id), modifier);
-                    modifier_node.scope = ModifierScope::ids(selected);
+                    modifier_node.scope = if requires_point_selection {
+                        ModifierScope::ids(selected)
+                    } else {
+                        ModifierScope::All
+                    };
                     pending = Some(ModifierAdjustment::Add {
                         target,
                         node: modifier_node,
@@ -1297,10 +1302,7 @@ impl Studio {
     }
 
     pub(super) fn open_export(&mut self, scope: Scope) {
-        if self.export_active()
-            || self.export_sources().scene.points == 0
-            || self.shell.dialog != Dialog::None
-        {
+        if self.export_active() || !self.export_available() || self.shell.dialog != Dialog::None {
             return;
         }
         self.shell.chrome.layout.overlay = None;
@@ -1587,9 +1589,13 @@ impl Studio {
         self.sync_shell();
     }
 
-    fn close_dialog(&mut self) {
+    pub(super) fn close_dialog(&mut self) {
         self.shell.dialog = Dialog::None;
         self.shell.pending_delete_all = None;
+    }
+
+    pub(super) fn dialog_open(&self) -> bool {
+        self.shell.dialog != Dialog::None
     }
 
     #[cfg(test)]
@@ -2263,7 +2269,7 @@ impl Studio {
                 Some("project.loaded")
             }
             Export if self.export_active() => Some("export.busy_hint"),
-            Export if self.export_sources().scene.points == 0 => Some("export.load_first"),
+            Export if !self.export_available() => Some("export.load_first"),
             LegacyExport if self.viewer.preview().is_none() && self.result.is_none() => {
                 Some("state.empty_scene")
             }
@@ -2723,7 +2729,7 @@ impl Studio {
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let enabled = self.export_sources().scene.points > 0;
+            let enabled = self.export_available();
             if !self.export_button(ui) {
                 ui.scope(|ui| {
                     let widgets = &mut ui.visuals_mut().widgets;
