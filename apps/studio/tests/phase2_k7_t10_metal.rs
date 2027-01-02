@@ -174,7 +174,8 @@ fn phase2_k7_t10_studio_default_darkroom_offscreen_metal() {
         let feedback = desktop.native.app.phase2_preview_feedback();
         assert!(after_fence.0 > before_fence.0 && after_fence.1 > before_fence.1);
         assert!(feedback.0 > 0);
-        assert!(feedback.1 <= feedback.0);
+        assert_eq!(feedback.1, feedback.0);
+        assert!(feedback.3 <= 50.);
         assert_eq!(
             desktop.native.app.phase2_editor_history_cursor(),
             Some(before_history)
@@ -187,6 +188,7 @@ fn phase2_k7_t10_studio_default_darkroom_offscreen_metal() {
             modifiers: Modifiers::NONE,
         }]);
         settle(desktop);
+        assert!(desktop.native.app.phase2_preview_feedback().2 >= 1);
         assert_eq!(
             desktop.native.app.phase2_editor_history_cursor(),
             Some(before_history)

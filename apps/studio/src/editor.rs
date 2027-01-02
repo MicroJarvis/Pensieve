@@ -472,9 +472,17 @@ pub struct Workspace {
     form: pensieve_ui::editing::CheckpointForm,
     error: String,
     desktop: Option<Desktop>,
+    checkpoint: Option<(std::path::PathBuf, Vec<u8>)>,
     language: Language,
 }
 impl Workspace {
+    pub fn from_checkpoint(root: std::path::PathBuf, script: Script) -> Result<Self, Error> {
+        Ok(Self {
+            checkpoint: Some((root, serde_json::to_vec(&script)?)),
+            ..Default::default()
+        })
+    }
+
     pub fn waiting_gpu(&self) -> bool {
         self.desktop.as_ref().is_some_and(Desktop::waiting_gpu)
     }
@@ -487,6 +495,14 @@ impl Workspace {
         language: Language,
     ) -> bool {
         self.language = language;
+        if self.desktop.is_none()
+            && let Some((root, bytes)) = self.checkpoint.take()
+        {
+            match Desktop::start(gpu.clone(), brush.clone(), &root, &bytes) {
+                Ok(desktop) => self.desktop = Some(desktop),
+                Err(error) => self.error = error.to_string(),
+            }
+        }
         if let Some(desktop) = &mut self.desktop {
             desktop.set_language(language);
         }

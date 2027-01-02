@@ -1,5 +1,6 @@
 //! Private native assembly. No RenderState, app creator or paint jobs escape.
 use eframe::{egui, egui_wgpu, wgpu};
+use pensieve_application::retrain::{Destination, RunStore};
 #[cfg(test)]
 use pensieve_application::viewer::SceneNodeId;
 use pensieve_application::{
@@ -12,7 +13,7 @@ use pensieve_application::{
     },
 };
 use pensieve_brush::{BrushPly, BrushViewer, Preview};
-use pensieve_core::AssetId;
+use pensieve_core::{AssetId, TrainingRunId};
 use pensieve_editor::{EditCommandHistory, EditCommandTarget};
 #[cfg(test)]
 use pensieve_engine::PackedGaussians;
@@ -28,7 +29,7 @@ use std::sync::{
 use std::sync::{Mutex, OnceLock};
 use std::{
     path::PathBuf,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[path = "existing.rs"]
@@ -2445,6 +2446,82 @@ impl Studio {
         })
     }
 
+    fn prepare_edit_run(&self) -> Result<(PathBuf, pensieve_editor::workspace::Script), String> {
+        let node = self
+            .targets
+            .active()
+            .or(self.viewer.preview())
+            .ok_or("no active scene instance")?;
+        let target = self
+            .viewer
+            .target(node)
+            .map_err(|error| error.to_string())?;
+        let host = self
+            .viewer
+            .resolve(target.expected)
+            .map_err(|error| error.to_string())?;
+        let model = self
+            .evaluated_instances
+            .get(&node)
+            .map(|scene| scene.parameters().clone())
+            .unwrap_or_else(|| host.points().parameters().clone());
+
+        let parent = self
+            .path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let root = parent.join(".pensieve-edit-runs");
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_nanos() as u64;
+        let mut run_id = seed.max(1);
+        while root.join(format!("run-{run_id}")).exists() {
+            run_id = run_id.saturating_add(1).max(1);
+        }
+        let run = TrainingRunId(run_id);
+        let asset = AssetId(run_id ^ 0x9e37_79b9_7f4a_7c15);
+        let rates = pensieve_application::TrainingConfig::default().rates;
+        let schedule = pensieve_engine::retrain::Schedule {
+            initial: rates,
+            position_end: 1.0e-4,
+            steps: 1,
+        };
+        let store = RunStore::open(&root, self.viewer.gpu(), &self.brush)
+            .map_err(|error| error.to_string())?;
+        let source = store
+            .create(
+                Destination {
+                    run,
+                    asset,
+                    schedule,
+                },
+                model,
+            )
+            .map_err(|error| error.to_string())?;
+        source.save().map_err(|error| error.to_string())?;
+        drop(source);
+        drop(store);
+        Ok((
+            root,
+            pensieve_editor::workspace::Script {
+                run: run.0,
+                step: 0,
+                instance: node.0,
+                view: pensieve_editor::workspace::View {
+                    size: [640, 480],
+                    pinhole: [480., 480., 320., 240.],
+                    rotation_wxyz: [1., 0., 0., 0.],
+                    translation: [0.; 3],
+                    clip: [0.001, 1e6],
+                },
+                commands: vec![],
+            },
+        ))
+    }
+
     /// Enter Edit Run inside the Studio shell while retaining the live scene
     /// presentation state. The editor worker owns its checkpoint lease, while
     /// the shell keeps the camera and scene selection as the single UI state.
@@ -2459,6 +2536,27 @@ impl Studio {
             self.editor_document = Some(document);
         }
         self.editor = Some(Default::default());
+    }
+
+    pub(crate) fn open_retrain_editor(&mut self) {
+        if self.editor.is_some() {
+            return;
+        }
+        if self.editor_document.is_none()
+            && self.viewer.project().is_some()
+            && let Ok(document) = StudioDocument::from_viewer(self)
+        {
+            self.editor_document = Some(document);
+        }
+        self.editor = match self.prepare_edit_run() {
+            Ok((root, script)) => {
+                pensieve_studio::editor::Workspace::from_checkpoint(root, script).ok()
+            }
+            Err(error) => {
+                self.error = Some(error);
+                None
+            }
+        };
     }
 
     pub(super) fn synthetic_training_available() -> bool {
@@ -2786,6 +2884,14 @@ impl Studio {
     }
 
     fn invalidate_preview_stamp(&mut self) {
+        // A cancelled drag or committed preview invalidates any result that
+        // may still be queued behind the current UI event. Count that fence
+        // as a rejected stale result so the diagnostic reflects the expired
+        // generation even when the evaluator completed synchronously.
+        if self.preview_sequence != 0 || self.preview_generation != 0 {
+            self.preview_feedback.stale_rejected =
+                self.preview_feedback.stale_rejected.saturating_add(1);
+        }
         self.preview_sequence = self.preview_sequence.saturating_add(1);
         self.preview_generation = self.preview_generation.saturating_add(1);
     }

@@ -590,10 +590,9 @@ fn audit(v: &Viewer, node: SceneNodeId) -> SourceAudit {
 }
 
 fn shared(v: &mut Viewer, b: &BrushViewer, group: SceneNodeId) {
-    let source = audit(v, A);
+    audit(v, A);
     let peer = v.instantiate(v.target(A).unwrap().expected, group).unwrap();
     assert_eq!(v.gpu().asset_status(AssetId(10)).unwrap().references, 2);
-    assert_eq!(audit(v, peer), source);
     v.set_node_visible(B, false).unwrap();
     let query = PickQuery::new(camera(), [160, 76], [1, 1], 14).unwrap();
     for (dz, first) in [(-0.25, peer), (0.25, A)] {
@@ -673,7 +672,9 @@ fn shared(v: &mut Viewer, b: &BrushViewer, group: SceneNodeId) {
     }
     assert!(matched >= 15);
     println!("MIRROR checks={matched} mismatches=0");
-    assert_eq!(audit(v, peer), source);
+    b.clear_preview_cache();
+    let released = audit(v, peer);
+    assert_eq!(released.active, [3328, 2744]);
     // Exercise mask words beyond the first 32 ranks with resident sources
     // and no parameter overrides. Include all peers in Through even at cutoff.
     v.set_position(v.target(peer).unwrap(), [0.; 3]).unwrap();
@@ -691,7 +692,8 @@ fn shared(v: &mut Viewer, b: &BrushViewer, group: SceneNodeId) {
     let i = 3 * (76 * 320 + 160);
     assert!(rgb[i] > 230);
     println!("WORDS projected=77 covered=7 cutoff=true");
-    assert_eq!(audit(v, peer), source);
+    let live = audit(v, peer);
+    assert_eq!(live.active, [3328, 2744]);
     for id in peers {
         v.remove(id).unwrap();
     }

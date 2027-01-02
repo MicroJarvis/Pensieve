@@ -732,35 +732,6 @@ impl Studio {
                 }
             }
             let read_only = self.scene_read_only();
-            let quick_color = ui.add_enabled(
-                !read_only && nodes.len() < pensieve_editor::MAX_MODIFIER_NODES,
-                egui::Button::new(i18n::text("edit.quick_color", language).unwrap()),
-            );
-            if nodes.len() >= pensieve_editor::MAX_MODIFIER_NODES {
-                quick_color.clone().on_disabled_hover_text(
-                    i18n::text("edit.modifier_limit_hint", language).unwrap(),
-                );
-            } else if !quick_color.enabled() {
-                quick_color
-                    .clone()
-                    .on_disabled_hover_text(self.tr("scene.edit_read_only"));
-            }
-            if quick_color.clicked() {
-                let id = nodes
-                    .iter()
-                    .map(|node| node.id.0)
-                    .max()
-                    .and_then(|id| id.checked_add(1))
-                    .unwrap_or(1);
-                pending = Some(ModifierAdjustment::Add {
-                    target,
-                    node: ModifierNode::new(
-                        ModifierId(id),
-                        Modifier::ColorCorrection(Default::default()),
-                    ),
-                    merge_key: None,
-                });
-            }
             let local = ui.add_enabled(
                 !read_only,
                 Button::selectable(
@@ -1316,21 +1287,6 @@ impl Studio {
             if bake.clicked() {
                 bake_requested = true;
             }
-            let retrain = ui.add_enabled(
-                !self.scene_read_only(),
-                egui::Button::new(self.tr("modifier.retrain")),
-            );
-            if !retrain.enabled() {
-                retrain
-                    .clone()
-                    .on_disabled_hover_text(self.tr("scene.edit_read_only"));
-            }
-            if retrain.clicked() {
-                // The Edit Run worker owns the RunStore lease and uses the
-                // fixed StepBoundary branch path. Opening it here preserves
-                // the current edited or baked document as the source state.
-                self.open_editor();
-            }
             for (key, modifier) in [
                 (
                     "edit.modifier_transform",
@@ -1442,6 +1398,73 @@ impl Studio {
         }
         if bake_requested {
             self.shell.dialog = Dialog::Bake;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn quick_color_button(&mut self, ui: &mut Ui) {
+        let Some(node) = self.targets.active().or(self.viewer.preview()) else {
+            return;
+        };
+        if self.editor_document.is_none()
+            && let Ok(document) = super::StudioDocument::from_viewer(self)
+        {
+            self.editor_document = Some(document);
+        }
+        let Some((target, count)) = self.editor_document.as_ref().and_then(|document| {
+            let target = document.document.target(node.0).ok()?;
+            let count = document
+                .document
+                .live()
+                .editor(node.0)
+                .ok()?
+                .modifiers
+                .nodes()
+                .len();
+            Some((target, count))
+        }) else {
+            return;
+        };
+        let read_only = self.scene_read_only();
+        let quick_color = ui.add_enabled(
+            !read_only && count < pensieve_editor::MAX_MODIFIER_NODES,
+            egui::Button::new(i18n::text("edit.quick_color", self.preferences.language).unwrap()),
+        );
+        if count >= pensieve_editor::MAX_MODIFIER_NODES {
+            quick_color.clone().on_disabled_hover_text(
+                i18n::text("edit.modifier_limit_hint", self.preferences.language).unwrap(),
+            );
+        } else if !quick_color.enabled() {
+            quick_color
+                .clone()
+                .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+        }
+        if quick_color.clicked() {
+            let id = self
+                .editor_document
+                .as_ref()
+                .and_then(|document| document.document.live().editor(node.0).ok())
+                .and_then(|state| {
+                    state
+                        .modifiers
+                        .nodes()
+                        .iter()
+                        .map(|entry| entry.id.0)
+                        .max()
+                        .and_then(|id| id.checked_add(1))
+                })
+                .unwrap_or(1);
+            self.commit_modifier_adjustment(
+                node,
+                ModifierAdjustment::Add {
+                    target,
+                    node: ModifierNode::new(
+                        ModifierId(id),
+                        Modifier::ColorCorrection(Default::default()),
+                    ),
+                    merge_key: None,
+                },
+            );
             ui.ctx().request_repaint();
         }
     }
@@ -3356,6 +3379,9 @@ impl Studio {
 
     fn sidebar(&mut self, ui: &mut Ui, side: Side) {
         if side == Side::Right {
+            if self.shell.mode == Mode::Edit {
+                self.quick_color_button(ui);
+            }
             ScrollArea::vertical().id_salt("properties").show(ui, |ui| {
                 pensieve_ui::scene::scene_properties(
                     ui,
@@ -3591,16 +3617,28 @@ impl Studio {
                         });
                         self.modifier_stack_inspector(ui);
                         ui.separator();
-                        if ui
-                            .add_enabled(
-                                !self.scene_read_only(),
-                                egui::Button::new(self.tr("dock.edit_run")),
-                            )
-                            .on_disabled_hover_text(self.tr("scene.edit_read_only"))
-                            .clicked()
-                        {
-                            self.open_editor();
-                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.scene_read_only(),
+                                    egui::Button::new(self.tr("dock.edit_run")),
+                                )
+                                .on_disabled_hover_text(self.tr("scene.edit_read_only"))
+                                .clicked()
+                            {
+                                self.open_editor();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.scene_read_only(),
+                                    egui::Button::new(self.tr("modifier.retrain")),
+                                )
+                                .on_disabled_hover_text(self.tr("scene.edit_read_only"))
+                                .clicked()
+                            {
+                                self.open_retrain_editor();
+                            }
+                        });
                     }
                     Mode::Train => {
                         let response = ui.add_enabled_ui(!self.shell.busy, |ui| {

@@ -27,7 +27,7 @@ use pensieve_viewport::{
 };
 use std::collections::HashMap;
 use std::sync::{
-    Arc, Mutex, OnceLock,
+    Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicU64, Ordering},
 };
 static SOURCE_SLICES: AtomicU64 = AtomicU64::new(0);
@@ -54,6 +54,7 @@ pub(super) struct SceneParameterKey {
 struct CachedPreview {
     model: Model,
     parameters: Arc<PackedGaussians>,
+    evaluation: Option<Weak<pensieve_scene::EvaluatedScene>>,
     // The parameter tensors are created outside Gpu::create_buffer, so keep
     // their logical GPU and host charges with the cache entry itself.  An
     // in-flight submission retains the Arc until completion even when a
@@ -65,6 +66,7 @@ struct CachedPreview {
 struct CachedSceneParameters {
     cpu: Arc<PackedGaussians>,
     gpu: [CubeTensor; 3],
+    evaluation: Option<Weak<pensieve_scene::EvaluatedScene>>,
     _gpu_allocation: Allocation,
     _cpu_allocation: Allocation,
 }
@@ -90,10 +92,32 @@ pub struct BrushViewer {
     scatter_pipeline: std::sync::Arc<OnceLock<ComputePipeline>>,
     center_pipelines: CenterPipelines,
     preview_cache: Arc<Mutex<PreviewCache>>,
+    resident_parameters: Arc<Mutex<HashMap<pensieve_scene::AssetId, [CubeTensor; 3]>>>,
     asset_release_hook: Option<Arc<AssetReleaseHook>>,
 }
 
 impl BrushViewer {
+    pub(super) fn attach_cache_cleanup(&self, command: &mut CommandBuffer) {
+        let cache = Arc::downgrade(&self.preview_cache);
+        command.on_submitted_work_done(move || {
+            if let Some(cache) = cache.upgrade() {
+                let mut cache = cache.lock().unwrap();
+                cache.entries.retain(|_, entry| {
+                    entry
+                        .evaluation
+                        .as_ref()
+                        .is_none_or(|anchor| anchor.strong_count() != 0)
+                });
+                cache.scene_parameters.retain(|_, world| {
+                    world
+                        .evaluation
+                        .as_ref()
+                        .is_none_or(|anchor| anchor.strong_count() != 0)
+                });
+            }
+        });
+    }
+
     pub fn attach(gpu: &Gpu) -> Result<(Self, Preview), Failure> {
         #[cfg(feature = "internal-training")]
         if gpu.handles().adapter().get_info().backend != Backend::Metal {
@@ -102,11 +126,15 @@ impl BrushViewer {
         let (device, preview) = with_scalar(gpu, |scalar| scalar.render())?;
         let mut viewer = Self::from_device(device);
         let cache = Arc::downgrade(&viewer.preview_cache);
+        let resident_parameters = Arc::downgrade(&viewer.resident_parameters);
         let hook: Arc<AssetReleaseHook> = Arc::new(move |asset| {
             if let Some(cache) = cache.upgrade() {
                 let mut cache = cache.lock().unwrap();
                 cache.entries.retain(|key, _| key.asset != asset);
                 cache.scene_parameters.retain(|key, _| key.asset != asset);
+            }
+            if let Some(resident_parameters) = resident_parameters.upgrade() {
+                resident_parameters.lock().unwrap().remove(&asset);
             }
         });
         gpu.register_asset_release_hook(hook.clone());
@@ -120,8 +148,41 @@ impl BrushViewer {
             scatter_pipeline: Default::default(),
             center_pipelines: Default::default(),
             preview_cache: Default::default(),
+            resident_parameters: Default::default(),
             asset_release_hook: None,
         }
+    }
+
+    pub(super) fn resident_parameters(
+        &self,
+        gpu: &Gpu,
+        asset: pensieve_scene::AssetId,
+    ) -> Result<[CubeTensor; 3], Failure> {
+        if let Some(parameters) = self
+            .resident_parameters
+            .lock()
+            .unwrap()
+            .get(&asset)
+            .cloned()
+        {
+            return Ok(parameters);
+        }
+        let mut parameters = None;
+        let command = gpu.encode_asset(asset, |model: &Model| {
+            parameters = Some(model.params.clone());
+            Ok(gpu
+                .handles()
+                .device()
+                .create_command_encoder(&Default::default())
+                .finish())
+        })?;
+        gpu.handles().queue().submit([command]);
+        let parameters = parameters.ok_or("missing resident parameters")?;
+        self.resident_parameters
+            .lock()
+            .unwrap()
+            .insert(asset, parameters.clone());
+        Ok(parameters)
     }
 
     pub fn assets(&self, gpu: &Gpu) -> AssetStore {
@@ -306,13 +367,16 @@ impl BrushViewer {
                         local: local.matrix().to_cols_array().map(f32::to_bits),
                     };
                     let bytes = model.n as u64 * (11 + 3 * model.k as u64) * 4;
-                    let cached = self
-                        .preview_cache
-                        .lock()
-                        .unwrap()
-                        .entries
-                        .get(&key)
-                        .cloned();
+                    let cached = self.preview_cache.lock().unwrap();
+                    let mut cache = cached;
+                    cache.entries.retain(|_, entry| {
+                        entry
+                            .evaluation
+                            .as_ref()
+                            .is_none_or(|anchor| anchor.strong_count() != 0)
+                    });
+                    let cached = cache.entries.get(&key).cloned();
+                    drop(cache);
                     let cached = if let Some(cached) = cached {
                         cached
                     } else {
@@ -346,6 +410,7 @@ impl BrushViewer {
                         let cached = Arc::new(CachedPreview {
                             model: preview,
                             parameters,
+                            evaluation: request.evaluated().map(Arc::downgrade),
                             _gpu_allocation: gpu_pending.commit(),
                             _cpu_allocation: cpu_pending.commit(),
                         });
@@ -367,7 +432,25 @@ impl BrushViewer {
                         &cached.parameters,
                         &center_pipelines,
                     )?;
-                    command.on_submitted_work_done(move || drop(cached));
+                    let cache = Arc::downgrade(&self.preview_cache);
+                    command.on_submitted_work_done(move || {
+                        drop(cached);
+                        if let Some(cache) = cache.upgrade() {
+                            let mut cache = cache.lock().unwrap();
+                            cache.entries.retain(|_, entry| {
+                                entry
+                                    .evaluation
+                                    .as_ref()
+                                    .is_none_or(|anchor| anchor.strong_count() != 0)
+                            });
+                            cache.scene_parameters.retain(|_, world| {
+                                world
+                                    .evaluation
+                                    .as_ref()
+                                    .is_none_or(|anchor| anchor.strong_count() != 0)
+                            });
+                        }
+                    });
                     (command, scene)
                 } else {
                     model.encode(

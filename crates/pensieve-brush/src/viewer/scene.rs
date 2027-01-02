@@ -24,7 +24,7 @@ struct Prepared<'a> {
 impl Batch<'_> {
     fn pack(&self, i: usize, camera: Camera, ortho: OrthographicProjection) -> Vec<f32> {
         super::project_orthographic(
-            &self.world.cpu,
+            self.world.cpu(),
             &[self.rows[i]],
             camera,
             ortho,
@@ -37,9 +37,33 @@ impl Batch<'_> {
 struct Batch<'a> {
     instance: &'a SceneInstance,
     host: Arc<HostPoints>,
-    world: Arc<CachedSceneParameters>,
+    world: SceneParameters,
     rows: Vec<u32>,
     ranks: Vec<u32>,
+}
+
+enum SceneParameters {
+    Resident {
+        host: Arc<HostPoints>,
+        gpu: Box<[CubeTensor; 3]>,
+    },
+    Cached(Arc<CachedSceneParameters>),
+}
+
+impl SceneParameters {
+    fn cpu(&self) -> &PackedGaussians {
+        match self {
+            Self::Resident { host, .. } => host.points().parameters(),
+            Self::Cached(world) => &world.cpu,
+        }
+    }
+
+    fn gpu(&self) -> &[CubeTensor; 3] {
+        match self {
+            Self::Resident { gpu, .. } => gpu,
+            Self::Cached(world) => &world.gpu,
+        }
+    }
 }
 
 struct Projection {
@@ -60,7 +84,7 @@ impl BrushViewer {
     ) -> Result<CommandBuffer, Failure> {
         let projection = self.scene_projection(gpu, request, None)?;
         *camera = Some(projection.camera);
-        draw_frame(
+        let mut command = draw_frame(
             gpu,
             image,
             None,
@@ -69,7 +93,9 @@ impl BrushViewer {
             &request.guide_lines(projection.camera),
             request.projection() == ProjectionMode::Orthographic,
             Some(&self.center_pipelines),
-        )
+        )?;
+        self.attach_cache_cleanup(&mut command);
+        Ok(command)
     }
 
     /// Use the same immutable scene and camera as the displayed frame.
@@ -129,9 +155,10 @@ impl BrushViewer {
                 }),
                 local: local.matrix().to_cols_array().map(f32::to_bits),
             };
-            let world = self.scene_parameters(gpu, key, evaluated, points, local)?;
+            let world =
+                self.scene_parameters(gpu, key, instance.evaluated.clone(), points, local)?;
             total = total
-                .checked_add(world.cpu.len())
+                .checked_add(world.cpu().len())
                 .ok_or("scene size overflow")?;
             batches.push(Batch {
                 instance,
@@ -154,7 +181,7 @@ impl BrushViewer {
         for batch in &mut batches {
             for (row, t) in batch
                 .world
-                .cpu
+                .cpu()
                 .transforms()
                 .as_chunks::<10>()
                 .0
@@ -206,7 +233,7 @@ impl BrushViewer {
         let mut order = Vec::with_capacity(total);
         for (source, batch) in batches.iter_mut().enumerate() {
             let points = batch.host.points();
-            let transforms = batch.world.cpu.transforms().as_chunks::<10>().0;
+            let transforms = batch.world.cpu().transforms().as_chunks::<10>().0;
             batch.rows.retain(|&row| {
                 camera
                     .clip
@@ -270,21 +297,38 @@ impl BrushViewer {
         &self,
         gpu: &Gpu,
         key: SceneParameterKey,
-        evaluated: Option<&pensieve_scene::EvaluatedScene>,
+        evaluated: Option<Arc<pensieve_scene::EvaluatedScene>>,
         points: &pensieve_scene::AssetPoints,
         local: pensieve_scene::LocalTransform,
-    ) -> Result<Arc<CachedSceneParameters>, Failure> {
-        if let Some(world) = self
-            .preview_cache
-            .lock()
-            .unwrap()
-            .scene_parameters
-            .get(&key)
-            .cloned()
-        {
-            return Ok(world);
+    ) -> Result<SceneParameters, Failure> {
+        let parameter_override = evaluated
+            .as_deref()
+            .is_some_and(pensieve_scene::EvaluatedScene::has_parameter_override);
+        if local == Default::default() && !parameter_override {
+            return Ok(SceneParameters::Resident {
+                host: gpu
+                    .asset_store()
+                    .get(key.asset)
+                    .ok_or("missing scene asset")?,
+                gpu: Box::new(self.resident_parameters(gpu, key.asset)?),
+            });
         }
-        let source = evaluated.map_or_else(|| points.parameters(), |scene| scene.parameters());
+        let mut cache = self.preview_cache.lock().unwrap();
+        if let Some(world) = cache.scene_parameters.get(&key).cloned() {
+            if world
+                .evaluation
+                .as_ref()
+                .is_none_or(|anchor| anchor.strong_count() != 0)
+            {
+                return Ok(SceneParameters::Cached(world));
+            }
+            cache.scene_parameters.remove(&key);
+        }
+        drop(cache);
+        let source = evaluated.as_deref().map_or_else(
+            || points.parameters(),
+            pensieve_scene::EvaluatedScene::parameters,
+        );
         let mut world = source.clone();
         if local != Default::default() {
             local.transform_preview(&mut world)?;
@@ -309,6 +353,7 @@ impl BrushViewer {
         let world = Arc::new(CachedSceneParameters {
             cpu: Arc::new(world),
             gpu: parameters,
+            evaluation: evaluated.as_ref().map(Arc::downgrade),
             _gpu_allocation: gpu_pending.commit(),
             _cpu_allocation: cpu_pending.commit(),
         });
@@ -319,7 +364,7 @@ impl BrushViewer {
                     && candidate.evaluation == key.evaluation)
         });
         cache.scene_parameters.insert(key, world.clone());
-        Ok(world)
+        Ok(SceneParameters::Cached(world))
     }
 
     fn scene_projection(
@@ -468,7 +513,7 @@ impl BrushViewer {
             let batch = &prepared.batches[source];
             let row = batch.rows[index] as usize;
             let world =
-                glam::Vec3::from_slice(&batch.world.cpu.transforms()[row * 10..]).as_dvec3();
+                glam::Vec3::from_slice(&batch.world.cpu().transforms()[row * 10..]).as_dvec3();
             let Ok(center) = ortho.project_point(world) else {
                 continue;
             };
@@ -576,7 +621,7 @@ impl BrushViewer {
         let limit = device.limits().max_compute_workgroups_per_dimension;
         let groups = count.div_ceil(64);
         let y = groups.div_ceil(limit);
-        let overrides = &batch.world.gpu;
+        let overrides = batch.world.gpu();
         let charge = gpu
             .ledger()
             .reserve_kind(pensieve_gpu::AllocationKind::Editing, 40 * u64::from(count))?;
@@ -689,7 +734,7 @@ fn upload_centers(
     for &(identity, source, index) in order {
         let batch = &batches[source];
         let row = batch.rows[index] as usize;
-        let transform = batch.world.cpu.transforms().as_chunks::<10>().0[row];
+        let transform = batch.world.cpu().transforms().as_chunks::<10>().0[row];
         let world = glam::Vec3::from_slice(&transform).as_dvec3();
         let projected = ortho
             .map(|projection| projection.project_unbounded(world))
