@@ -1395,16 +1395,16 @@ entries![
     ("export.units", "单位比例（每米）", "Units per meter"),
     ("export.axis", "世界竖直轴", "World up axis"),
     ("export.scope", "导出范围", "Export scope"),
+    (
+        "export.output_mode",
+        "逻辑删除输出模式",
+        "Logical-delete output mode"
+    ),
     ("export.preserve_mask", "保留可见性掩码", "Preserve mask"),
     (
         "export.compact_deleted",
         "紧凑导出并剥离逻辑删除点",
         "Compact export and strip logically deleted points"
-    ),
-    (
-        "export.conflicting_options",
-        "保留掩码与紧凑剥离不能同时启用",
-        "Preserve mask and compact stripping cannot be enabled together"
     ),
     ("export.scene", "合并完整场景", "Entire scene"),
     ("export.current", "当前资产实例", "Current asset instance"),

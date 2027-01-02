@@ -1052,9 +1052,7 @@ impl Studio {
                             i18n::text("edit.modifier_ev", language).unwrap(),
                             &mut ev,
                             pensieve_scene::modifiers::ColorCorrection::EV_MIN
-                                ..=pensieve_scene::modifiers::ColorCorrection::ev_max_for_temperature(
-                                    color.temperature_proxy(),
-                                ),
+                                ..=pensieve_scene::modifiers::ColorCorrection::EV_MAX,
                             disabled,
                             self.tr("scene.edit_read_only"),
                         );
@@ -1206,8 +1204,7 @@ impl Studio {
                     Modifier::OpacityAdjustment(Default::default()),
                 ),
             ] {
-                let requires_point_selection =
-                    matches!(modifier, Modifier::Hide | Modifier::LogicalDelete);
+                let requires_point_selection = true;
                 let add = ui.add_enabled(
                     !self.scene_read_only()
                         && (!requires_point_selection || point_selection_available)
@@ -1234,9 +1231,25 @@ impl Studio {
                         .max()
                         .and_then(|id| id.checked_add(1))
                         .unwrap_or(1);
+                    let selected = self
+                        .selections
+                        .get(&node)
+                        .map(|selection| selection.selected_ids(node))
+                        .or_else(|| {
+                            self.editor_document
+                                .as_ref()?
+                                .document
+                                .live()
+                                .editor(node.0)
+                                .ok()
+                                .map(|state| state.selected.clone())
+                        })
+                        .unwrap_or_default();
+                    let mut modifier_node = ModifierNode::new(ModifierId(id), modifier);
+                    modifier_node.scope = ModifierScope::ids(selected);
                     pending = Some(ModifierAdjustment::Add {
                         target,
-                        node: ModifierNode::new(ModifierId(id), modifier),
+                        node: modifier_node,
                         merge_key: None,
                     });
                 }
@@ -2061,6 +2074,35 @@ impl Studio {
             return;
         }
         if command == Delete {
+            if self.shell.mode == Mode::Edit {
+                let selected = self
+                    .targets
+                    .active()
+                    .or(self.viewer.preview())
+                    .and_then(|node| {
+                        self.selections
+                            .get(&node)
+                            .map(|selection| selection.selected_ids(node))
+                            .or_else(|| {
+                                self.editor_document
+                                    .as_ref()?
+                                    .document
+                                    .live()
+                                    .editor(node.0)
+                                    .ok()
+                                    .map(|state| state.selected.clone())
+                            })
+                    })
+                    .unwrap_or_default();
+                if selected.is_empty() {
+                    self.notice = Some(self.tr("scene.select_points_before_delete").into());
+                    self.sync_shell();
+                    return;
+                }
+                self.apply_point_modifier_in_edit(Modifier::LogicalDelete);
+                self.sync_shell();
+                return;
+            }
             if self
                 .targets
                 .active()

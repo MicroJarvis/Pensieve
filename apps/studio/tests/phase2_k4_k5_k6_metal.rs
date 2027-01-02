@@ -58,6 +58,25 @@ fn write_model(root: &Path) -> PathBuf {
     path
 }
 
+fn select_all(desktop: &mut app::Desktop) {
+    let node = desktop.native.app.phase2_active_node().unwrap();
+    let version = desktop.native.app.viewer.target(node).unwrap().expected;
+    let ids = desktop
+        .native
+        .app
+        .viewer
+        .resolve(version)
+        .unwrap()
+        .points()
+        .snapshot_at(version)
+        .unwrap()
+        .ids
+        .into_iter()
+        .collect();
+    desktop.native.app.phase2_restore_selection(ids);
+    desktop.draw(vec![]);
+}
+
 #[test]
 fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
     let points = std::sync::Arc::new(AssetPoints::fresh(AssetId(253), model()).unwrap());
@@ -100,16 +119,24 @@ fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
         .with_ev_temperature(2., -0.5)
         .unwrap();
     assert!(proxy.gain.iter().all(|gain| (0.0..=8.0).contains(gain)));
+    for ev in [2.5, 3.0] {
+        for temperature in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+            let corrected = ColorCorrection::default()
+                .with_ev_temperature(ev, temperature)
+                .unwrap();
+            assert!(corrected.validate().is_ok());
+            assert!(corrected.gain.iter().all(|gain| (0.0..=8.0).contains(gain)));
+        }
+    }
     assert!(
         ColorCorrection::default()
             .with_ev_temperature(ColorCorrection::ev_max_for_temperature(0.5), 0.5)
             .is_ok()
     );
-    assert!(
-        ColorCorrection::default()
-            .with_ev_temperature(ColorCorrection::ev_max_for_temperature(0.5) + 0.1, 0.5)
-            .is_err()
-    );
+    let clamped = ColorCorrection::default()
+        .with_ev_temperature(ColorCorrection::ev_max_for_temperature(0.5) + 0.1, 0.5)
+        .unwrap();
+    assert!(clamped.validate().is_ok());
     assert_eq!(
         ColorCorrection::default()
             .with_ev_temperature(ColorCorrection::EV_MIN, 0.2)
@@ -247,6 +274,7 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             .find(|(label, _)| label == "Color correction")
             .map(|(_, position)| *position)
             .unwrap();
+        select_all(desktop);
         desktop.click(color_add);
         for _ in 0..3 {
             desktop.draw(vec![]);
@@ -276,9 +304,11 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
         for key in [
             "edit.modifier_ev",
             "edit.modifier_temperature",
+            "edit.modifier_bias",
             "edit.modifier_contrast",
             "edit.modifier_saturation",
             "edit.modifier_opacity_scale",
+            "edit.modifier_offset",
         ] {
             assert!(
                 i18n::text(key, Language::En).is_some(),
@@ -295,6 +325,7 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
         }
         desktop.label("Preserve mask");
         desktop.label("Compact export and strip logically deleted points");
+        desktop.label("Logical-delete output mode");
         desktop.press(Key::Escape, false);
         desktop.draw(vec![Event::PointerMoved(eframe::egui::pos2(1250., 500.))]);
         assert!(!desktop.has("Task failed"));

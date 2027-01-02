@@ -43,6 +43,27 @@ pub struct Sources {
     pub scene: Stats,
     pub current: Stats,
     pub selected: Stats,
+    pub modes: Option<ModeSources>,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ModeSources {
+    pub scene: ModeStats,
+    pub current: ModeStats,
+    pub selected: ModeStats,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ModeStats {
+    pub preserve: Stats,
+    pub compact: Stats,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputMode {
+    PreserveMask,
+    #[default]
+    CompactLogicalDeleted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +73,7 @@ pub struct Draft {
     pub units: String,
     pub axis: String,
     pub path: String,
-    pub preserve_mask: bool,
-    pub compact_logically_deleted: bool,
+    pub output_mode: OutputMode,
 }
 impl Default for Draft {
     fn default() -> Self {
@@ -63,8 +83,7 @@ impl Default for Draft {
             units: "1".into(),
             axis: "+Y".into(),
             path: String::new(),
-            preserve_mask: false,
-            compact_logically_deleted: true,
+            output_mode: OutputMode::default(),
         }
     }
 }
@@ -77,6 +96,17 @@ pub struct Preflight {
 
 impl Draft {
     pub fn output(&self, sources: Sources) -> Stats {
+        if let Some(modes) = sources.modes {
+            let stats = match self.scope {
+                Scope::Scene => modes.scene,
+                Scope::Current => modes.current,
+                Scope::Selected => modes.selected,
+            };
+            return match self.output_mode {
+                OutputMode::PreserveMask => stats.preserve,
+                OutputMode::CompactLogicalDeleted => stats.compact,
+            };
+        }
         match self.scope {
             Scope::Scene => sources.scene,
             Scope::Current => sources.current,
@@ -261,17 +291,17 @@ pub fn wizard(
                     right.weak(tr("export.no_selection"));
                 }
                 right.separator();
-                let preserve = right.checkbox(&mut draft.preserve_mask, tr("export.preserve_mask"));
-                if preserve.clicked() {
-                    draft.compact_logically_deleted = false;
-                }
-                let compact = right.checkbox(
-                    &mut draft.compact_logically_deleted,
+                right.label(tr("export.output_mode"));
+                right.radio_value(
+                    &mut draft.output_mode,
+                    OutputMode::PreserveMask,
+                    tr("export.preserve_mask"),
+                );
+                right.radio_value(
+                    &mut draft.output_mode,
+                    OutputMode::CompactLogicalDeleted,
                     tr("export.compact_deleted"),
                 );
-                if compact.clicked() {
-                    draft.preserve_mask = false;
-                }
                 right.label(tr("export.path"));
                 right.add(
                     TextEdit::singleline(&mut draft.path)

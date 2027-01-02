@@ -43,6 +43,7 @@ impl Studio {
 
     pub(super) fn export_scope(&self) -> ScopeInfo {
         let mut info = ScopeInfo::default();
+        let mut modes = pensieve_ui::export::ModeSources::default();
         let mut selected_group = None;
         let current = self.targets.active();
         // Depth-first rows count each instance once, including two instances
@@ -58,9 +59,6 @@ impl Studio {
             let NodeKind::Instance(asset) = row.node.kind else {
                 continue;
             };
-            if !row.effective {
-                continue;
-            }
             let Some(record) = self.viewer.versions().get(&asset) else {
                 continue;
             };
@@ -68,14 +66,17 @@ impl Studio {
                 continue;
             };
             let params = host.points().parameters();
-            let points = self
+            let (points, preserve_points) = self
                 .evaluated_instances
                 .get(&row.id)
                 .filter(|scene| scene.source_version() == record.version)
-                .map_or(params.len(), |scene| {
-                    (0..scene.ids().len())
-                        .filter(|&index| scene.is_visible(index))
-                        .count()
+                .map_or((params.len(), params.len()), |scene| {
+                    let compact = (0..scene.ids().len())
+                        .filter(|&index| {
+                            scene.is_visible(index) && !scene.is_logically_deleted(index)
+                        })
+                        .count();
+                    (compact, scene.ids().len())
                 });
             let instance = InstanceRef {
                 node: row.id,
@@ -88,16 +89,43 @@ impl Studio {
                 stats.sh_count = stats.sh_count.max(instance.sh_count);
             };
             include(&mut info.sources.scene);
+            modes.scene.compact.points = modes.scene.compact.points.saturating_add(points);
+            modes.scene.compact.sh_count = modes.scene.compact.sh_count.max(instance.sh_count);
+            modes.scene.preserve.points =
+                modes.scene.preserve.points.saturating_add(preserve_points);
+            modes.scene.preserve.sh_count = modes.scene.preserve.sh_count.max(instance.sh_count);
             info.scene.push(instance);
             if current == Some(row.id) {
                 include(&mut info.sources.current);
+                modes.current.compact.points = modes.current.compact.points.saturating_add(points);
+                modes.current.compact.sh_count =
+                    modes.current.compact.sh_count.max(instance.sh_count);
+                modes.current.preserve.points = modes
+                    .current
+                    .preserve
+                    .points
+                    .saturating_add(preserve_points);
+                modes.current.preserve.sh_count =
+                    modes.current.preserve.sh_count.max(instance.sh_count);
                 info.current.push(instance);
             }
             if selected || selected_group.is_some() {
                 include(&mut info.sources.selected);
+                modes.selected.compact.points =
+                    modes.selected.compact.points.saturating_add(points);
+                modes.selected.compact.sh_count =
+                    modes.selected.compact.sh_count.max(instance.sh_count);
+                modes.selected.preserve.points = modes
+                    .selected
+                    .preserve
+                    .points
+                    .saturating_add(preserve_points);
+                modes.selected.preserve.sh_count =
+                    modes.selected.preserve.sh_count.max(instance.sh_count);
                 info.selected.push(instance);
             }
         }
+        info.sources.modes = Some(modes);
         info
     }
 
@@ -129,13 +157,47 @@ impl Studio {
                 return;
             }
         };
-        let source_result = match self
-            .evaluated_instances
-            .values()
-            .find(|scene| scene.source_version() == version)
-        {
-            Some(scene) => Source::evaluated_with_options(&host, version, scene, false, true),
-            None => Source::published(&host, version),
+        let node = self
+            .viewer
+            .rows()
+            .into_iter()
+            .find(|row| {
+                matches!(row.node.kind, NodeKind::Instance(asset) if self
+                    .viewer
+                    .versions()
+                    .get(&asset)
+                    .is_some_and(|record| record.version == version))
+            })
+            .map(|row| row.id);
+        if let Some(node) = node {
+            if self.refresh_evaluated_instances([node]).is_err() {
+                self.notice = Some(self.tr("export.unavailable").into());
+                return;
+            }
+        }
+        let source_result = if node.is_some() {
+            match node.and_then(|node| {
+                self.evaluated_instances
+                    .get(&node)
+                    .filter(|scene| scene.source_version() == version)
+            }) {
+                Some(scene) => Source::evaluated_with_options(
+                    &host,
+                    version,
+                    scene,
+                    matches!(
+                        draft.output_mode,
+                        pensieve_ui::export::OutputMode::PreserveMask
+                    ),
+                    matches!(
+                        draft.output_mode,
+                        pensieve_ui::export::OutputMode::CompactLogicalDeleted
+                    ),
+                ),
+                None => Err(Failure::TargetChanged),
+            }
+        } else {
+            Source::published(&host, version)
         };
         let source = match source_result {
             Ok(source) => source,
@@ -200,8 +262,14 @@ impl Studio {
                 &host,
                 instance.version,
                 scene,
-                draft.preserve_mask,
-                draft.compact_logically_deleted,
+                matches!(
+                    draft.output_mode,
+                    pensieve_ui::export::OutputMode::PreserveMask
+                ),
+                matches!(
+                    draft.output_mode,
+                    pensieve_ui::export::OutputMode::CompactLogicalDeleted
+                ),
             )?;
             frozen.push(source.instance(world, state.tint, state.opacity));
         }

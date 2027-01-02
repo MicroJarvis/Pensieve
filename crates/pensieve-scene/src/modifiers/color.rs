@@ -129,21 +129,30 @@ impl ColorCorrection {
             .clamp(Self::EV_MIN, Self::EV_MAX)
     }
 
+    /// Maximum symmetric temperature that can accompany an exposure while
+    /// keeping every channel gain inside the serialized [0, 8] domain.
+    pub fn temperature_max_for_ev(ev: f32) -> f32 {
+        if !ev.is_finite() || ev <= Self::EV_MIN {
+            return 1.0;
+        }
+        ((8.0_f32 / 2_f32.powf(ev.clamp(Self::EV_MIN, Self::EV_MAX))) - 1.0).clamp(0.0, 1.0)
+    }
+
     /// Update the UI proxies while retaining the legacy bias field and the
     /// existing saturation and contrast values.
     pub fn with_ev_temperature(mut self, ev: f32, temperature: f32) -> Result<Self, ModifierError> {
         if !ev.is_finite() || !temperature.is_finite() {
             return Err(ModifierError::InvalidColorCorrection);
         }
-        let temperature = temperature.clamp(-1.0, 1.0);
-        let max_ev = Self::ev_max_for_temperature(temperature);
-        if ev > max_ev + 1.0e-5 {
-            return Err(ModifierError::InvalidColorCorrection);
-        }
+        let ev = ev.clamp(Self::EV_MIN, Self::EV_MAX);
+        let temperature = temperature.clamp(
+            -Self::temperature_max_for_ev(ev),
+            Self::temperature_max_for_ev(ev),
+        );
         let base = if ev <= Self::EV_MIN {
             0.0
         } else {
-            2_f32.powf(ev).min(8.0 / (1.0 + temperature.abs()))
+            2_f32.powf(ev)
         };
         self.gain = [base * (1. + temperature), base, base * (1. - temperature)];
         self.validate()?;
@@ -224,10 +233,9 @@ mod tests {
                 .with_ev_temperature(ColorCorrection::ev_max_for_temperature(0.5), 0.5)
                 .is_ok()
         );
-        assert!(
-            original
-                .with_ev_temperature(ColorCorrection::ev_max_for_temperature(0.5) + 0.01, 0.5)
-                .is_err()
-        );
+        let clamped = original
+            .with_ev_temperature(ColorCorrection::ev_max_for_temperature(0.5) + 0.01, 0.5)
+            .unwrap();
+        assert!(clamped.validate().is_ok());
     }
 }
