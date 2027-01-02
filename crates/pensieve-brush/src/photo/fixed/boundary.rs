@@ -1618,4 +1618,216 @@ mod tests {
             (0, 0, 0, 0)
         );
     }
+
+    #[test]
+    fn photo_boundary_adaptive_refine_resume_bit_exact() {
+        if std::env::var_os("PENSIEVE_BOUNDARY_ADAPTIVE_REFINE_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::photo_boundary_adaptive_refine_resume_bit_exact"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                    "--nocapture",
+                ])
+                .env("PENSIEVE_BOUNDARY_ADAPTIVE_REFINE_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let source = block_on(GpuSource::request(wgpu::Backends::METAL)).unwrap();
+        let gpu = Gpu::register(block_on(source.open()).unwrap()).unwrap();
+        let (brush, preview) = BrushViewer::attach(&gpu).unwrap();
+        drop(preview);
+
+        let (_dir, base_model, views, binding) =
+            pensieve_application::pipeline::metal_photo_fixture(16).unwrap();
+        let sh_count = 16usize;
+        let init_n = base_model.len();
+        let mut sh = vec![0.0_f32; init_n * sh_count * 3];
+        for i in 0..init_n {
+            let src = &base_model.sh()[i * base_model.sh_count() * 3..][..3];
+            sh[i * sh_count * 3..][..3].copy_from_slice(src);
+        }
+        let model = PackedGaussians::from_parts(
+            init_n,
+            sh_count,
+            base_model.transforms().to_vec(),
+            sh,
+            base_model.opacity_logits().to_vec(),
+        )
+        .unwrap();
+
+        let initial = pensieve_application::TrainingConfig::default().rates;
+        let steps = 8_u32;
+        let schedule = pensieve_engine::retrain::Schedule::with_position_decay(
+            pensieve_engine::LearningRates {
+                color_rest: initial.color_dc / 10.0,
+                ..initial
+            },
+            steps,
+            0.05,
+        );
+        let refine_cfg = crate::DensificationConfig {
+            enabled: true,
+            refine_start: 4,
+            refine_every: 4,
+            refine_stop: 8,
+            growth_grad_threshold: 1e-6,
+            split_scale_fraction: 0.01,
+            growth_select_fraction: 0.5,
+            min_growth_opacity: 0.05,
+            max_growth_fraction: 0.5,
+            evidence_vis_prior: 4.0,
+            prune_opacity_threshold: 0.005,
+            max_world_scale_multiplier: 10.0,
+            max_screen_radius: 0.5,
+            max_splats: 32,
+            min_splats: 1,
+            adam_prune_fraction: 0.0,
+            opacity_reset_every: 0,
+            opacity_reset_stop: 0,
+            opacity_reset_value: 0.05,
+            ssim_weight: crate::DEFAULT_SSIM_WEIGHT,
+        };
+
+        // Continuous 8-step run with evidence-guided selective split at steps 4 and 8.
+        let mut continuous = brush
+            .photo_trainer(binding.run, model.clone().into())
+            .unwrap()
+            .with_densification(refine_cfg)
+            .unwrap()
+            .with_sh_degree_interval(2)
+            .with_visible_only_adam(true);
+        let mut cont_gate = continuous
+            .adaptive_step_boundary(&gpu, binding.clone(), &views, schedule)
+            .unwrap();
+        let mut cont_reports = Vec::with_capacity(steps as usize);
+        let mut cut4_snap = None;
+        let mut cut4_report = None;
+        for step in 1..=steps {
+            cont_gate.begin_step().unwrap();
+            let report = cont_gate.finish_step().unwrap();
+            cont_gate.flush().unwrap();
+            if step == 4 {
+                cut4_snap = Some(cont_gate.capture().unwrap());
+                cut4_report = Some(report);
+            }
+            cont_reports.push(report);
+        }
+        let cont_final = cont_gate.capture().unwrap();
+        let cont_refines = cont_gate.preview_trainer().unwrap().refine_count();
+        assert_eq!(cont_refines, 2, "expected refines at step 4 and step 8");
+        assert!(
+            cont_final.model.len() > init_n,
+            "expected selective split/clone growth across steps 4 and 8"
+        );
+        drop(cont_gate);
+        drop(continuous);
+
+        // N+M resume right at the step-4 refine boundary (where densify_stats reset)
+        // and continue across the step-8 refine boundary: must match bit-for-bit.
+        let cut4_snap = cut4_snap.unwrap();
+        let cut4_report = cut4_report.unwrap();
+        let mut resumed = brush
+            .photo_trainer(binding.run, cut4_snap.model.clone().into())
+            .unwrap()
+            .with_densification(refine_cfg)
+            .unwrap()
+            .with_sh_degree_interval(2)
+            .with_visible_only_adam(true);
+        let mut res_gate = resumed
+            .adaptive_step_boundary(&gpu, binding, &views, schedule)
+            .unwrap();
+        res_gate
+            .restore(cut4_snap, cut4_report, None, None)
+            .unwrap();
+        assert_eq!(
+            res_gate.preview_trainer().unwrap().densification_config(),
+            refine_cfg
+        );
+        for step in 5..=steps {
+            res_gate.begin_step().unwrap();
+            let report = res_gate.finish_step().unwrap();
+            res_gate.flush().unwrap();
+            assert_eq!(
+                report.loss.to_bits(),
+                cont_reports[step as usize - 1].loss.to_bits(),
+                "loss drift across refine boundary at step={step}"
+            );
+        }
+        let res_final = res_gate.capture().unwrap();
+        assert_eq!(res_final.model.len(), cont_final.model.len());
+        assert_eq!(
+            res_final
+                .model
+                .transforms()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            cont_final
+                .model
+                .transforms()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            res_final
+                .model
+                .sh()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            cont_final
+                .model
+                .sh()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            res_final
+                .model
+                .opacity_logits()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            cont_final
+                .model
+                .opacity_logits()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        for (pa, pb) in res_final
+            .adam
+            .first
+            .iter()
+            .chain(&res_final.adam.second)
+            .zip(cont_final.adam.first.iter().chain(&cont_final.adam.second))
+        {
+            assert_eq!(pa.shape, pb.shape);
+            assert_eq!(
+                pa.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                pb.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+        }
+        drop(res_gate);
+        drop(resumed);
+
+        drop(brush);
+        gpu.handles().wait(None).unwrap();
+        let host = gpu.asset_store().cpu_ledger().snapshot();
+        let dev = gpu.ledger().snapshot();
+        assert_eq!(
+            (host.active, host.reserved, dev.active, dev.reserved),
+            (0, 0, 0, 0)
+        );
+    }
 }

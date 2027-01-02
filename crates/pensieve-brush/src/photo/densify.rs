@@ -30,6 +30,10 @@ const MEDIUM_RUN_OPACITY_RESET_EVERY: u32 = 1_000;
 const MEDIUM_RUN_OPACITY_RESET_VALUE: f32 = 0.05;
 const DEFAULT_ADAM_PRUNE_FRACTION: f32 = 0.06;
 const MAX_ADAM_PRUNE_FRACTION: f32 = 0.5;
+const DEFAULT_MIN_GROWTH_OPACITY: f32 = 0.05;
+const DEFAULT_MAX_GROWTH_FRACTION: f32 = 0.20;
+const DEFAULT_EVIDENCE_VIS_PRIOR: f32 = 4.0;
+const EVIDENCE_OPACITY_EXPONENT: f32 = 0.35;
 const ADAM_SATURATION_FLOOR: f32 = 0.05;
 const ADAM_SCORE_BASE_WEIGHT: f32 = 0.25;
 const ADAM_REF_EPS: f32 = 1e-12;
@@ -55,6 +59,15 @@ pub struct DensificationConfig {
     pub split_scale_fraction: f32,
     /// Fraction of eligible high-gradient splats selected per refine step.
     pub growth_select_fraction: f32,
+    /// Minimum opacity `sigmoid(raw_opacity)` required for a surviving splat
+    /// to be eligible for clone/split (`0.0` disables opacity gating).
+    pub min_growth_opacity: f32,
+    /// Smooth per-refine-step upper bound on added splats as a fraction of
+    /// surviving splats (`0.0` disables the relative step budget cap).
+    pub max_growth_fraction: f32,
+    /// Multi-view observation prior `v0` in the evidence confidence weight
+    /// `sqrt(vis / (vis + v0))` (`0.0` treats any positive visibility equally).
+    pub evidence_vis_prior: f32,
     /// Minimum opacity `sigmoid(raw_opacity)` below which splats are pruned.
     pub prune_opacity_threshold: f32,
     /// Maximum world-space scale as a multiple of scene extent before pruning.
@@ -90,6 +103,9 @@ impl Default for DensificationConfig {
             growth_grad_threshold: 0.002,
             split_scale_fraction: 0.01,
             growth_select_fraction: 0.35,
+            min_growth_opacity: DEFAULT_MIN_GROWTH_OPACITY,
+            max_growth_fraction: DEFAULT_MAX_GROWTH_FRACTION,
+            evidence_vis_prior: DEFAULT_EVIDENCE_VIS_PRIOR,
             prune_opacity_threshold: 0.005,
             max_world_scale_multiplier: 10.0,
             max_screen_radius: 0.5,
@@ -189,6 +205,16 @@ impl DensificationConfig {
             || !(0.0..=1.0).contains(&self.growth_select_fraction)
         {
             return Err("growth_select_fraction must be finite in [0, 1]".into());
+        }
+        if !self.min_growth_opacity.is_finite() || !(0.0..1.0).contains(&self.min_growth_opacity) {
+            return Err("min_growth_opacity must be finite in [0, 1)".into());
+        }
+        if !self.max_growth_fraction.is_finite() || !(0.0..=1.0).contains(&self.max_growth_fraction)
+        {
+            return Err("max_growth_fraction must be finite in [0, 1]".into());
+        }
+        if !self.evidence_vis_prior.is_finite() || self.evidence_vis_prior < 0.0 {
+            return Err("evidence_vis_prior must be finite and non-negative".into());
         }
         if !self.prune_opacity_threshold.is_finite()
             || !(0.0..1.0).contains(&self.prune_opacity_threshold)
@@ -605,13 +631,173 @@ pub(super) fn quaternion_vec_multiply(quaternions: Tensor<2>, vectors: Tensor<2>
     Tensor::cat(vec![x, y, z], 1)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct GrowthCandidate {
-    kept_pos: usize,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GrowthCandidate {
+    pub(crate) kept_pos: usize,
+    pub(crate) orig_idx: usize,
+    pub(crate) avg_grad: f32,
+    pub(crate) evidence_score: f32,
+    pub(crate) is_split: bool,
+    pub(crate) oversized_screen: bool,
+    pub(crate) screen_radius: f32,
+}
+
+/// InstantGS-inspired multi-view and opacity-weighted densification evidence
+/// score for a surviving Gaussian:
+///
+/// `evidence = avg_grad * sqrt(vis / (vis + vis_prior)) * alpha^0.35`
+///
+/// Strictly monotonic in average view-space gradient magnitude, multi-view
+/// observation count `vis`, and effective opacity `alpha`. Suppresses single-
+/// view ghost spikes and translucent floaters so top-K densification budgets
+/// concentrate on solid, multi-view under-reconstructed geometry while still
+/// allowing moderate-opacity sparse-SfM boundaries to refine cleanly.
+pub(crate) fn densify_evidence_score(
     avg_grad: f32,
-    is_split: bool,
-    oversized_screen: bool,
+    vis_count: f32,
+    opacity: f32,
+    vis_prior: f32,
+) -> Option<f32> {
+    if !avg_grad.is_finite()
+        || avg_grad < 0.0
+        || !vis_count.is_finite()
+        || vis_count <= 0.0
+        || !opacity.is_finite()
+        || opacity <= 0.0
+        || !vis_prior.is_finite()
+        || vis_prior < 0.0
+    {
+        return None;
+    }
+    let alpha = opacity.clamp(0.0, 1.0);
+    let vis_conf = if vis_prior > 0.0 {
+        (vis_count / (vis_count + vis_prior)).sqrt()
+    } else {
+        1.0
+    };
+    let score = avg_grad * vis_conf * alpha.powf(EVIDENCE_OPACITY_EXPONENT);
+    score.is_finite().then_some(score)
+}
+
+/// Gather, opacity-gate, score, and deterministically rank densification
+/// candidates, returning `(ranked_candidates, growth_target)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_growth_candidates(
+    survivors: &[usize],
+    grad_sum: &[f32],
+    vis_count: &[f32],
+    max_radius: &[f32],
+    raw_opacities: &[f32],
+    transforms_host: &[f32],
+    split_scale_threshold: f32,
+    config: DensificationConfig,
+    headroom: usize,
+) -> (Vec<GrowthCandidate>, usize) {
+    let mut candidates = Vec::new();
+    for (kept_pos, &orig) in survivors.iter().enumerate() {
+        let vis = vis_count[orig];
+        if !vis.is_finite() || vis <= 0.0 {
+            continue;
+        }
+        let opacity = sigmoid_scalar(raw_opacities[orig]);
+        if !opacity.is_finite() || opacity < config.min_growth_opacity {
+            continue;
+        }
+        let avg_grad = grad_sum[orig] / vis;
+        let Some(evidence_score) =
+            densify_evidence_score(avg_grad, vis, opacity, config.evidence_vis_prior)
+        else {
+            continue;
+        };
+        let screen_rad = if max_radius[orig].is_finite() {
+            max_radius[orig]
+        } else {
+            0.0
+        };
+        let oversized_screen =
+            config.max_screen_radius > 0.0 && screen_rad > config.max_screen_radius;
+        if avg_grad < config.growth_grad_threshold && !oversized_screen {
+            continue;
+        }
+        let row = &transforms_host[orig * 10..(orig + 1) * 10];
+        let max_scale = row[7].max(row[8]).max(row[9]).min(MAX_SAFE_LOG_SCALE).exp();
+        let is_split = oversized_screen || max_scale > split_scale_threshold;
+        candidates.push(GrowthCandidate {
+            kept_pos,
+            orig_idx: orig,
+            avg_grad,
+            evidence_score,
+            is_split,
+            oversized_screen,
+            screen_radius: screen_rad,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        b.oversized_screen
+            .cmp(&a.oversized_screen)
+            .then_with(|| b.evidence_score.total_cmp(&a.evidence_score))
+            .then_with(|| b.avg_grad.total_cmp(&a.avg_grad))
+            .then_with(|| a.kept_pos.cmp(&b.kept_pos))
+    });
+
+    let select_limit = if candidates.is_empty() || config.growth_select_fraction <= 0.0 {
+        0
+    } else {
+        ((candidates.len() as f32) * config.growth_select_fraction)
+            .ceil()
+            .max(1.0) as usize
+    };
+    let step_budget = if config.max_growth_fraction > 0.0 {
+        ((survivors.len() as f32) * config.max_growth_fraction)
+            .ceil()
+            .max(1.0) as usize
+    } else {
+        usize::MAX
+    };
+    let growth_target = candidates
+        .len()
+        .min(select_limit)
+        .min(step_budget)
+        .min(headroom);
+    (candidates, growth_target)
+}
+
+/// Compute per-axis scale shrinkage `k` and local offset factor along the
+/// single principal (largest-scale) axis for covariance-preserving 1->2
+/// Gaussian splitting.
+///
+/// Offsetting strictly along the single principal axis `p` with
+/// `offset_p = sqrt(1 - k_p^2)` and leaving orthogonal axes at `k_j = 1, offset_j = 0`
+/// satisfies exact 1st- and 2nd-moment mixture conservation
+/// (`Sigma_parent = Sigma_child + d d^T`) with zero off-diagonal distortion
+/// and avoids 3-axis diagonal tearing.
+pub(crate) fn principal_axis_split_factors(
+    log_scales: [f32; 3],
     screen_radius: f32,
+    max_screen_radius: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let mut principal = 0usize;
+    if log_scales[1] > log_scales[principal] {
+        principal = 1;
+    }
+    if log_scales[2] > log_scales[principal] {
+        principal = 2;
+    }
+    let k_base = if max_screen_radius > 0.0
+        && screen_radius.is_finite()
+        && screen_radius > max_screen_radius
+    {
+        (max_screen_radius / screen_radius).clamp(0.1, FRAC_1_SQRT_2)
+    } else {
+        FRAC_1_SQRT_2
+    };
+    let offset_p = (1.0 - k_base * k_base).max(0.0).sqrt();
+    let mut k = [1.0_f32; 3];
+    let mut offset = [0.0_f32; 3];
+    k[principal] = k_base;
+    offset[principal] = offset_p;
+    (k, offset)
 }
 
 /// Compute maximum splat count that can safely fit in the remaining GPU budget
@@ -839,58 +1025,24 @@ pub(super) fn refine_photo_model(ctx: RefineContext<'_>) -> Result<Option<Refine
     let kept_n = survivors.len();
     let pruned_count = n - kept_n;
 
-    // 2. Classify surviving splats for clone vs split.
-    let mut candidates = Vec::new();
-    if !sanitize_single_fallback {
-        for (kept_pos, &orig) in survivors.iter().enumerate() {
-            let vis = vis_count[orig];
-            if !vis.is_finite() || vis <= 0.0 {
-                continue;
-            }
-            let avg_grad = grad_sum[orig] / vis;
-            if !avg_grad.is_finite() {
-                continue;
-            }
-            let screen_rad = if max_radius[orig].is_finite() {
-                max_radius[orig]
-            } else {
-                0.0
-            };
-            let oversized_screen =
-                ctx.config.max_screen_radius > 0.0 && screen_rad > ctx.config.max_screen_radius;
-            if avg_grad < ctx.config.growth_grad_threshold && !oversized_screen {
-                continue;
-            }
-            let row = &transforms_host[orig * 10..(orig + 1) * 10];
-            let max_scale = row[7].max(row[8]).max(row[9]).min(MAX_SAFE_LOG_SCALE).exp();
-            let is_split = oversized_screen || max_scale > split_scale_threshold;
-            candidates.push(GrowthCandidate {
-                kept_pos,
-                avg_grad,
-                is_split,
-                oversized_screen,
-                screen_radius: screen_rad,
-            });
-        }
-    }
-
-    candidates.sort_by(|a, b| {
-        b.oversized_screen
-            .cmp(&a.oversized_screen)
-            .then_with(|| b.avg_grad.total_cmp(&a.avg_grad))
-            .then_with(|| a.kept_pos.cmp(&b.kept_pos))
-    });
-
+    // 2. Evidence-guided selective classification, ranking, and step-budget gating.
     let max_allowed = max_splats_for_vram_budget(n, degree, ctx.config.max_splats as usize);
     let headroom = max_allowed.saturating_sub(kept_n);
-    let select_limit = if candidates.is_empty() || ctx.config.growth_select_fraction <= 0.0 {
-        0
+    let (candidates, mut growth_target) = if sanitize_single_fallback {
+        (Vec::new(), 0)
     } else {
-        ((candidates.len() as f32) * ctx.config.growth_select_fraction)
-            .ceil()
-            .max(1.0) as usize
+        select_growth_candidates(
+            &survivors,
+            &grad_sum,
+            &vis_count,
+            &max_radius,
+            &raw_opacities,
+            &transforms_host,
+            split_scale_threshold,
+            ctx.config,
+            headroom,
+        )
     };
-    let mut growth_target = candidates.len().min(select_limit).min(headroom);
 
     // Reserve new GPU ledger allocations before creating replacement tensors.
     // If VRAM pressure prevents growth, fall back gracefully to prune-only.
@@ -939,11 +1091,19 @@ pub(super) fn refine_photo_model(ctx: RefineContext<'_>) -> Result<Option<Refine
     let selected = &candidates[..growth_target];
     let mut clone_positions: Vec<i32> = Vec::new();
     let mut split_positions: Vec<i32> = Vec::new();
-    let mut split_screen_radii: Vec<f32> = Vec::new();
+    let mut split_k_flat: Vec<f32> = Vec::new();
+    let mut split_offset_flat: Vec<f32> = Vec::new();
     for c in selected {
         if c.is_split {
             split_positions.push(c.kept_pos as i32);
-            split_screen_radii.push(c.screen_radius);
+            let row = &transforms_host[c.orig_idx * 10..(c.orig_idx + 1) * 10];
+            let (k_axes, off_axes) = principal_axis_split_factors(
+                [row[7], row[8], row[9]],
+                c.screen_radius,
+                ctx.config.max_screen_radius,
+            );
+            split_k_flat.extend_from_slice(&k_axes);
+            split_offset_flat.extend_from_slice(&off_axes);
         } else {
             clone_positions.push(c.kept_pos as i32);
         }
@@ -1020,30 +1180,16 @@ pub(super) fn refine_photo_model(ctx: RefineContext<'_>) -> Result<Option<Refine
 
         let cur_opac = sigmoid(cur_raw_opac);
         let inv_opac: Tensor<1> = 1.0 - cur_opac;
-        let new_opac: Tensor<1> = 1.0 - inv_opac.powf_scalar(FRAC_1_SQRT_2);
+        let new_opac: Tensor<1> = 1.0 - inv_opac.clamp_min(0.0).powf_scalar(FRAC_1_SQRT_2);
         let new_raw_opac =
             inv_sigmoid_tensor(new_opac.clamp(MIN_OPACITY_CLAMP, 1.0 - MIN_OPACITY_CLAMP));
 
-        let cur_scales_sq = cur_scales.clone().powi_scalar(2);
-        let max_scale_sq = cur_scales_sq.clone().max_dim(1).clamp_min(1e-30);
-        let ratio = cur_scales_sq / max_scale_sq;
-        let k_per_axis = if ctx.config.max_screen_radius > 0.0 {
-            let screen = Tensor::<1>::from_data(
-                TensorData::new(split_screen_radii, [n_split]),
-                &inner_device,
-            )
-            .unsqueeze_dim::<2>(1)
-            .clamp_min(1e-6);
-            let k_max = screen
-                .recip()
-                .mul_scalar(ctx.config.max_screen_radius)
-                .clamp_max(FRAC_1_SQRT_2);
-            -(ratio * (-k_max + 1.0)) + 1.0
-        } else {
-            -(ratio * (1.0_f32 - FRAC_1_SQRT_2)) + 1.0
-        };
-        let k_safe = k_per_axis.clamp(0.1, 1.0);
-        let offset_factor = (-k_safe.clone().powi_scalar(2) + 1.0).clamp_min(0.0).sqrt();
+        let k_safe =
+            Tensor::<2>::from_data(TensorData::new(split_k_flat, [n_split, 3]), &inner_device);
+        let offset_factor = Tensor::<2>::from_data(
+            TensorData::new(split_offset_flat, [n_split, 3]),
+            &inner_device,
+        );
         let offset_local = offset_factor * cur_scales;
         let offset_world = quaternion_vec_multiply(cur_rots.clone(), offset_local);
         let new_log_scales = cur_log_scales + k_safe.log();
@@ -1051,7 +1197,7 @@ pub(super) fn refine_photo_model(ctx: RefineContext<'_>) -> Result<Option<Refine
         let parent_t = Tensor::cat(
             vec![
                 cur_means.clone() - offset_world.clone(),
-                cur_rots_raw,
+                cur_rots.clone(),
                 new_log_scales.clone(),
             ],
             1,

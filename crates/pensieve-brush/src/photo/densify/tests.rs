@@ -84,6 +84,38 @@ fn densification_config_validation_and_schedules() {
             adam_prune_fraction: f32::NAN,
             ..default_cfg
         },
+        DensificationConfig {
+            min_growth_opacity: -0.01,
+            ..default_cfg
+        },
+        DensificationConfig {
+            min_growth_opacity: 1.0,
+            ..default_cfg
+        },
+        DensificationConfig {
+            min_growth_opacity: f32::NAN,
+            ..default_cfg
+        },
+        DensificationConfig {
+            max_growth_fraction: -0.01,
+            ..default_cfg
+        },
+        DensificationConfig {
+            max_growth_fraction: 1.1,
+            ..default_cfg
+        },
+        DensificationConfig {
+            max_growth_fraction: f32::NAN,
+            ..default_cfg
+        },
+        DensificationConfig {
+            evidence_vis_prior: -1.0,
+            ..default_cfg
+        },
+        DensificationConfig {
+            evidence_vis_prior: f32::NAN,
+            ..default_cfg
+        },
     ] {
         assert!(bad.validate().is_err(), "expected error for {bad:?}");
         bad.enabled = false;
@@ -323,6 +355,178 @@ fn progressive_sh_schedule_across_step_budgets() {
     // Legacy DC-only model (max_degree = 0) stays at degree 0 for any interval.
     assert_eq!(active_sh_degree_for_step(0, 250, 0), 0);
     assert_eq!(active_sh_degree_for_step(999, 250, 0), 0);
+}
+
+#[test]
+fn evidence_score_monotonicity_floater_gating_and_topk_determinism() {
+    // 1. Strict monotonicity in avg_grad, vis_count, and opacity.
+    let g1 = densify_evidence_score(0.005, 10.0, 0.7, 4.0).unwrap();
+    let g2 = densify_evidence_score(0.010, 10.0, 0.7, 4.0).unwrap();
+    assert!(g2 > g1);
+
+    let v1 = densify_evidence_score(0.010, 1.0, 0.7, 4.0).unwrap();
+    let v2 = densify_evidence_score(0.010, 5.0, 0.7, 4.0).unwrap();
+    let v3 = densify_evidence_score(0.010, 30.0, 0.7, 4.0).unwrap();
+    assert!(v1 < v2 && v2 < v3);
+
+    let a1 = densify_evidence_score(0.010, 10.0, 0.08, 4.0).unwrap();
+    let a2 = densify_evidence_score(0.010, 10.0, 0.40, 4.0).unwrap();
+    let a3 = densify_evidence_score(0.010, 10.0, 0.90, 4.0).unwrap();
+    assert!(a1 < a2 && a2 < a3);
+
+    // Zero vis_prior disables visibility attenuation.
+    let no_prior_1 = densify_evidence_score(0.010, 1.0, 0.8, 0.0).unwrap();
+    let no_prior_20 = densify_evidence_score(0.010, 20.0, 0.8, 0.0).unwrap();
+    assert!((no_prior_1 - no_prior_20).abs() < 1e-7);
+
+    // Invalid inputs degrade cleanly to None.
+    assert!(densify_evidence_score(-0.01, 10.0, 0.5, 4.0).is_none());
+    assert!(densify_evidence_score(f32::NAN, 10.0, 0.5, 4.0).is_none());
+    assert!(densify_evidence_score(0.01, 0.0, 0.5, 4.0).is_none());
+    assert!(densify_evidence_score(0.01, 10.0, 0.0, 4.0).is_none());
+    assert!(densify_evidence_score(0.01, 10.0, 0.5, -1.0).is_none());
+
+    // 2. Low-opacity floater interception, evidence ranking, step budget cap,
+    // and deterministic tie-breaking.
+    // 8 surviving splats:
+    //  0: floater (alpha=0.02 < 0.05) with huge grad & oversized screen -> BLOCKED
+    //  1: single-view ghost (vis=1, alpha=0.10, grad=0.010) -> low evidence
+    //  2: solid multi-view detail (vis=25, alpha=0.85, grad=0.009) -> high evidence
+    //  3: tied solid detail A (vis=20, alpha=0.80, grad=0.008) -> tie with 5
+    //  4: oversized screen valid splat (vis=4, alpha=0.40, grad=0.001, rad=0.8) -> prioritized first
+    //  5: tied solid detail B (vis=20, alpha=0.80, grad=0.008) -> tie with 3 (loses on kept_pos)
+    //  6: below grad threshold (vis=30, alpha=0.95, grad=0.001) -> filtered out
+    //  7: tied solid detail C (vis=20, alpha=0.80, grad=0.008) -> tie with 3 & 5
+    let survivors: Vec<usize> = (0..8).collect();
+    let vis_count = vec![50.0, 1.0, 25.0, 20.0, 4.0, 20.0, 30.0, 20.0];
+    let avg_grads = [1.0, 0.010, 0.009, 0.008, 0.001, 0.008, 0.001, 0.008];
+    let grad_sum: Vec<f32> = avg_grads
+        .iter()
+        .zip(&vis_count)
+        .map(|(g, v)| g * v)
+        .collect();
+    let max_radius = vec![0.9, 0.05, 0.05, 0.05, 0.8, 0.05, 0.05, 0.05];
+    let raw_opacities = vec![
+        inv_sigmoid_scalar(0.02), // 0: floater
+        inv_sigmoid_scalar(0.10), // 1: low-vis low-alpha
+        inv_sigmoid_scalar(0.85), // 2: strong evidence
+        inv_sigmoid_scalar(0.80), // 3: tie A
+        inv_sigmoid_scalar(0.40), // 4: oversized valid
+        inv_sigmoid_scalar(0.80), // 5: tie B
+        inv_sigmoid_scalar(0.95), // 6: low grad
+        inv_sigmoid_scalar(0.80), // 7: tie C
+    ];
+    let mut transforms_host = vec![0.0_f32; 8 * 10];
+    for i in 0..8 {
+        transforms_host[i * 10 + 3] = 1.0;
+        transforms_host[i * 10 + 7] = -2.0;
+        transforms_host[i * 10 + 8] = -2.5;
+        transforms_host[i * 10 + 9] = -3.0;
+    }
+
+    let cfg = DensificationConfig {
+        growth_grad_threshold: 0.002,
+        growth_select_fraction: 1.0,
+        min_growth_opacity: 0.05,
+        max_growth_fraction: 0.30, // ceil(8 * 0.30) = 3 top-K cap
+        evidence_vis_prior: 4.0,
+        max_screen_radius: 0.5,
+        ..DensificationConfig::default()
+    };
+
+    let (ranked, growth_target) = select_growth_candidates(
+        &survivors,
+        &grad_sum,
+        &vis_count,
+        &max_radius,
+        &raw_opacities,
+        &transforms_host,
+        0.05,
+        cfg,
+        100,
+    );
+
+    // Floater 0 and low-grad 6 must be excluded.
+    let ranked_ids: Vec<usize> = ranked.iter().map(|c| c.kept_pos).collect();
+    assert!(
+        !ranked_ids.contains(&0),
+        "low-opacity floater must be blocked"
+    );
+    assert!(
+        !ranked_ids.contains(&6),
+        "below-threshold splat must be excluded"
+    );
+    // Expected deterministic order:
+    // 4 (oversized_screen=true), 2 (highest evidence despite slightly lower raw grad than 1),
+    // then exact tie group 3 < 5 < 7 by kept_pos, then 1 (single-view low-alpha ghost).
+    assert_eq!(ranked_ids, vec![4, 2, 3, 5, 7, 1]);
+    // Step budget cap: ceil(8 * 0.30) = 3 -> selects [4, 2, 3], strictly deterministic.
+    assert_eq!(growth_target, 3);
+    let selected_ids: Vec<usize> = ranked[..growth_target].iter().map(|c| c.kept_pos).collect();
+    assert_eq!(selected_ids, vec![4, 2, 3]);
+
+    // Headroom cap strictly overrides when tighter than step_budget.
+    let (_, tight_target) = select_growth_candidates(
+        &survivors,
+        &grad_sum,
+        &vis_count,
+        &max_radius,
+        &raw_opacities,
+        &transforms_host,
+        0.05,
+        cfg,
+        2,
+    );
+    assert_eq!(tight_target, 2);
+}
+
+#[test]
+fn principal_axis_split_scale_offset_and_optical_invariants() {
+    // 1. Principal axis identification across x, y, z and deterministic tie-break x > y > z.
+    for (log_scales, expected_axis) in [
+        ([-1.0, -2.0, -3.0], 0usize),
+        ([-2.5, -0.8, -3.0], 1usize),
+        ([-2.5, -2.0, -0.5], 2usize),
+        ([-1.5, -1.5, -1.5], 0usize),
+        ([-2.0, -1.0, -1.0], 1usize),
+    ] {
+        let (k, offset) = principal_axis_split_factors(log_scales, 0.1, 0.5);
+        for axis in 0..3 {
+            if axis == expected_axis {
+                assert!((k[axis] - FRAC_1_SQRT_2).abs() < 1e-6);
+                assert!((offset[axis] - FRAC_1_SQRT_2).abs() < 1e-6);
+                // Exact 2nd-moment covariance conservation: k^2 + d^2 == 1.
+                assert!((k[axis] * k[axis] + offset[axis] * offset[axis] - 1.0).abs() < 1e-6);
+            } else {
+                // Orthogonal axes remain untouched -> zero off-diagonal covariance distortion.
+                assert_eq!(k[axis], 1.0);
+                assert_eq!(offset[axis], 0.0);
+            }
+        }
+    }
+
+    // 2. Oversized screen radius scales principal axis down while preserving k^2 + d^2 == 1.
+    let (k_over, off_over) = principal_axis_split_factors([-2.0, -0.5, -1.5], 2.0, 0.5);
+    assert_eq!(k_over[0], 1.0);
+    assert_eq!(k_over[2], 1.0);
+    assert_eq!(off_over[0], 0.0);
+    assert_eq!(off_over[2], 0.0);
+    assert!((k_over[1] - 0.25).abs() < 1e-6);
+    assert!((k_over[1] * k_over[1] + off_over[1] * off_over[1] - 1.0).abs() < 1e-6);
+
+    // Extreme screen radius clamps safely at 0.1 without NaN.
+    let (k_clamp, off_clamp) = principal_axis_split_factors([-1.0, -2.0, -3.0], 50.0, 0.5);
+    assert!((k_clamp[0] - 0.1).abs() < 1e-6);
+    assert!((k_clamp[0] * k_clamp[0] + off_clamp[0] * off_clamp[0] - 1.0).abs() < 1e-6);
+
+    // 3. Split transmittance conservation `1 - (1 - alpha)^(1/sqrt(2))` is strictly monotonic
+    // and bounded within (0, alpha).
+    let mut prev = 0.0_f32;
+    for &alpha in &[0.05_f32, 0.2, 0.5, 0.8, 0.95] {
+        let split_alpha = 1.0 - (1.0 - alpha).powf(FRAC_1_SQRT_2);
+        assert!(split_alpha > prev && split_alpha < alpha);
+        prev = split_alpha;
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -727,6 +931,7 @@ mod metal {
                         growth_grad_threshold: 1e-4,
                         split_scale_fraction: 0.06,
                         growth_select_fraction: 1.0,
+                        max_growth_fraction: 1.0,
                         prune_opacity_threshold: 0.005,
                         max_world_scale_multiplier: 5.0,
                         max_screen_radius: 0.5,
@@ -737,6 +942,7 @@ mod metal {
                         opacity_reset_stop: 0,
                         opacity_reset_value: 0.01,
                         ssim_weight: DEFAULT_SSIM_WEIGHT,
+                        ..DensificationConfig::default()
                     };
                     let mut upgraded = brush
                         .photo_trainer(202, make_seed())
@@ -1124,6 +1330,7 @@ mod metal {
                         opacity_reset_stop: 0,
                         opacity_reset_value: 0.12,
                         ssim_weight: DEFAULT_SSIM_WEIGHT,
+                        ..DensificationConfig::default()
                     };
                     let mut trainer = brush
                         .photo_trainer(401, seed)
@@ -1295,6 +1502,156 @@ mod metal {
                     );
                 }
 
+                drop(brush);
+                assert_four_ledgers_zero(&gpu);
+            },
+        );
+    }
+
+    #[test]
+    fn selective_split_geometry_and_floater_gate_metal() {
+        run_in_child(
+            "selective_split_geometry_and_floater_gate_metal",
+            "PENSIEVE_DENSIFY_TEST_SELECTIVE_SPLIT",
+            || {
+                let (gpu, brush) = open_metal();
+                {
+                    let (_dir, views) = make_textured_views(32, &[[0.0, 0.0, 0.0]]);
+                    // Splat 0: solid elongated Gaussian along local Y (rotated by 90 deg around Z)
+                    // that MUST split strictly along its rotated principal axis.
+                    // Splat 1: translucent floater (alpha=0.02, above hard prune 0.005 so it survives,
+                    // below min_growth_opacity 0.05 so it MUST NOT split or clone).
+                    let rot_z90 = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+                    let solid_scale = [-2.2_f32, -1.1, -2.5];
+                    let seed = SplatFields {
+                        positions: vec![0.0, 0.0, 2.0, 0.12, -0.08, 2.0],
+                        rotations_wxyz: vec![
+                            rot_z90.w, rot_z90.x, rot_z90.y, rot_z90.z, 1.0, 0.0, 0.0, 0.0,
+                        ],
+                        log_scales: vec![
+                            solid_scale[0],
+                            solid_scale[1],
+                            solid_scale[2],
+                            -1.2,
+                            -1.2,
+                            -1.2,
+                        ],
+                        sh: vec![0.0; 6],
+                        opacity_logits: vec![1.5, inv_sigmoid_scalar(0.02)],
+                        sh_count: 1,
+                    };
+                    let cfg = DensificationConfig {
+                        enabled: true,
+                        refine_start: 2,
+                        refine_every: 2,
+                        refine_stop: 2,
+                        growth_grad_threshold: 0.0,
+                        split_scale_fraction: 0.01,
+                        growth_select_fraction: 1.0,
+                        min_growth_opacity: 0.05,
+                        max_growth_fraction: 1.0,
+                        evidence_vis_prior: 4.0,
+                        prune_opacity_threshold: 0.005,
+                        max_world_scale_multiplier: 10.0,
+                        max_screen_radius: 0.0,
+                        max_splats: 16,
+                        min_splats: 1,
+                        adam_prune_fraction: 0.0,
+                        opacity_reset_every: 0,
+                        opacity_reset_stop: 0,
+                        opacity_reset_value: 0.05,
+                        ssim_weight: DEFAULT_SSIM_WEIGHT,
+                    };
+                    let mut trainer = brush
+                        .photo_trainer(501, seed)
+                        .unwrap()
+                        .with_densification(cfg)
+                        .unwrap();
+                    let zero_rates = LearningRates {
+                        position: 1e-12,
+                        rotation: 1e-12,
+                        scale: 1e-12,
+                        color_dc: 1e-12,
+                        color_rest: 1e-12,
+                        opacity: 1e-12,
+                    };
+                    trainer.step(&views[0], zero_rates).unwrap();
+                    let pre = trainer.snapshot(1).unwrap();
+                    let pre_p0 = pre.point(0).unwrap();
+                    let pre_alpha0 = sigmoid_scalar(pre_p0.opacity_logit);
+
+                    trainer.step(&views[0], zero_rates).unwrap();
+                    let summary = trainer.last_refine().unwrap();
+                    assert_eq!(summary.step, 2);
+                    assert_eq!(summary.before, 2);
+                    assert_eq!(
+                        summary.pruned, 0,
+                        "floater above 0.005 should survive hard prune"
+                    );
+                    assert_eq!(
+                        summary.split, 1,
+                        "only solid splat 0 should split; floater 1 blocked"
+                    );
+                    assert_eq!(summary.cloned, 0);
+                    assert_eq!(summary.after, 3);
+
+                    let post = trainer.snapshot(2).unwrap();
+                    let parent = post.point(0).unwrap();
+                    let floater = post.point(1).unwrap();
+                    let child = post.point(2).unwrap();
+
+                    // Floater remains untouched at slot 1 with opacity < min_growth_opacity.
+                    assert!(sigmoid_scalar(floater.opacity_logit) < 0.05);
+
+                    // Parent and child share identical shrunk principal log-scale (axis 1)
+                    // and untouched orthogonal log-scales (axes 0 and 2).
+                    let expected_ln_k = FRAC_1_SQRT_2.ln();
+                    assert!((parent.log_scale[0] - pre_p0.log_scale[0]).abs() < 1e-4);
+                    assert!(
+                        (parent.log_scale[1] - (pre_p0.log_scale[1] + expected_ln_k)).abs() < 1e-4
+                    );
+                    assert!((parent.log_scale[2] - pre_p0.log_scale[2]).abs() < 1e-4);
+                    assert_eq!(
+                        parent.log_scale.map(f32::to_bits),
+                        child.log_scale.map(f32::to_bits)
+                    );
+
+                    // Parent and child share identical normalized rotation.
+                    assert_eq!(
+                        parent.rotation_wxyz.map(f32::to_bits),
+                        child.rotation_wxyz.map(f32::to_bits)
+                    );
+                    let q_norm = parent
+                        .rotation_wxyz
+                        .iter()
+                        .map(|v| v * v)
+                        .sum::<f32>()
+                        .sqrt();
+                    assert!((q_norm - 1.0).abs() < 1e-5);
+
+                    // Symmetric offset strictly along rotated local Y (which is world -X under rot_z90).
+                    let mid = (Vec3::from_array(*parent.position)
+                        + Vec3::from_array(*child.position))
+                        * 0.5;
+                    assert!((mid - Vec3::from_array(*pre_p0.position)).length() < 1e-4);
+                    let half_sep = (Vec3::from_array(*child.position)
+                        - Vec3::from_array(*parent.position))
+                        * 0.5;
+                    let expected_off =
+                        rot_z90 * Vec3::new(0.0, FRAC_1_SQRT_2 * pre_p0.log_scale[1].exp(), 0.0);
+                    assert!(
+                        (half_sep - expected_off).length() < 1e-4,
+                        "split offset mismatch: got {half_sep:?}, expected {expected_off:?}"
+                    );
+
+                    // Optical transmittance conservation on both parent and child.
+                    let expected_alpha = 1.0 - (1.0 - pre_alpha0).powf(FRAC_1_SQRT_2);
+                    assert!((sigmoid_scalar(parent.opacity_logit) - expected_alpha).abs() < 1e-4);
+                    assert_eq!(
+                        parent.opacity_logit.to_bits(),
+                        child.opacity_logit.to_bits()
+                    );
+                }
                 drop(brush);
                 assert_four_ledgers_zero(&gpu);
             },
