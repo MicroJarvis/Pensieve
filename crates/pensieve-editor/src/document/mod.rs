@@ -472,6 +472,15 @@ impl Document {
         scene: Scene,
         points: impl IntoIterator<Item = Arc<AssetPoints>>,
     ) -> std::result::Result<ReplaceReport, &'static str> {
+        self.sync_scene_report_clearing(scene, points, &BTreeSet::new())
+    }
+
+    pub fn sync_scene_report_clearing(
+        &mut self,
+        scene: Scene,
+        points: impl IntoIterator<Item = Arc<AssetPoints>>,
+        clear_modifiers: &BTreeSet<u64>,
+    ) -> std::result::Result<ReplaceReport, &'static str> {
         let scene = scene
             .canonicalize()
             .map_err(|_| "node identity or parent")?;
@@ -508,7 +517,8 @@ impl Document {
             let mut kept = Vec::new();
             if let Some(editor) = previous_editor {
                 for modifier in editor.modifiers.nodes() {
-                    if matches!(modifier.scope, ModifierScope::All)
+                    if !clear_modifiers.contains(&node.id)
+                        && matches!(modifier.scope, ModifierScope::All)
                         && compatible.add(modifier.clone()).is_ok()
                     {
                         kept.push(modifier.clone());

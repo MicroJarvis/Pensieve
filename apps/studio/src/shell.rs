@@ -76,6 +76,7 @@ fn modifier_number(
     disabled: bool,
     disabled_hint: &str,
 ) -> Response {
+    ui.label(label);
     let response = ui
         .add_enabled(
             !disabled,
@@ -405,7 +406,12 @@ impl Studio {
             })
             .unwrap_or_default();
         if selected.is_empty() {
-            self.notice = Some(self.tr("scene.select_points_before_hide").into());
+            let key = match modifier {
+                Modifier::Hide => "scene.select_points_before_hide",
+                Modifier::LogicalDelete => "scene.select_points_before_delete",
+                _ => "scene.select_points_before_stack_add",
+            };
+            self.notice = Some(self.tr(key).into());
             return;
         }
         let result = {
@@ -606,6 +612,17 @@ impl Studio {
             return;
         };
         let language = self.preferences.language;
+        let point_selection_available = self
+            .selections
+            .get(&node)
+            .map(|selection| !selection.selected_ids(node).is_empty())
+            .or_else(|| {
+                self.editor_document
+                    .as_ref()
+                    .and_then(|document| document.document.live().editor(node.0).ok())
+                    .map(|state| !state.selected.is_empty())
+            })
+            .unwrap_or(false);
         let mut pending = None;
         let mut bake_requested = false;
         ui.horizontal_wrapped(|ui| {
@@ -1034,7 +1051,10 @@ impl Studio {
                             ui,
                             i18n::text("edit.modifier_ev", language).unwrap(),
                             &mut ev,
-                            -8.0..=3.0,
+                            pensieve_scene::modifiers::ColorCorrection::EV_MIN
+                                ..=pensieve_scene::modifiers::ColorCorrection::ev_max_for_temperature(
+                                    color.temperature_proxy(),
+                                ),
                             disabled,
                             self.tr("scene.edit_read_only"),
                         );
@@ -1043,17 +1063,20 @@ impl Studio {
                             ui,
                             i18n::text("edit.modifier_temperature", language).unwrap(),
                             &mut temperature,
-                            -0.999..=0.999,
+                            -1.0..=1.0,
                             disabled,
                             self.tr("scene.edit_read_only"),
                         );
-                        if (ev_response.changed() || temperature_response.changed())
+                        let proxy_changed = ev_response.changed() || temperature_response.changed();
+                        let mut proxy_accepted = false;
+                        if proxy_changed
                             && !disabled
                             && let Ok(updated) = (*color).with_ev_temperature(ev, temperature)
                         {
                             *color = updated;
+                            proxy_accepted = true;
                         }
-                        changed |= ev_response.changed() || temperature_response.changed();
+                        changed |= proxy_accepted;
                         release |= ev_response.drag_stopped()
                             || ev_response.lost_focus()
                             || temperature_response.drag_stopped()
@@ -1073,11 +1096,6 @@ impl Studio {
                             );
                             changed |= response.changed();
                             release |= response.drag_stopped() || response.lost_focus();
-                            if !response.enabled() {
-                                response
-                                    .clone()
-                                    .on_disabled_hover_text(self.tr("scene.edit_read_only"));
-                            }
                         }
                     }
                     Modifier::OpacityAdjustment(opacity) => {
@@ -1095,11 +1113,6 @@ impl Studio {
                             );
                             changed |= response.changed();
                             release |= response.drag_stopped() || response.lost_focus();
-                            if !response.enabled() {
-                                response
-                                    .clone()
-                                    .on_disabled_hover_text(self.tr("scene.edit_read_only"));
-                            }
                         }
                     }
                     Modifier::Hide
@@ -1193,13 +1206,21 @@ impl Studio {
                     Modifier::OpacityAdjustment(Default::default()),
                 ),
             ] {
+                let requires_point_selection =
+                    matches!(modifier, Modifier::Hide | Modifier::LogicalDelete);
                 let add = ui.add_enabled(
-                    !self.scene_read_only() && nodes.len() < pensieve_editor::MAX_MODIFIER_NODES,
+                    !self.scene_read_only()
+                        && (!requires_point_selection || point_selection_available)
+                        && nodes.len() < pensieve_editor::MAX_MODIFIER_NODES,
                     egui::Button::new(i18n::text(key, language).unwrap()),
                 );
                 let add = if nodes.len() >= pensieve_editor::MAX_MODIFIER_NODES {
                     add.on_disabled_hover_text(
                         i18n::text("edit.modifier_limit_hint", language).unwrap(),
+                    )
+                } else if requires_point_selection && !point_selection_available {
+                    add.on_disabled_hover_text(
+                        i18n::text("scene.select_points_before_stack_add", language).unwrap(),
                     )
                 } else if !add.enabled() {
                     add.on_disabled_hover_text(self.tr("scene.edit_read_only"))

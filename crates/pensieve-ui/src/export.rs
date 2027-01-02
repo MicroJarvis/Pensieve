@@ -261,11 +261,17 @@ pub fn wizard(
                     right.weak(tr("export.no_selection"));
                 }
                 right.separator();
-                right.checkbox(&mut draft.preserve_mask, tr("export.preserve_mask"));
-                right.checkbox(
+                let preserve = right.checkbox(&mut draft.preserve_mask, tr("export.preserve_mask"));
+                if preserve.clicked() {
+                    draft.compact_logically_deleted = false;
+                }
+                let compact = right.checkbox(
                     &mut draft.compact_logically_deleted,
                     tr("export.compact_deleted"),
                 );
+                if compact.clicked() {
+                    draft.preserve_mask = false;
+                }
                 right.label(tr("export.path"));
                 right.add(
                     TextEdit::singleline(&mut draft.path)

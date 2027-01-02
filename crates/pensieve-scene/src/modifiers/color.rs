@@ -60,6 +60,9 @@ impl<'de> Deserialize<'de> for ColorCorrection {
 }
 
 impl ColorCorrection {
+    pub const EV_MIN: f32 = -8.0;
+    pub const EV_MAX: f32 = 3.0;
+
     pub fn new(
         gain: [f32; 3],
         bias: f32,
@@ -96,7 +99,11 @@ impl ColorCorrection {
     pub fn ev_proxy(&self) -> f32 {
         let mean =
             (f64::from(self.gain[0]) + f64::from(self.gain[1]) + f64::from(self.gain[2])) / 3.;
-        mean.max(f64::MIN_POSITIVE).log2() as f32
+        if mean <= 0.0 {
+            Self::EV_MIN
+        } else {
+            (mean.log2() as f32).clamp(Self::EV_MIN, Self::EV_MAX)
+        }
     }
 
     pub fn ev(&self) -> f32 {
@@ -115,14 +122,29 @@ impl ColorCorrection {
         self.temperature_proxy()
     }
 
+    pub fn ev_max_for_temperature(temperature: f32) -> f32 {
+        let temperature = temperature.abs().min(1.0);
+        (8.0_f32 / (1.0 + temperature))
+            .log2()
+            .clamp(Self::EV_MIN, Self::EV_MAX)
+    }
+
     /// Update the UI proxies while retaining the legacy bias field and the
     /// existing saturation and contrast values.
     pub fn with_ev_temperature(mut self, ev: f32, temperature: f32) -> Result<Self, ModifierError> {
         if !ev.is_finite() || !temperature.is_finite() {
             return Err(ModifierError::InvalidColorCorrection);
         }
-        let base = 2_f32.powf(ev);
-        let temperature = temperature.clamp(-0.999, 0.999);
+        let temperature = temperature.clamp(-1.0, 1.0);
+        let max_ev = Self::ev_max_for_temperature(temperature);
+        if ev > max_ev + 1.0e-5 {
+            return Err(ModifierError::InvalidColorCorrection);
+        }
+        let base = if ev <= Self::EV_MIN {
+            0.0
+        } else {
+            2_f32.powf(ev).min(8.0 / (1.0 + temperature.abs()))
+        };
         self.gain = [base * (1. + temperature), base, base * (1. - temperature)];
         self.validate()?;
         Ok(self)
@@ -174,5 +196,38 @@ impl ColorCorrection {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ColorCorrection;
+
+    #[test]
+    fn ev_temperature_stays_inside_gain_domain_and_round_trips() {
+        let original = ColorCorrection::default()
+            .with_ev_temperature(2.0, -0.5)
+            .unwrap();
+        assert!(original.gain.iter().all(|gain| (0.0..=8.0).contains(gain)));
+        let rebuilt = original
+            .with_ev_temperature(original.ev_proxy(), original.temperature_proxy())
+            .unwrap();
+        for (left, right) in original.gain.into_iter().zip(rebuilt.gain) {
+            assert!((left - right).abs() < 1.0e-5);
+        }
+        let zero = original
+            .with_ev_temperature(ColorCorrection::EV_MIN, 1.0)
+            .unwrap();
+        assert_eq!(zero.gain, [0.0; 3]);
+        assert!(
+            original
+                .with_ev_temperature(ColorCorrection::ev_max_for_temperature(0.5), 0.5)
+                .is_ok()
+        );
+        assert!(
+            original
+                .with_ev_temperature(ColorCorrection::ev_max_for_temperature(0.5) + 0.01, 0.5)
+                .is_err()
+        );
     }
 }

@@ -1154,6 +1154,16 @@ entries![
         "Select points before hiding them"
     ),
     (
+        "scene.select_points_before_delete",
+        "请先选择点再逻辑删除",
+        "Select points before logical deletion"
+    ),
+    (
+        "scene.select_points_before_stack_add",
+        "请先选择点再添加修改器",
+        "Select points before adding a modifier"
+    ),
+    (
         "scene.hide_selected_points",
         "隐藏选中点",
         "Hide selected points"
@@ -1390,6 +1400,11 @@ entries![
         "export.compact_deleted",
         "紧凑导出并剥离逻辑删除点",
         "Compact export and strip logically deleted points"
+    ),
+    (
+        "export.conflicting_options",
+        "保留掩码与紧凑剥离不能同时启用",
+        "Preserve mask and compact stripping cannot be enabled together"
     ),
     ("export.scene", "合并完整场景", "Entire scene"),
     ("export.current", "当前资产实例", "Current asset instance"),

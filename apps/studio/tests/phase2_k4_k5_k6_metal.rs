@@ -96,6 +96,27 @@ fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
     stack.add(delete).unwrap();
 
     let evaluated = stack.evaluate(&points).unwrap();
+    let proxy = ColorCorrection::default()
+        .with_ev_temperature(2., -0.5)
+        .unwrap();
+    assert!(proxy.gain.iter().all(|gain| (0.0..=8.0).contains(gain)));
+    assert!(
+        ColorCorrection::default()
+            .with_ev_temperature(ColorCorrection::ev_max_for_temperature(0.5), 0.5)
+            .is_ok()
+    );
+    assert!(
+        ColorCorrection::default()
+            .with_ev_temperature(ColorCorrection::ev_max_for_temperature(0.5) + 0.1, 0.5)
+            .is_err()
+    );
+    assert_eq!(
+        ColorCorrection::default()
+            .with_ev_temperature(ColorCorrection::EV_MIN, 0.2)
+            .unwrap()
+            .gain,
+        [0.0; 3]
+    );
     assert!(!evaluated.visibility().unwrap()[2]);
     assert!(evaluated.logical_deleted().unwrap()[2]);
     assert!(evaluated.visibility().unwrap()[3]);

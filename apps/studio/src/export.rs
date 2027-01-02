@@ -129,7 +129,15 @@ impl Studio {
                 return;
             }
         };
-        let source = match Source::published(&host, version) {
+        let source_result = match self
+            .evaluated_instances
+            .values()
+            .find(|scene| scene.source_version() == version)
+        {
+            Some(scene) => Source::evaluated_with_options(&host, version, scene, false, true),
+            None => Source::published(&host, version),
+        };
+        let source = match source_result {
             Ok(source) => source,
             Err(_) => {
                 self.notice = Some(self.tr("export.unavailable").into());
@@ -159,12 +167,14 @@ impl Studio {
     }
 
     pub(super) fn capture_export(
-        &self,
+        &mut self,
         scope: &ScopeInfo,
         draft: &Draft,
     ) -> Result<(PointVersion, Source), Failure> {
         let instances = scope.instances(draft.scope);
         let first = instances.first().ok_or(Failure::Empty)?;
+        self.refresh_evaluated_instances(instances.iter().map(|instance| instance.node))
+            .map_err(|_| Failure::Source)?;
         let mut frozen = Vec::with_capacity(instances.len());
         for instance in instances {
             let host = self
@@ -181,17 +191,17 @@ impl Studio {
                 .viewer
                 .world_matrix(instance.node)
                 .ok_or(Failure::Source)?;
-            let source = self.evaluated_instances.get(&instance.node).map_or_else(
-                || Source::published(&host, instance.version),
-                |scene| {
-                    Source::evaluated_with_options(
-                        &host,
-                        instance.version,
-                        scene,
-                        draft.preserve_mask,
-                        draft.compact_logically_deleted,
-                    )
-                },
+            let scene = self
+                .evaluated_instances
+                .get(&instance.node)
+                .filter(|scene| scene.source_version() == instance.version)
+                .ok_or(Failure::TargetChanged)?;
+            let source = Source::evaluated_with_options(
+                &host,
+                instance.version,
+                scene,
+                draft.preserve_mask,
+                draft.compact_logically_deleted,
             )?;
             frozen.push(source.instance(world, state.tint, state.opacity));
         }

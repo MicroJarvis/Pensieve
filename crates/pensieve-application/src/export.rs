@@ -68,6 +68,9 @@ impl Source {
         preserve_mask: bool,
         strip_logically_deleted: bool,
     ) -> Result<Self, Failure> {
+        if preserve_mask && strip_logically_deleted {
+            return Err(Failure::ConflictingOptions);
+        }
         if scene.source_version() != version || !scene.matches_source(host.points()) {
             return Err(Failure::Source);
         }
@@ -198,6 +201,7 @@ pub enum Failure {
     Encode(String),
     Io(String),
     Worker,
+    ConflictingOptions,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

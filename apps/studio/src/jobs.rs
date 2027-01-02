@@ -257,6 +257,7 @@ impl Exports {
                     Failure::Encode(e) => ("export.encode_error", Some(e)),
                     Failure::Io(e) => ("export.write_error", Some(e)),
                     Failure::Worker => ("export.failed", None),
+                    Failure::ConflictingOptions => ("export.conflicting_options", None),
                     Failure::Cancelled => unreachable!(),
                 };
                 row.reason = Some(key);

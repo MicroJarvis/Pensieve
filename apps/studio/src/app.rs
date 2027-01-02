@@ -123,6 +123,7 @@ struct BudgetRecoveryState {
     stage: pensieve_application::loading::Stage,
     source: PathBuf,
     target: Option<Target>,
+    bake: bool,
     visible: bool,
     retry_locked: bool,
     photo_training: bool,
@@ -1002,6 +1003,20 @@ impl StudioDocument {
         Ok(report)
     }
 
+    fn sync_viewer_clearing(
+        &mut self,
+        scene: Scene,
+        points: impl IntoIterator<Item = Arc<pensieve_scene::AssetPoints>>,
+        clear_modifiers: &std::collections::BTreeSet<u64>,
+    ) -> Result<ReplaceReport, String> {
+        let report = self
+            .document
+            .sync_scene_report_clearing(scene, points, clear_modifiers)
+            .map_err(|error| error.to_string())?;
+        self.refresh_history_bytes();
+        Ok(report)
+    }
+
     fn history_bytes(&self) -> usize {
         self.history_bytes_cache
     }
@@ -1344,27 +1359,43 @@ impl Studio {
             .next
             .checked_add(1)
             .ok_or_else(|| self.tr("scene.modifier_id_exhausted").to_owned())?;
-        if let Err(error) = self.viewer.bake(&self.brush, target, asset, stack) {
-            if let Some(detail) =
-                error
-                    .downcast_ref::<pensieve_gpu::AssetError>()
-                    .and_then(|error| match error {
-                        pensieve_gpu::AssetError::HostBudget(detail) => Some(("CPU", *detail)),
-                        pensieve_gpu::AssetError::Allocation(
-                            pensieve_gpu::AllocationError::Budget(detail),
-                        ) => Some(("GPU", *detail)),
-                        _ => None,
-                    })
+        let version =
+            match self
+                .scene_bridge
+                .bake(&mut self.viewer, &self.brush, target, asset, stack)
             {
-                self.budget_recovery_failure(
-                    detail.1,
-                    detail.0,
-                    pensieve_application::loading::Stage::Uploading,
-                    Some(target),
-                );
-                return Ok(());
-            }
-            return Err(error.to_string());
+                Ok(version) => version,
+                Err(scene_bridge::SceneBridgeError::Budget(resource, detail)) => {
+                    self.budget_recovery_failure(
+                        detail,
+                        resource,
+                        pensieve_application::loading::Stage::Uploading,
+                        Some(target),
+                        true,
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+        let host = self
+            .viewer
+            .resolve(version)
+            .map_err(|error| error.to_string())?;
+        let points = pensieve_scene::AssetPoints::restore(
+            host.points()
+                .snapshot_at(version)
+                .map_err(|error| format!("{error:?}"))?,
+        )
+        .map(Arc::new)
+        .map_err(|error| format!("{error:?}"))?;
+        let mut clear = std::collections::BTreeSet::new();
+        clear.insert(node.0);
+        let baked_scene = self.viewer_scene();
+        if let Some(document) = &mut self.editor_document
+            && let Err(error) = document.sync_viewer_clearing(baked_scene, [points], &clear)
+        {
+            let _ = self.scene_bridge.undo(&mut self.viewer);
+            return Err(error);
         }
         self.evaluated_instances.clear();
         self.refresh_evaluated_instances([node])?;
@@ -1869,6 +1900,7 @@ impl Studio {
         resource: &'static str,
         stage: pensieve_application::loading::Stage,
         target: Option<Target>,
+        bake: bool,
     ) {
         let source = self.path.clone().unwrap_or_default();
         if self.shell.budget_recovery_seen {
@@ -1884,6 +1916,7 @@ impl Studio {
             stage,
             source,
             target,
+            bake,
             visible: true,
             retry_locked: false,
             photo_training: false,
@@ -1912,6 +1945,7 @@ impl Studio {
             stage: pensieve_application::loading::Stage::Uploading,
             source: PathBuf::new(),
             target: None,
+            bake: false,
             visible: true,
             retry_locked: false,
             photo_training: true,
@@ -1985,6 +2019,7 @@ impl Studio {
             "GPU",
             pensieve_application::loading::Stage::Uploading,
             target,
+            false,
         );
     }
 
@@ -2485,6 +2520,7 @@ impl Studio {
                                     p.stage
                                 }),
                             target,
+                            false,
                         );
                     } else {
                         self.finish_budget_recovery_retry(e.to_string());
@@ -2551,6 +2587,7 @@ impl Studio {
                 if let Some(recovery) = &mut self.budget_recovery {
                     recovery.visible = false;
                 }
+                self.shell.budget_recovery_seen = false;
             }
             BudgetRecoveryAction::Reclaim => {
                 let gpu_before = self.viewer.gpu().ledger().snapshot();
@@ -2624,12 +2661,11 @@ impl Studio {
                 let retrying =
                     pensieve_ui::i18n::text("loading.budget_retrying", self.preferences.language)
                         .unwrap_or("Retrying with the original replacement target…");
-                let Some(recovery) = &mut self.budget_recovery else {
+                let Some(recovery) = &self.budget_recovery else {
                     return;
                 };
                 if recovery.photo_training {
-                    recovery.visible = false;
-                    recovery.retry_locked = false;
+                    self.budget_recovery = None;
                     self.shell.budget_recovery_seen = false;
                     ctx.request_repaint();
                     return;
@@ -2637,13 +2673,25 @@ impl Studio {
                 if recovery.retry_locked {
                     return;
                 }
-                recovery.retry_locked = true;
-                recovery.status = Some(retrying.into());
+                let bake = recovery.bake;
+                let source = recovery.source.clone();
+                let target = recovery.target;
+                if let Some(recovery) = &mut self.budget_recovery {
+                    recovery.retry_locked = true;
+                    recovery.status = Some(retrying.into());
+                }
                 // DLG-07 owns budget failures. Dismiss any stale DLG-08
                 // diagnostic before re-queueing the import.
                 self.shell.dismiss_jobs_diagnostic();
-                let source = recovery.source.clone();
-                let target = recovery.target;
+                if bake {
+                    self.budget_recovery = None;
+                    self.shell.budget_recovery_seen = false;
+                    if let Err(error) = self.bake_active_modifier_stack() {
+                        self.error = Some(error);
+                    }
+                    ctx.request_repaint();
+                    return;
+                }
                 self.load.take();
                 self.rejected_import = None;
                 if let Some(target) = target {

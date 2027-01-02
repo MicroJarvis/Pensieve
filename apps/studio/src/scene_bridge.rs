@@ -28,6 +28,7 @@ pub enum SceneBridgeError {
     Unavailable,
     Graph(String),
     Gpu(String),
+    Budget(&'static str, pensieve_gpu::OverBudget),
     InvalidTransform,
     SingularTransform(SceneNodeId),
     TransformTarget(SceneNodeId),
@@ -48,6 +49,7 @@ impl std::fmt::Display for SceneBridgeError {
             Self::InjectedFailure => f.write_str("scene transaction publish was rejected"),
             Self::Graph(error) => f.write_str(error),
             Self::Gpu(error) => f.write_str(error),
+            Self::Budget(resource, detail) => write!(f, "{resource} budget exceeded: {detail}"),
             Self::InvalidTransform => f.write_str("transform values are invalid"),
             Self::SingularTransform(id) => write!(f, "transform parent {} is singular", id.0),
             Self::TransformTarget(id) => write!(f, "node {} cannot be transformed", id.0),
@@ -331,6 +333,39 @@ impl SceneBridge {
                 .replace_instance(target.node, target.expected.asset, version.asset, name)
                 .map_err(|_| SceneBridgeError::StaleTarget)
         })
+    }
+
+    pub fn bake(
+        &mut self,
+        viewer: &mut Viewer,
+        brush: &pensieve_brush::BrushViewer,
+        target: Target,
+        asset: AssetId,
+        stack: pensieve_editor::ModifierEvaluator,
+    ) -> Result<PointVersion, SceneBridgeError> {
+        self.validate_target(viewer, target)?;
+        let before = Self::current(viewer)?;
+        let version = viewer.bake(brush, target, asset, stack).map_err(|error| {
+            if let Some(detail) = error.downcast_ref::<pensieve_gpu::AssetError>() {
+                match detail {
+                    pensieve_gpu::AssetError::HostBudget(detail) => {
+                        return SceneBridgeError::Budget("CPU", *detail);
+                    }
+                    pensieve_gpu::AssetError::Allocation(
+                        pensieve_gpu::AllocationError::Budget(detail),
+                    ) => return SceneBridgeError::Budget("GPU", *detail),
+                    _ => {}
+                }
+            }
+            SceneBridgeError::Gpu(error.to_string())
+        })?;
+        let after = Self::current(viewer)?;
+        if before == after {
+            return Err(SceneBridgeError::NoOp);
+        }
+        let pins = Self::pin_detached(viewer, &before, &after)?;
+        self.record("replace", before, after, pins);
+        Ok(version)
     }
 
     /// A loader result belongs to this command only. The caller releases the
