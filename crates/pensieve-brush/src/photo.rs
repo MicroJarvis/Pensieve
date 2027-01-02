@@ -20,6 +20,11 @@ use pollster::block_on;
 
 mod densify;
 pub use densify::{DEFAULT_SSIM_WEIGHT, DensificationConfig, MIN_SSIM_SIDE, RefineSummary};
+mod resolution;
+pub use resolution::{
+    DEFAULT_COARSE_SCALE, DEFAULT_MEDIUM_SCALE, MIN_PROGRESSIVE_SCALED_EDGE,
+    MIN_PROGRESSIVE_SOURCE_EDGE, ProgressiveResolutionConfig, scale_camera_for_size,
+};
 
 /// Default maximum spherical harmonics degree for real photo/video 3DGS training
 /// (`degree = 3` -> `16` coefficients per channel: 1 DC + 15 higher-order rest).
@@ -81,6 +86,8 @@ pub struct PhotoTrainer {
     bounds: (DVec3, DVec3),
     densification: DensificationConfig,
     sh_degree_interval: u32,
+    progressive_resolution: ProgressiveResolutionConfig,
+    target_cache: resolution::DownsampledTargetCache,
     densify_stats: Option<densify::DensifyStats>,
     last_refine: Option<RefineSummary>,
     refine_count: u32,
@@ -161,6 +168,8 @@ impl BrushViewer {
             bounds: (lo, hi),
             densification: DensificationConfig::default(),
             sh_degree_interval: 0,
+            progressive_resolution: ProgressiveResolutionConfig::disabled(),
+            target_cache: resolution::DownsampledTargetCache::default(),
             densify_stats: None,
             last_refine: None,
             refine_count: 0,
@@ -211,6 +220,39 @@ impl PhotoTrainer {
         active_sh_degree_for_step(self.step, self.sh_degree_interval, self.max_sh_degree())
     }
 
+    pub fn with_progressive_resolution(
+        mut self,
+        config: ProgressiveResolutionConfig,
+    ) -> Result<Self, Error> {
+        self.set_progressive_resolution(config)?;
+        Ok(self)
+    }
+
+    pub fn set_progressive_resolution(
+        &mut self,
+        config: ProgressiveResolutionConfig,
+    ) -> Result<(), Error> {
+        config.validate()?;
+        if self.progressive_resolution != config {
+            self.target_cache.clear();
+        }
+        self.progressive_resolution = config;
+        Ok(())
+    }
+
+    pub fn progressive_resolution_config(&self) -> ProgressiveResolutionConfig {
+        self.progressive_resolution
+    }
+
+    pub fn active_resolution_scale(&self) -> f32 {
+        self.progressive_resolution.scale_for_step(self.step)
+    }
+
+    pub fn active_size_for(&self, full_size: glam::UVec2) -> glam::UVec2 {
+        self.progressive_resolution
+            .scaled_size_for_step(self.step, full_size)
+    }
+
     pub fn num_splats(&self) -> usize {
         self.model.num_splats() as usize
     }
@@ -251,8 +293,18 @@ impl PhotoTrainer {
     ) -> Result<StepMetrics, Error> {
         rates.validate().map_err(|e| format!("{e:?}"))?;
         let scene = view.camera();
-        let camera = RenderCamera::try_from(scene)?;
-        let size = scene.intrinsics.size();
+        let full_size = scene.intrinsics.size();
+        let stage = self.progressive_resolution.stage_for_step(self.step);
+        let size = self
+            .progressive_resolution
+            .scaled_size_for_step(self.step, full_size);
+        let render_scene = if size != full_size {
+            resolution::scale_camera_for_size(scene, size)?
+        } else {
+            self.target_cache.clear();
+            scene
+        };
+        let camera = RenderCamera::try_from(render_scene)?;
         let [_, max_k, _] = self.model.sh_coeffs.val().dims();
         let active_degree = self.active_sh_degree();
         let active_k = sh_coeffs_for_degree(active_degree).min(max_k);
@@ -271,8 +323,21 @@ impl PhotoTrainer {
             size,
             Vec3::ZERO,
         ));
-        let objective =
-            densify::photo_rgb_loss(output.img, view, size, self.densification.ssim_weight)?;
+        let objective = if size != full_size
+            && let Some((stage_id, _)) = stage
+        {
+            let packed = self
+                .target_cache
+                .get_or_downsample(stage_id, view, full_size, size)?;
+            densify::photo_rgb_loss_from_packed_slice(
+                output.img,
+                &packed,
+                size,
+                self.densification.ssim_weight,
+            )?
+        } else {
+            densify::photo_rgb_loss(output.img, view, full_size, self.densification.ssim_weight)?
+        };
         let scalar = objective.clone().inner();
         let mut gradients = block_on(render_model.bwd_validate(objective));
         let raw_loss: f32 = scalar.try_into_scalar()?;

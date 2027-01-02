@@ -133,7 +133,9 @@ pub use live::{LiveTrainer, SYNTHETIC_SAMPLE};
 mod adam;
 mod photo;
 pub use photo::{
-    DEFAULT_PHOTO_SH_DEGREE, DEFAULT_SSIM_WEIGHT, DensificationConfig, FixedTrainer, MIN_SSIM_SIDE,
-    PhotoTrainer, RefineSummary, SplitHistory, StepBoundary, active_sh_degree_for_step,
-    sh_coeffs_for_degree, sh_degree_interval_for_total_steps,
+    DEFAULT_COARSE_SCALE, DEFAULT_MEDIUM_SCALE, DEFAULT_PHOTO_SH_DEGREE, DEFAULT_SSIM_WEIGHT,
+    DensificationConfig, FixedTrainer, MIN_PROGRESSIVE_SCALED_EDGE, MIN_PROGRESSIVE_SOURCE_EDGE,
+    MIN_SSIM_SIDE, PhotoTrainer, ProgressiveResolutionConfig, RefineSummary, SplitHistory,
+    StepBoundary, active_sh_degree_for_step, scale_camera_for_size, sh_coeffs_for_degree,
+    sh_degree_interval_for_total_steps,
 };

@@ -1054,4 +1054,300 @@ mod tests {
             (0, 0, 0, 0)
         );
     }
+
+    #[test]
+    fn photo_boundary_progressive_resolution_resume_bit_exact() {
+        if std::env::var_os("PENSIEVE_BOUNDARY_PROG_RES_CHILD").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::photo_boundary_progressive_resolution_resume_bit_exact"
+                    )
+                    .split_once("::")
+                    .unwrap()
+                    .1,
+                    "--nocapture",
+                ])
+                .env("PENSIEVE_BOUNDARY_PROG_RES_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(result.success());
+            return;
+        }
+        let source = block_on(GpuSource::request(wgpu::Backends::METAL)).unwrap();
+        let gpu = Gpu::register(block_on(source.open()).unwrap()).unwrap();
+        let (brush, preview) = BrushViewer::attach(&gpu).unwrap();
+        drop(preview);
+
+        // Case 1 (single-tile 16x16: 11x11 -> 13x13 -> 16x16): eliminates Metal
+        // multi-tile atomic-add ordering variance so we can assert strict
+        // bit-for-bit (`to_bits()`) equivalence across mid-stage (`cut=2`) and
+        // exact stage-transition (`cut=3`, `cut=6`) N+M resumes.
+        {
+            let (_dir, model, views, binding) =
+                pensieve_application::pipeline::metal_photo_fixture(16).unwrap();
+            let initial = pensieve_application::TrainingConfig::default().rates;
+            let steps = 9_u32;
+            let schedule =
+                pensieve_engine::retrain::Schedule::with_position_decay(initial, steps, 0.05);
+            let prog_res = crate::ProgressiveResolutionConfig {
+                enabled: true,
+                coarse_scale: 11.0 / 16.0,
+                coarse_end_step: 3,
+                medium_scale: 13.0 / 16.0,
+                medium_end_step: 6,
+                min_source_edge: 16,
+                min_scaled_edge: crate::MIN_SSIM_SIDE,
+            };
+            prog_res.validate().unwrap();
+            let cuts = [2_u32, 3_u32, 6_u32];
+
+            let mut continuous = brush
+                .photo_trainer(binding.run, model.clone().into())
+                .unwrap()
+                .with_progressive_resolution(prog_res)
+                .unwrap();
+            let mut cont_gate = continuous
+                .step_boundary(&gpu, binding.clone(), &views, schedule)
+                .unwrap();
+            let mut cont_reports = Vec::with_capacity(steps as usize);
+            let mut saved_cuts = Vec::new();
+            for step in 1..=steps {
+                let expected_size = match step {
+                    1..=3 => glam::UVec2::new(11, 11),
+                    4..=6 => glam::UVec2::new(13, 13),
+                    _ => glam::UVec2::new(16, 16),
+                };
+                if step == 1 {
+                    assert_eq!(
+                        prog_res.scaled_size_for_step(0, glam::UVec2::new(16, 16)),
+                        expected_size
+                    );
+                } else {
+                    assert_eq!(
+                        cont_gate
+                            .preview_trainer()
+                            .unwrap()
+                            .active_size_for(glam::UVec2::new(16, 16)),
+                        expected_size
+                    );
+                }
+                cont_gate.begin_step().unwrap();
+                let report = cont_gate.finish_step().unwrap();
+                cont_gate.flush().unwrap();
+                if step >= 7 {
+                    assert_eq!(cont_gate.preview_trainer().unwrap().target_cache.len(), 0);
+                }
+                if cuts.contains(&step) {
+                    saved_cuts.push((step, cont_gate.capture().unwrap(), report));
+                }
+                cont_reports.push(report);
+            }
+            let cont_final = cont_gate.capture().unwrap();
+            drop(cont_gate);
+            drop(continuous);
+
+            for (cut, snap, cut_report) in saved_cuts {
+                let mut resumed = brush
+                    .photo_trainer(binding.run, model.clone().into())
+                    .unwrap()
+                    .with_progressive_resolution(prog_res)
+                    .unwrap();
+                let mut res_gate = resumed
+                    .step_boundary(&gpu, binding.clone(), &views, schedule)
+                    .unwrap();
+                res_gate.restore(snap, cut_report, None, None).unwrap();
+                assert_eq!(
+                    res_gate
+                        .preview_trainer()
+                        .unwrap()
+                        .active_resolution_scale(),
+                    prog_res.scale_for_step(cut)
+                );
+                for step in (cut + 1)..=steps {
+                    res_gate.begin_step().unwrap();
+                    let report = res_gate.finish_step().unwrap();
+                    res_gate.flush().unwrap();
+                    assert_eq!(
+                        report.loss.to_bits(),
+                        cont_reports[step as usize - 1].loss.to_bits(),
+                        "loss mismatch at step={step} after cut={cut}"
+                    );
+                }
+                let res_final = res_gate.capture().unwrap();
+                assert_eq!(res_gate.preview_trainer().unwrap().target_cache.len(), 0);
+                assert_eq!(
+                    res_final
+                        .model
+                        .transforms()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    cont_final
+                        .model
+                        .transforms()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    res_final
+                        .model
+                        .sh()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    cont_final
+                        .model
+                        .sh()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    res_final
+                        .model
+                        .opacity_logits()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    cont_final
+                        .model
+                        .opacity_logits()
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                );
+                for (pa, pb) in res_final
+                    .adam
+                    .first
+                    .iter()
+                    .chain(&res_final.adam.second)
+                    .zip(cont_final.adam.first.iter().chain(&cont_final.adam.second))
+                {
+                    assert_eq!(pa.shape, pb.shape);
+                    assert_eq!(
+                        pa.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        pb.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    );
+                }
+                drop(res_gate);
+                drop(resumed);
+            }
+        }
+
+        // Case 2 (production 128x128 thresholds: 64x64 (0.5x) -> 96x96 (0.75x) -> 128x128 (1.0x)):
+        // verifies full multi-tile progressive transitions, cache eviction on 1.0x entry,
+        // and cross-boundary N+M resume convergence within Metal FP32 atomic-add tolerance.
+        {
+            let (_dir, model, views, binding) =
+                pensieve_application::pipeline::metal_photo_fixture(128).unwrap();
+            let initial = pensieve_application::TrainingConfig::default().rates;
+            let steps = 9_u32;
+            let schedule =
+                pensieve_engine::retrain::Schedule::with_position_decay(initial, steps, 0.05);
+            let prog_res = crate::ProgressiveResolutionConfig {
+                enabled: true,
+                coarse_scale: 0.5,
+                coarse_end_step: 3,
+                medium_scale: 0.75,
+                medium_end_step: 6,
+                min_source_edge: crate::MIN_PROGRESSIVE_SOURCE_EDGE,
+                min_scaled_edge: crate::MIN_PROGRESSIVE_SCALED_EDGE,
+            };
+            prog_res.validate().unwrap();
+
+            let mut continuous = brush
+                .photo_trainer(binding.run, model.clone().into())
+                .unwrap()
+                .with_progressive_resolution(prog_res)
+                .unwrap();
+            let mut cont_gate = continuous
+                .step_boundary(&gpu, binding.clone(), &views, schedule)
+                .unwrap();
+            let mut cut_state = None;
+            let mut cont_losses = Vec::with_capacity(steps as usize);
+            for step in 1..=steps {
+                let expected_size = match step {
+                    1..=3 => glam::UVec2::new(64, 64),
+                    4..=6 => glam::UVec2::new(96, 96),
+                    _ => glam::UVec2::new(128, 128),
+                };
+                if step > 1 {
+                    assert_eq!(
+                        cont_gate
+                            .preview_trainer()
+                            .unwrap()
+                            .active_size_for(glam::UVec2::new(128, 128)),
+                        expected_size
+                    );
+                }
+                cont_gate.begin_step().unwrap();
+                let report = cont_gate.finish_step().unwrap();
+                cont_gate.flush().unwrap();
+                if step >= 7 {
+                    assert_eq!(cont_gate.preview_trainer().unwrap().target_cache.len(), 0);
+                }
+                if step == 3 {
+                    cut_state = Some((cont_gate.capture().unwrap(), report));
+                }
+                cont_losses.push(report.loss);
+            }
+            let cont_final = cont_gate.capture().unwrap();
+            drop(cont_gate);
+            drop(continuous);
+
+            let (snap, cut_report) = cut_state.unwrap();
+            let mut resumed = brush
+                .photo_trainer(binding.run, model.into())
+                .unwrap()
+                .with_progressive_resolution(prog_res)
+                .unwrap();
+            let mut res_gate = resumed
+                .step_boundary(&gpu, binding, &views, schedule)
+                .unwrap();
+            res_gate.restore(snap, cut_report, None, None).unwrap();
+            assert_eq!(
+                res_gate
+                    .preview_trainer()
+                    .unwrap()
+                    .active_size_for(glam::UVec2::new(128, 128)),
+                glam::UVec2::new(96, 96)
+            );
+            for step in 4..=steps {
+                res_gate.begin_step().unwrap();
+                let report = res_gate.finish_step().unwrap();
+                res_gate.flush().unwrap();
+                assert!(
+                    (report.loss - cont_losses[step as usize - 1]).abs() < 1e-5,
+                    "multi-tile loss drift at step={step}: {} vs {}",
+                    report.loss,
+                    cont_losses[step as usize - 1]
+                );
+            }
+            let res_final = res_gate.capture().unwrap();
+            assert_eq!(res_gate.preview_trainer().unwrap().target_cache.len(), 0);
+            for (&a, &b) in res_final
+                .model
+                .transforms()
+                .iter()
+                .zip(cont_final.model.transforms())
+            {
+                assert!((a - b).abs() < 1e-5, "transform drift: {a} vs {b}");
+            }
+            drop(res_gate);
+            drop(resumed);
+        }
+
+        drop(brush);
+        gpu.handles().wait(None).unwrap();
+        let host = gpu.asset_store().cpu_ledger().snapshot();
+        let dev = gpu.ledger().snapshot();
+        assert_eq!(
+            (host.active, host.reserved, dev.active, dev.reserved),
+            (0, 0, 0, 0)
+        );
+    }
 }

@@ -352,6 +352,51 @@ pub(super) fn photo_rgb_loss(
     ))
 }
 
+/// Compute `(1 - w) * L1 + w * (1 - SSIM)` from a pre-packed RGBA8 `[r, g, b, 255]`
+/// host buffer sized `size.x * size.y`. Used by cached downsampled progressive
+/// resolution stages to avoid per-step disk decode and CPU image resampling.
+pub(super) fn photo_rgb_loss_from_packed_slice(
+    pred: Tensor<3>,
+    packed: &[i32],
+    size: UVec2,
+    ssim_weight: f32,
+) -> Result<Tensor<1>, Error> {
+    if size.x == 0 || size.y == 0 {
+        return Err("empty view image".into());
+    }
+    let w = size.x as usize;
+    let h = size.y as usize;
+    if packed.len() != w * h {
+        return Err("invalid packed RGB buffer size".into());
+    }
+    let effective_ssim = if size.x >= MIN_SSIM_SIDE && size.y >= MIN_SSIM_SIDE {
+        ssim_weight.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if effective_ssim == 0.0 && (size.x < MIN_SSIM_SIDE || size.y < MIN_SSIM_SIDE) {
+        let mut pixels = Vec::with_capacity(w * h * 3);
+        for &word in packed {
+            let [r, g, b, _] = word.to_le_bytes();
+            pixels.push(f32::from(r) / 255.0);
+            pixels.push(f32::from(g) / 255.0);
+            pixels.push(f32::from(b) / 255.0);
+        }
+        let target = Tensor::<3>::from_data(TensorData::new(pixels, [h, w, 3]), &pred.device());
+        return Ok((pred.slice(s![.., .., 0..3]) - target).abs().mean());
+    }
+    let gt_packed = Tensor::<2, Int>::from_data(
+        TensorData::new(packed.to_vec(), [h, w]),
+        &pred.device().inner(),
+    );
+    Ok(composite_rgb_loss_from_packed(
+        pred,
+        gt_packed,
+        size,
+        effective_ssim,
+    ))
+}
+
 pub(super) fn composite_rgb_loss_from_packed(
     pred: Tensor<3>,
     gt_packed: Tensor<2, Int>,

@@ -6,7 +6,7 @@ revision = "f0c682ccd370c4d1b7fa6ef60c02531587de82d2"
 brush = ["brush-async", "brush-cube", "brush-loss", "brush-render", "brush-scan", "brush-serde", "brush-serde-macros", "brush-sort"]
 # #294: promote Apache-2.0 brush-loss (zero LPIPS/weights) to default photo training.
 lock_sha256 = "c662a8a6da46d43a05f3808496fd3fe72e505c883114bca966ee726dbdc4fff3"
-inputs_sha256 = "568a6276368bdfc7eab2792fa20864d83e778db3327daf778ff18ce9bb54e2ba"
+inputs_sha256 = "2f55d3508d443b2214b1c044fa731ebaa0f724dffa13498be823fdef13f75de7"
 
 # UI-P1 Pack A, item 623. C7, C5 and B3 integrated inputs and regressions.
 [ui_p1_pack_a]

@@ -14,8 +14,9 @@ use crate::{
 };
 pub use config::{BatchConfig, JobConfig, TrainingQualityPreset, read_config};
 use pensieve_brush::{
-    BrushViewer, DEFAULT_PHOTO_SH_DEGREE, DensificationConfig, PhotoTrainer, SplatFields,
-    sh_coeffs_for_degree, sh_degree_interval_for_total_steps,
+    BrushViewer, DEFAULT_PHOTO_SH_DEGREE, DensificationConfig, PhotoTrainer,
+    ProgressiveResolutionConfig, SplatFields, sh_coeffs_for_degree,
+    sh_degree_interval_for_total_steps,
 };
 use pensieve_core::Cancellation;
 use pensieve_engine::{
@@ -525,7 +526,10 @@ fn train(
     let mut trainer = brush
         .photo_trainer(id, seed(&data.model))?
         .with_densification(DensificationConfig::for_total_steps(config.max_steps))?
-        .with_sh_degree_interval(sh_degree_interval_for_total_steps(config.max_steps));
+        .with_sh_degree_interval(sh_degree_interval_for_total_steps(config.max_steps))
+        .with_progressive_resolution(ProgressiveResolutionConfig::for_total_steps(
+            config.max_steps,
+        ))?;
     session.start()?;
     let mut queue = Queue::new(session);
     let schedule = photo_training_schedule(config, spatial_lr_scale(train_views));
@@ -1597,6 +1601,17 @@ mod tests {
                 active_sh_degree_for_step(total - 1, sh_interval, DEFAULT_PHOTO_SH_DEGREE),
                 DEFAULT_PHOTO_SH_DEGREE
             );
+
+            // A2: progressive coarse-to-fine resolution starts at 0.5x, steps up
+            // through 0.75x, and completes full SH3 and >= 55% of steps at 1.0x.
+            let prog_res = ProgressiveResolutionConfig::for_total_steps(total);
+            prog_res.validate().unwrap();
+            assert!(prog_res.enabled);
+            assert_eq!(prog_res.scale_for_step(0), 0.5);
+            assert_eq!(prog_res.scale_for_step(prog_res.coarse_end_step), 0.75);
+            assert_eq!(prog_res.scale_for_step(prog_res.medium_end_step), 1.0);
+            assert_eq!(prog_res.scale_for_step(total - 1), 1.0);
+            assert!(prog_res.medium_end_step <= sh_interval * DEFAULT_PHOTO_SH_DEGREE);
         }
         assert_eq!(TrainingQualityPreset::from_steps(10_000), None);
         assert_eq!(TrainingQualityPreset::from_steps(30_000), None);
