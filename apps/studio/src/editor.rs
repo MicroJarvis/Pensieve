@@ -155,11 +155,12 @@ impl Desktop {
         self.failed = false;
         self.message = if let Some(record) = self.state.pointer("/branch/record") {
             pensieve_ui::i18n::format(
-                "editor.started_run",
+                "editor.branch_started",
                 self.language,
                 &[
                     ("run", &record["run"].to_string()),
-                    ("points", &record["points"].to_string()),
+                    ("source", &self.state["branch"]["source_run"].to_string()),
+                    ("step", &self.state["branch"]["step"].to_string()),
                 ],
             )
             .unwrap_or_default()

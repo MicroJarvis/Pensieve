@@ -175,6 +175,7 @@ impl LineageSource {
 
 pub struct Run<'a> {
     source: Option<LineageSource>,
+    locked: bool,
     store: &'a RunStore<'a>,
     record: Record,
     trainer: FixedTrainer,
@@ -360,6 +361,7 @@ impl<'a> RunStore<'a> {
             self.brush.restore_fixed(state, record.schedule())?
         };
         Ok(Run {
+            locked: source.is_some(),
             source,
             store: self,
             record,
@@ -419,6 +421,7 @@ impl<'a> RunStore<'a> {
             Some((lineage, baseline)) => (Some(lineage), self.pin_source(baseline)?),
             None => (None, None),
         };
+        let locked = lineage.is_some();
         let r = dest.schedule.initial;
         let record = Record {
             schema: 1,
@@ -448,6 +451,7 @@ impl<'a> RunStore<'a> {
         delivery::commit(stage.path(), &self.path(dest.run))?;
         let _ = stage.keep();
         Ok(Run {
+            locked,
             source,
             store: self,
             record,
@@ -484,6 +488,19 @@ impl<'a> Run<'a> {
 
     pub fn record(&self) -> &Record {
         &self.record
+    }
+
+    /// Whether this run has a verified source lock. Resident branches also
+    /// carry a lineage pin, while a cold branch retains the sealed manifest
+    /// lock and its immutable checkpoint identity.
+    pub fn source_locked(&self) -> bool {
+        self.locked || self.source.is_some()
+    }
+
+    /// Digest of the immutable run manifest used by branch lineage checks.
+    pub fn record_sha256(&self) -> Result<String, Error> {
+        let path = self.validated_path()?;
+        Ok(sha(&read(&path.join("run.json"))?))
     }
     /// Opt in at the start of a run. The dataset owner supplies its immutable
     /// input digest. Resolve the branch exclusively from the verified store.

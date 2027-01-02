@@ -343,6 +343,19 @@ impl ModelRequest {
         self.evaluated.as_ref()
     }
 
+    /// Stable cache identity for a published scene evaluation. The parameter
+    /// plane addresses identify the immutable payload, while generation and
+    /// revision fence history branches that reuse numeric stack versions.
+    pub fn evaluation_identity(&self) -> Option<([usize; 3], u64, usize)> {
+        self.evaluated.as_ref().map(|scene| {
+            (
+                scene.parameter_identity(),
+                scene.generation(),
+                scene.revision_identity(),
+            )
+        })
+    }
+
     pub fn with_evaluated(
         mut self,
         evaluated: Arc<EvaluatedScene>,

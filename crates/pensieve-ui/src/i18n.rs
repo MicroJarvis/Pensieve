@@ -1357,6 +1357,11 @@ entries![
         "已开始运行 {run}，包含 {points} 个点。源数据已封存。",
         "Started run {run} with {points} points. Source sealed."
     ),
+    (
+        "editor.branch_started",
+        "已从源运行 {source} 发起分支 {run}。源检查点已锁定，分支位于第 {step} 步。",
+        "Branch {run} started from source run {source}. The source checkpoint is locked and the branch is at step {step}."
+    ),
     ("editor.published", "已发布 {format}", "Published {format}"),
     ("dock.edit_run", "编辑运行", "Edit Run"),
     ("inspector.title", "检查器", "Inspector"),

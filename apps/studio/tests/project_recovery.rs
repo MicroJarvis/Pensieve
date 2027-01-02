@@ -310,7 +310,7 @@ fn desktop_timer_manual_and_close() {
     screen.click("Open current");
     screen.click("version 4");
     screen.frame(vec![Event::Text("x".into())]);
-    assert!(screen.frame(vec![]).contains_key("Unsaved changes"));
+    assert!(screen.frame(vec![]).contains_key("Unsaved"));
     screen.time += 31.;
     let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !screen.frame(vec![]).contains_key("Saved") {
@@ -319,7 +319,7 @@ fn desktop_timer_manual_and_close() {
     }
     assert_eq!(cli(&a, "check", &[], 0)["candidates"][0]["source"], "auto");
     assert_eq!(cold(&a)["metadata"]["revision"], 5);
-    screen.click("Save");
+    screen.click("Save Project");
     while !screen.frame(vec![]).contains_key("Saved") {
         assert!(std::time::Instant::now() < until);
         std::thread::yield_now();

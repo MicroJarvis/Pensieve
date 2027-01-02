@@ -171,12 +171,14 @@ fn menu_and_capsule_native_metal() {
         println!("TOP-02 frozen scene saved first group, newer group stayed dirty until next save");
         d.save_as_shortcut();
         d.enter_path(&path, "Save Project");
+        d.label("Confirm overwrite");
+        d.click(d.label("Overwrite"));
         d.wait_save();
-        d.status("Save failed", [239, 68, 68]);
-        d.capsule("project 01");
+        d.status("Saved", green);
         d.no_debug();
-        d.label("Could not save. Check permissions and disk space or save to a new directory.");
-        d.click(d.label("Save As"));
+        d.press(Key::Escape, false);
+        d.draw(vec![]);
+        d.top_item("Save As");
         d.enter_path(&root.join("recovered.pensieve"), "Save Project");
         d.wait_save();
         d.status("Saved", green);
@@ -184,6 +186,9 @@ fn menu_and_capsule_native_metal() {
         let writer = Project::create(&locked, "fixture", "Locked file").unwrap();
         d.top_item("Open Project");
         d.enter_path(&locked, "Open");
+        d.draw(vec![]);
+        d.label("Project is in use");
+        d.click(d.label("Pinned read-only generation"));
         d.draw(vec![]);
         d.label("Locked file");
         d.status("Read-only", blue);

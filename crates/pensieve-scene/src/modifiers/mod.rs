@@ -431,6 +431,8 @@ pub struct ModifierEvaluator {
     revision: Arc<()>,
     cache: Vec<Option<Arc<Prefix>>>,
     last_stats: CacheStats,
+    evaluations: u64,
+    cache_hits: u64,
 }
 
 impl ModifierEvaluator {
@@ -456,6 +458,8 @@ impl ModifierEvaluator {
             revision: Arc::new(()),
             cache: Vec::new(),
             last_stats: CacheStats::default(),
+            evaluations: 0,
+            cache_hits: 0,
         }
     }
     pub fn source_version(&self) -> PointVersion {
@@ -469,6 +473,25 @@ impl ModifierEvaluator {
     }
     pub fn stack_version(&self) -> u64 {
         self.stack_version
+    }
+
+    /// Monotone modifier generation used by scene and renderer cache keys.
+    pub fn generation(&self) -> u64 {
+        self.stack_version
+    }
+
+    /// Process-local identity of the current modifier revision. Numeric
+    /// generations can repeat after history checkout, so async consumers use
+    /// this identity together with `generation`.
+    pub fn revision_identity(&self) -> usize {
+        Arc::as_ptr(&self.revision) as usize
+    }
+
+    /// Return total evaluations and evaluations served entirely from the
+    /// prefix cache. This is intentionally lightweight and suitable for
+    /// release diagnostics and Metal integration assertions.
+    pub fn evaluation_counts(&self) -> (u64, u64) {
+        (self.evaluations, self.cache_hits)
     }
 
     /// Restore the published stack version while replaying an already
@@ -653,6 +676,7 @@ impl ModifierEvaluator {
     }
 
     pub fn evaluate(&mut self, points: &AssetPoints) -> Result<EvaluatedScene, ModifierError> {
+        self.evaluations = self.evaluations.saturating_add(1);
         self.refresh_source(points)?;
         let prefix = self.cache.len();
         let mut output = None;
@@ -692,6 +716,9 @@ impl ModifierEvaluator {
             reused_nodes: if self.enabled { prefix } else { 0 },
             invalidated_from: (!staged.is_empty()).then_some(prefix),
         };
+        if staged.is_empty() && (self.enabled || self.nodes.is_empty()) {
+            self.cache_hits = self.cache_hits.saturating_add(1);
+        }
         self.cache.extend(staged);
         Ok(result)
     }

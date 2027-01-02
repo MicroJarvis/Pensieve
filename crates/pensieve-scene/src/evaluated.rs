@@ -90,6 +90,21 @@ impl EvaluatedScene {
     pub fn stack_version(&self) -> u64 {
         self.stack_version
     }
+
+    /// Serialized scene generation, equivalent to the modifier stack
+    /// generation that produced this publication.
+    pub fn generation(&self) -> u64 {
+        self.stack_version
+    }
+
+    /// Identity of the modifier publication that produced this scene. The
+    /// pointer is process-local and is intended for cache keys and audits,
+    /// while `stack_version` remains the serialized generation number.
+    pub fn revision_identity(&self) -> usize {
+        self.revision
+            .as_ref()
+            .map_or(0, |revision| Arc::as_ptr(revision) as usize)
+    }
     pub fn ids(&self) -> &[StablePointId] {
         &self.source.ids
     }

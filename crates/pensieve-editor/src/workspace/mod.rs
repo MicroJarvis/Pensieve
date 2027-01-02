@@ -381,6 +381,9 @@ impl Session<'_> {
         let mut value = json!({
             "run": self.run.record().run, "step":session.completed_steps(),
             "checkpoint_sha256":self.run.checkpoint_sha256()?,
+            "source_run": self.run.record().run,
+            "source_run_locked": self.lock.is_some(),
+            "source_record_sha256": self.run.record_sha256()?,
             "instance":self.target.instance.0, "source":scene.source_version(),
             "training":format!("{:?}",session.state()), "completed":self.completed(),
             "phase":format!("{:?}",scheduler.phase()), "epoch":self.epoch,
@@ -526,6 +529,10 @@ impl Session<'_> {
                         return Ok(result);
                     }
                     Action::Retrain { run, asset, steps } => {
+                        let source_run = self.run.record().run;
+                        let source_step = frame.snapshot.training_step;
+                        let source_checkpoint_sha256 = self.run.checkpoint_sha256()?;
+                        let source_record_sha256 = self.run.record_sha256()?;
                         let mut schedule = self.run.record().schedule();
                         schedule.steps = steps;
                         let id = TrainingRunId(run);
@@ -543,13 +550,32 @@ impl Session<'_> {
                             &Cancellation::default(),
                         )?;
                         let seal = self.store.verify_baseline(id)?;
+                        if seal.source_run != source_run
+                            || seal.step != source_step
+                            || seal.checkpoint_sha256 != source_checkpoint_sha256
+                            || seal.source_record_sha256 != source_record_sha256
+                        {
+                            return Err(
+                                "source checkpoint changed during branch publication".into()
+                            );
+                        }
                         let initial = branch
                             .trainer()
                             .checkpoint()
                             .map_err(|e| format!("branch checkpoint: {e:?}"))?;
                         let mut result = self.state()?;
+                        if !branch.source_locked() {
+                            return Err("branch source is not locked".into());
+                        }
                         result["branch"] = json!({
                             "record":branch.record(),"seal":seal,"step":initial.completed,
+                            "source_run": source_run,
+                            "source_step": source_step,
+                            "source_checkpoint_sha256": source_checkpoint_sha256,
+                            "source_record_sha256": source_record_sha256,
+                            "source_locked": branch.source_locked(),
+                            "topology": "fixed",
+                            "step_boundary": {"step": initial.completed, "state": "ready"},
                             "initial":planes(&initial.model),"shapes":branch.trainer().parameter_shapes(),
                             "statistics":initial.statistics.each_ref().map(|p|&p.shape),
                             "adam":initial.adam.is_some()

@@ -39,6 +39,29 @@ fn stack(p: &AssetPoints) -> ModifierEvaluator {
     s
 }
 
+#[test]
+fn repeated_generation_reuses_prefix_and_exposes_revision_identity() {
+    let p = points();
+    let mut stack = stack(&p);
+    let first = stack.evaluate(&p).unwrap();
+    let first_revision = stack.revision_identity();
+    assert_eq!(stack.evaluation_counts(), (1, 0));
+    let second = stack.evaluate(&p).unwrap();
+    assert_eq!(stack.evaluation_counts(), (2, 1));
+    assert_eq!(first.generation(), second.generation());
+    assert_eq!(first.revision_identity(), second.revision_identity());
+    assert_eq!(first_revision, second.revision_identity());
+    assert_eq!(stack.cache_stats().recomputed_nodes, 0);
+    assert_eq!(stack.cache_stats().reused_nodes, 2);
+    stack
+        .set_modifier(A, Modifier::translate([2., 0., 0.]).unwrap())
+        .unwrap();
+    let changed = stack.evaluate(&p).unwrap();
+    assert_ne!(changed.revision_identity(), first_revision);
+    assert_eq!(stack.evaluation_counts(), (3, 1));
+    assert_eq!(stack.cache_stats().recomputed_nodes, 2);
+}
+
 // Check the live and history copies around every successful evaluation.
 fn evaluate(
     s: &mut ModifierEvaluator,

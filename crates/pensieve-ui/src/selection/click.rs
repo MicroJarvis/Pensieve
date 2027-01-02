@@ -2321,6 +2321,13 @@ impl ClickViewport {
             ui.id().with("point selection"),
             egui::Sense::click_and_drag(),
         );
+        // Cancellation must clear an in-progress gesture even when the
+        // displayed frame is still reusable or a replacement frame is not
+        // ready yet. Otherwise a cached preview can survive Escape, right
+        // click, focus loss, or PointerGone for one or more frames.
+        if ui.input(|input| input.events.iter().any(cancels)) {
+            self.cancel_gesture();
+        }
         if let Err(error) = self.validate_host(gpu) {
             self.cancel_gesture();
             return Err(error);

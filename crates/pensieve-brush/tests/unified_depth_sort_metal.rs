@@ -136,7 +136,12 @@ fn evaluated(v: &Viewer, node: SceneNodeId) -> Arc<pensieve_scene::EvaluatedScen
 }
 
 fn request(v: &Viewer) -> ModelRequest {
-    let mut request = v.scene_request(SIZE).unwrap().with_camera(camera());
+    let mut request = v
+        .scene_request(SIZE)
+        .unwrap_or_else(|| {
+            ModelRequest::from_instances(v.project().unwrap(), v.preview(), [], SIZE).unwrap()
+        })
+        .with_camera(camera());
     for node in [A, B] {
         if request.instances().unwrap().iter().any(|i| i.node == node) {
             request = request
