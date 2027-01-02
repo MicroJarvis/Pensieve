@@ -8,6 +8,7 @@ use pensieve_reconstruction::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
     io,
     path::{Component, Path, PathBuf},
 };
@@ -85,6 +86,8 @@ pub enum MediaKind {
     Image,
     Mask,
 }
+
+pub type DatasetReconnect = (String, PathBuf, BTreeMap<(ImageId, MediaKind), String>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaProblem {
@@ -320,35 +323,97 @@ impl Project {
         &mut self,
         id: &str,
         root: &Path,
-        mut renamed: BTreeMap<(ImageId, MediaKind), String>,
+        renamed: BTreeMap<(ImageId, MediaKind), String>,
     ) -> Result<()> {
-        let mut index = self.dataset(id)?.index;
-        index.root = match root.canonicalize() {
-            Ok(path) => path,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                std::path::absolute(root).map_err(ProjectError::from)?
-            }
-            Err(error) => return Err(error.into()),
-        };
-        for r in &mut index.references {
-            for (kind, file) in [
-                (MediaKind::Image, Some(&mut r.image)),
-                (MediaKind::Mask, r.mask.as_mut()),
-            ] {
-                if let Some(file) = file
-                    && let Some(path) = renamed.remove(&(r.image_id, kind))
-                {
-                    file.relative = path;
+        self.reconnect_datasets(vec![(id.to_owned(), root.to_owned(), renamed)])
+    }
+
+    /// Reconnect several datasets as one directory exchange. Every candidate
+    /// is decoded before the staged datasets directory becomes visible, so a
+    /// failed match cannot leave a partially updated project.
+    pub fn reconnect_datasets(&mut self, updates: Vec<DatasetReconnect>) -> Result<()> {
+        self.reconnect_datasets_inner(updates, true)
+    }
+
+    /// Restore a previously recorded mapping without requiring the old media
+    /// root to still exist. This is the undo/redo path and intentionally keeps
+    /// the original SHA-256 references for a later reconnect.
+    pub fn restore_dataset_mappings(&mut self, updates: Vec<DatasetReconnect>) -> Result<()> {
+        self.reconnect_datasets_inner(updates, false)
+    }
+
+    fn reconnect_datasets_inner(
+        &mut self,
+        updates: Vec<DatasetReconnect>,
+        verify_media: bool,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.guard_legacy_write()?;
+        if self.metadata.format_version != crate::FORMAT_VERSION {
+            return Err(ProjectError::Invalid("migrate before editing"));
+        }
+        let mut indexes = Vec::with_capacity(updates.len());
+        for (id, root, mut renamed) in updates {
+            let dataset = self.dataset(&id)?;
+            let mut index = dataset.index().clone();
+            index.root = match root.canonicalize() {
+                Ok(path) => path,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    std::path::absolute(root).map_err(ProjectError::from)?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            for reference in &mut index.references {
+                for (kind, file) in [
+                    (MediaKind::Image, Some(&mut reference.image)),
+                    (MediaKind::Mask, reference.mask.as_mut()),
+                ] {
+                    if let Some(file) = file
+                        && let Some(path) = renamed.remove(&(reference.image_id, kind))
+                    {
+                        file.relative = path;
+                    }
                 }
             }
+            if !renamed.is_empty() {
+                return Err(ProjectError::Invalid("unknown media reference"));
+            }
+            index.validate(&id)?;
+            if verify_media {
+                let mut manifest = dataset.manifest().clone();
+                for (image, reference) in manifest.images.iter_mut().zip(&index.references) {
+                    image.original.path.clone_from(&reference.image.relative);
+                    image.mask = reference.mask.as_ref().map(|mask| Raster {
+                        path: mask.relative.clone(),
+                        ..image.original.clone()
+                    });
+                }
+                Dataset {
+                    index: index.clone(),
+                    manifest,
+                }
+                .reconstruction()?;
+            }
+            indexes.push((id, index));
         }
-        if !renamed.is_empty() {
-            return Err(ProjectError::Invalid("unknown media reference"));
+
+        let parent = self.root.join(DATASETS);
+        let stage = crate::storage::stage(&self.root)?;
+        crate::storage::copy_tree(&parent, stage.path())?;
+        for (id, index) in indexes {
+            let path = stage.path().join(id).join(INDEX);
+            fs::remove_file(&path)?;
+            write_json(&path, &index)?;
         }
-        self.save_record(DATASETS, id, &[INDEX], |_, _, dir| {
-            write_json(&dir.join(INDEX), &index)?;
-            read(dir, id)?.reconstruction()?;
-            Ok(())
-        })
+        File::open(stage.path())?.sync_all()?;
+        self.revalidate()?;
+        crate::storage::publish(stage.path(), &parent, true)?;
+        if let Err(error) = crate::storage::sync_parent(&parent) {
+            let _ = stage.keep();
+            return Err(error);
+        }
+        Ok(())
     }
 }

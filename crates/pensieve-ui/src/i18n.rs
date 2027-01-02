@@ -393,6 +393,11 @@ entries![
         "Cancel and keep mappings"
     ),
     (
+        "project.media_reconnect_pending",
+        "正在选择媒体根目录",
+        "Media root selection is in progress"
+    ),
+    (
         "project.media_reconnect_failed",
         "媒体重连失败，请按新数据集重新导入。",
         "Media reconnect failed. Import a new dataset instead."

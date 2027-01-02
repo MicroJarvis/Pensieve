@@ -1299,7 +1299,9 @@ impl Studio {
             } else {
                 self.tr("project.recovery_current_missing")
             });
-            ui.label(self.tr("project.recovery_previous_hint"));
+            if !read_only {
+                ui.label(self.tr("project.recovery_previous_hint"));
+            }
             for candidate in &candidates {
                 let label = pensieve_ui::i18n::format(
                     "project.recovery_candidate",
@@ -1457,8 +1459,20 @@ impl Studio {
                 )
                 .unwrap(),
             );
-            if ui.button(self.tr("project.media_reconnect_pick")).clicked() {
+            let pick_response = ui.add_enabled(
+                !self.media_picker,
+                egui::Button::new(self.tr("project.media_reconnect_pick")),
+            );
+            if !pick_response.enabled() {
+                pick_response.on_disabled_hover_text(self.tr("project.media_reconnect_pending"));
+            } else if pick_response.clicked() {
                 pick = true;
+            }
+            if self.shell.warning == Some("project.media_reconnect_failed") {
+                ui.colored_label(
+                    egui::Color32::from_rgb(248, 113, 113),
+                    self.tr("project.media_reconnect_failed"),
+                );
             }
             if ui
                 .button(self.tr("project.media_reconnect_cancel"))
@@ -1473,8 +1487,9 @@ impl Studio {
         }
         if cancel {
             self.media_prompt = None;
-            self.dialogs.close();
+            self.media_picker = false;
             self.dialog_active = false;
+            self.shell.warning = None;
             ctx.request_repaint();
         }
         true
@@ -2009,7 +2024,6 @@ pub(crate) struct Studio {
 
 #[cfg(test)]
 struct MetalTestLock {
-    path: PathBuf,
     _file: std::fs::File,
     _process: std::sync::MutexGuard<'static, ()>,
 }
@@ -2018,7 +2032,10 @@ struct MetalTestLock {
 impl MetalTestLock {
     fn acquire() -> Self {
         static PROCESS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let process = PROCESS_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+        let process = PROCESS_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let path = std::env::temp_dir().join("pensieve-studio-metal.lock");
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -2030,7 +2047,6 @@ impl MetalTestLock {
         file.lock()
             .unwrap_or_else(|error| panic!("cannot lock Studio Metal test lock: {error}"));
         Self {
-            path,
             _file: file,
             _process: process,
         }
@@ -2041,7 +2057,6 @@ impl MetalTestLock {
 impl Drop for MetalTestLock {
     fn drop(&mut self) {
         let _ = self._file.unlock();
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -3380,23 +3395,22 @@ impl Studio {
 
     #[cfg(test)]
     #[allow(dead_code)]
-    pub(crate) fn test_choose_busy_read_only(&mut self) -> bool {
-        let Some(prompt) = self.busy_prompt.take() else {
-            return false;
-        };
-        match Mounted::open_read_only(prompt.path) {
-            Ok(mounted) => {
-                self.finish_mount(mounted);
-                true
-            }
-            Err(_) => false,
-        }
+    pub(crate) fn test_mount_document(&mut self, path: PathBuf) {
+        self.clear_document();
+        self.mount_document(path);
     }
 
     #[cfg(test)]
     #[allow(dead_code)]
     pub(crate) fn test_begin_project_save(&mut self, path: Option<PathBuf>) -> bool {
         self.begin_save(path, false, SaveSource::Manual)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_force_autosave_due(&mut self) {
+        self.document.autosave_last = None;
+        self.document.autosave_scene = None;
     }
 
     #[cfg(test)]
@@ -3424,6 +3438,14 @@ impl Studio {
             .mounted
             .as_ref()
             .map(|mounted| mounted.external)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_recovery_prompt_candidates(&self) -> Option<usize> {
+        self.recovery_prompt
+            .as_ref()
+            .map(|prompt| prompt.candidates.len())
     }
 
     #[cfg(test)]
@@ -3472,6 +3494,9 @@ impl Studio {
         &mut self,
         root: &std::path::Path,
     ) -> Result<usize, ProjectError> {
+        if self.scene_read_only() {
+            return Err(ProjectError::Busy);
+        }
         let root = root.canonicalize().map_err(ProjectError::from)?;
         if !root.is_dir() {
             return Err(ProjectError::Invalid("media root missing"));
@@ -3565,19 +3590,24 @@ impl Studio {
             let mut count = 0;
             let project = Arc::get_mut(lease).ok_or(ProjectError::Busy)?;
             let mut after = Vec::new();
-            for (id, renamed) in plans {
+            for (id, renamed) in &plans {
                 count += renamed.len();
                 let mappings = renamed
                     .iter()
                     .map(|((image_id, kind), relative)| ((image_id.0, *kind), relative.clone()))
                     .collect();
-                project.reconnect_dataset(&id, &root, renamed)?;
                 after.push(MediaDatasetState {
-                    id,
+                    id: id.clone(),
                     root: root.clone(),
                     mappings,
                 });
             }
+            project.reconnect_datasets(
+                plans
+                    .into_iter()
+                    .map(|(id, renamed)| (id, root.clone(), renamed))
+                    .collect(),
+            )?;
             mounted.workspace = project.load_scene()?;
             mounted.metadata = project.metadata().clone();
             (count, MediaReconnectCommand { before, after })
@@ -3601,6 +3631,7 @@ impl Studio {
             .as_mut()
             .ok_or(ProjectError::Invalid("project lease missing"))?;
         let project = Arc::get_mut(lease).ok_or(ProjectError::Busy)?;
+        let mut updates = Vec::new();
         for state in states {
             let dataset = project.dataset(&state.id)?;
             let mappings = state
@@ -3617,14 +3648,18 @@ impl Studio {
                     Ok(((image_id, *kind), relative.clone()))
                 })
                 .collect::<Result<std::collections::BTreeMap<_, _>, ProjectError>>()?;
-            project.reconnect_dataset(&state.id, &state.root, mappings)?;
+            updates.push((state.id.clone(), state.root.clone(), mappings));
         }
+        project.restore_dataset_mappings(updates)?;
         mounted.workspace = project.load_scene()?;
         mounted.metadata = project.metadata().clone();
         Ok(())
     }
 
     pub(crate) fn media_history_step(&mut self, undo: bool) -> bool {
+        if self.scene_read_only() {
+            return false;
+        }
         let Some(command) = (if undo {
             self.media_undo.pop()
         } else {
@@ -4746,7 +4781,9 @@ impl Studio {
                     }
                 }
                 pensieve_studio::dialogs::Outcome::Cancelled
-                | pensieve_studio::dialogs::Outcome::CancelledOrUnavailable => {}
+                | pensieve_studio::dialogs::Outcome::CancelledOrUnavailable => {
+                    self.shell.warning = None;
+                }
                 pensieve_studio::dialogs::Outcome::BackendUnavailable => {
                     self.shell.warning = Some("picker.unavailable");
                 }
@@ -5376,12 +5413,12 @@ impl eframe::App for Studio {
         self.poll_save(ui.ctx());
         self.maybe_autosave(ui.ctx());
         self.poll_welcome_dialog(ui.ctx());
-        if self.project_recovery_card(ui.ctx()) || self.busy_project_card(ui.ctx()) {
-            return;
-        }
-        if self.media_reconnect_card(frame, ui.ctx()) {
-            return;
-        }
+        // Recovery and media cards are overlays on the dark-room shell. Keep
+        // the shell and its warning bar visible underneath instead of
+        // returning early to an empty frame.
+        let _recovery_card = self.project_recovery_card(ui.ctx());
+        let _busy_card = self.busy_project_card(ui.ctx());
+        let _media_card = self.media_reconnect_card(frame, ui.ctx());
         if let Some(session) = &mut self.export {
             session.poll();
         }

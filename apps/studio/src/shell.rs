@@ -1355,10 +1355,20 @@ impl Studio {
                 .selections
                 .values()
                 .any(|selection| selection.can_redo());
+        let media_undo = !self.media_undo.is_empty();
+        let media_redo = !self.media_redo.is_empty();
         let can_undo = !read_only
-            && (self.scene_bridge.undo_len() > 0 || merge_undo || document_undo || selection_undo);
+            && (self.scene_bridge.undo_len() > 0
+                || merge_undo
+                || document_undo
+                || selection_undo
+                || media_undo);
         let can_redo = !read_only
-            && (self.scene_bridge.redo_len() > 0 || merge_redo || document_redo || selection_redo);
+            && (self.scene_bridge.redo_len() > 0
+                || merge_redo
+                || document_redo
+                || selection_redo
+                || media_redo);
         let point_selection = self
             .active
             .or_else(|| self.viewer.preview())
@@ -2236,7 +2246,7 @@ impl Studio {
         true
     }
 
-    fn clear_document(&mut self) -> bool {
+    pub(super) fn clear_document(&mut self) -> bool {
         self.clear_document_state(true)
     }
 
@@ -2252,6 +2262,19 @@ impl Studio {
 
     pub(super) fn mount_document(&mut self, path: PathBuf) {
         let requested_path = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from("."));
+        // Lock contention is the first-class opening decision. Inspecting
+        // recovery candidates before trying the writer would otherwise hide
+        // DLG-10 behind DLG-09 while another Studio still owns the project.
+        match pensieve_project::Project::open(&requested_path) {
+            Err(pensieve_project::ProjectError::Busy) => {
+                self.busy_prompt = Some(super::BusyPrompt {
+                    path: requested_path,
+                });
+                return;
+            }
+            Ok(project) => drop(project),
+            Err(_) => {}
+        }
         if self.recovery_bypass.take().as_ref() != Some(&requested_path) {
             match pensieve_project::Project::startup(&requested_path) {
                 Ok(pensieve_project::save_generation::Startup::ReadOnly(_)) => {
@@ -2288,22 +2311,25 @@ impl Studio {
                         pensieve_project::Project,
                     >::check(&requested_path)
                     {
-                        let candidates = recovery
-                            .report()
-                            .candidates
-                            .iter()
-                            .filter(|candidate| {
-                                candidate.healthy
+                        let current_is_recovery =
+                            recovery.report().candidates.iter().any(|candidate| {
+                                candidate.current
+                                    && candidate.healthy
                                     && candidate.source.is_some_and(|source| {
                                         matches!(
                                             source,
                                             super::SaveSource::Auto | super::SaveSource::Close
                                         )
                                     })
-                            })
+                            });
+                        let candidates = recovery
+                            .report()
+                            .candidates
+                            .iter()
+                            .filter(|candidate| candidate.healthy)
                             .cloned()
                             .collect::<Vec<_>>();
-                        if !candidates.is_empty() {
+                        if current_is_recovery && !candidates.is_empty() {
                             self.recovery_prompt = Some(super::RecoveryPrompt {
                                 path: requested_path,
                                 candidates,
@@ -2386,7 +2412,7 @@ impl Studio {
                     self.document.saved = Some(scene.clone());
                     self.document.autosave_scene = Some(scene);
                     self.document.autosave_last = Some(Instant::now());
-                    if missing > 0 {
+                    if missing > 0 && !self.document.mounted.as_ref().is_some_and(|m| m.reader) {
                         self.media_prompt = Some(super::MediaPrompt { missing });
                     }
                     self.targets.adopt_viewer_selection(&self.viewer);

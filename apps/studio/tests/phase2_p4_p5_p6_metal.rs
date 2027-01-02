@@ -16,6 +16,7 @@ use pensieve_gpu::Source;
 use pensieve_project::{MediaKind, Project, Workflow, save_generation::Startup};
 use pensieve_scene::{AssetId, AssetPoints};
 use std::{
+    collections::BTreeMap,
     io::Write,
     path::Path,
     sync::Arc,
@@ -31,6 +32,24 @@ fn model() -> PackedGaussians {
         vec![0.3],
     )
     .unwrap()
+}
+
+fn tree_bytes(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    fn visit(path: &Path, out: &mut BTreeMap<std::path::PathBuf, Vec<u8>>) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                visit(&path, out);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                out.insert(path, bytes);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    visit(root, &mut out);
+    out
 }
 
 fn populated_project(path: &Path) {
@@ -166,20 +185,71 @@ impl Harness {
         }
     }
 
-    fn frame(&mut self) {
+    fn draw(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(960., 640.),
             )),
             time: Some(self.context.cumulative_frame_nr() as f64 * 0.016),
+            events,
             ..Default::default()
         };
         let mut input = input;
         self.studio.raw_input_hook(&self.context, &mut input);
-        let _ = self
+        let mut output = self
             .context
             .run_ui(input, |ui| self.studio.ui(ui, &mut self.frame));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn frame(&mut self) {
+        let _ = self.draw(Vec::new());
+    }
+
+    fn click(&mut self, label: &str) {
+        let output = self.draw(Vec::new());
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().contains(label) => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label} in frame output"));
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = self.draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+        let _ = self.draw(vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+
+    fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        let _ = self.draw(vec![egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]);
+        let _ = self.draw(vec![egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: false,
+            repeat: false,
+            modifiers,
+        }]);
     }
 
     fn settle_save(&mut self) {
@@ -249,9 +319,9 @@ fn phase2_p4_p5_p6_real_metal_frames() {
     drop(reader);
 
     let mut h = Harness::new();
-    h.studio.test_open_project(project.clone());
+    h.studio.test_mount_document(project.clone());
     h.frame();
-    assert!(h.studio.test_choose_busy_read_only());
+    h.click("Pinned read-only generation");
     h.frame();
     assert!(h.studio.test_error_is_none());
     assert_eq!(h.studio.viewer.rows().len(), 2);
@@ -356,6 +426,265 @@ fn phase2_p4_p5_p6_real_metal_frames() {
         Project::startup(&clone).unwrap(),
         Startup::ReadOnly(_)
     ));
+}
+
+#[test]
+fn phase2_p4_recovery_card_verified_candidates_and_double_damage() {
+    if std::env::var_os("PENSIEVE_P4_RECOVERY_CHILD").is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "phase2_p4_recovery_card_verified_candidates_and_double_damage",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PENSIEVE_P4_RECOVERY_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "isolated recovery test failed\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("recovery.pensieve");
+    populated_project(&project);
+
+    let mut h = Harness::new();
+    h.studio.test_mount_document(project.clone());
+    h.frame();
+    assert_eq!(h.studio.test_project_external(), Some(false));
+    assert!(h.studio.test_begin_project_save(None));
+    h.settle_save();
+    assert!(h.studio.test_project_failure().is_none());
+    h.studio.test_force_autosave_due();
+    h.frame();
+    h.settle_save();
+    assert!(h.studio.test_project_failure().is_none());
+
+    let pointer: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(project.join("project.json")).unwrap()).unwrap();
+    let report = pensieve_application::save_generation::Recovery::<Project>::check(&project)
+        .unwrap()
+        .report()
+        .candidates
+        .clone();
+    assert!(
+        report.iter().any(|candidate| {
+            candidate.current
+                && candidate.source == Some(pensieve_application::save_generation::Source::Auto)
+        }),
+        "recovery candidates: {report:?}"
+    );
+    let current = pointer["current"]["generation"].as_i64().unwrap();
+    let before_cancel = tree_bytes(&project);
+    h.studio.test_mount_document(project.clone());
+    assert!(
+        h.studio.test_recovery_prompt_candidates().is_some(),
+        "recovery prompt was not created"
+    );
+    let _ = h.draw(Vec::new());
+    let output = h.draw(Vec::new());
+    let text = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        text.iter().any(|text| text.contains("Autosave")),
+        "recovery UI text: {text:?}"
+    );
+    assert!(text.iter().any(|text| text.contains("Manual · stable")));
+    assert!(
+        text.iter()
+            .any(|text| text.contains("Cancel and keep files"))
+    );
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert_eq!(before_cancel, tree_bytes(&project));
+
+    h.studio.test_mount_document(project.clone());
+    h.click(&format!("Generation {current}"));
+    h.frame();
+    assert!(h.studio.test_project_failure().is_none());
+
+    let generations = project.with_extension("pensieve.generations");
+    let previous = std::fs::read_dir(&generations)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".pensieve"))
+                .and_then(|name| name.parse::<i64>().ok())
+        })
+        .filter(|generation| *generation != current)
+        .max()
+        .expect("retained predecessor generation");
+    for generation in [current, previous] {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(
+                generations
+                    .join(format!("{generation}.pensieve"))
+                    .join("project.db"),
+            )
+            .unwrap()
+            .write_all(b"corrupt-double-damage")
+            .unwrap();
+    }
+    let before_read_only = tree_bytes(&project);
+    h.studio.test_mount_document(project.clone());
+    let _ = h.draw(Vec::new());
+    let output = h.draw(Vec::new());
+    let text = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        text.iter()
+            .any(|text| text.contains("No verified generation")),
+        "read-only recovery UI text: {text:?}"
+    );
+    assert!(
+        !text
+            .iter()
+            .any(|text| text.contains("Recovering a previous version"))
+    );
+    h.key(egui::Key::Escape, egui::Modifiers::NONE);
+    assert_eq!(before_read_only, tree_bytes(&project));
+    h.finish();
+}
+
+#[test]
+fn phase2_p6_real_media_dialog_cancel_wrong_hash_and_undo_redo() {
+    if std::env::var_os("PENSIEVE_P6_MEDIA_CHILD").is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "phase2_p6_real_media_dialog_cancel_wrong_hash_and_undo_redo",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("PENSIEVE_P6_MEDIA_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "isolated media test failed\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("media-dialog.pensieve");
+    let old = root.path().join("old-media");
+    let moved = root.path().join("moved-media");
+    let wrong = root.path().join("wrong-media");
+    let png = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0x0f, 0x00, 0x01, 0x05, 0x01, 0x01, 0x27, 0x18, 0xe3, 0x66, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let mask = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3a,
+        0x7e, 0x9b, 0x55, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x48, 0xaf, 0xa4, 0x71, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    media_project(&project, &old, &png, &mask);
+    std::fs::create_dir_all(moved.join("renamed")).unwrap();
+    std::fs::copy(old.join("images/one.png"), moved.join("renamed/frame.png")).unwrap();
+    std::fs::copy(old.join("masks-one.png"), moved.join("renamed/mask.png")).unwrap();
+    std::fs::create_dir_all(&wrong).unwrap();
+    std::fs::write(wrong.join("wrong.png"), b"wrong hash").unwrap();
+    std::fs::remove_dir_all(&old).unwrap();
+
+    let before = tree_bytes(&project);
+    let mut h = Harness::new();
+    h.studio.test_mount_document(project.clone());
+    let _ = h.draw(Vec::new());
+    let output = h.draw(Vec::new());
+    assert!(output.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) => text.galley.text().contains("Reconnect media"),
+        _ => false,
+    }));
+
+    h.studio
+        .test_set_picker(pensieve_studio::dialogs::Outcome::Selected(wrong.clone()));
+    h.click("Choose media root");
+    let output = h.draw(Vec::new());
+    assert!(output.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) => text.galley.text().contains("Import a new dataset instead"),
+        _ => false,
+    }));
+    assert_eq!(before, tree_bytes(&project));
+
+    h.click("Cancel and keep mappings");
+    assert_eq!(before, tree_bytes(&project));
+    h.studio.test_mount_document(project.clone());
+    h.frame();
+    h.frame();
+    h.studio
+        .test_set_picker(pensieve_studio::dialogs::Outcome::Cancelled);
+    h.click("Choose media root");
+    assert!(
+        h.draw(Vec::new())
+            .shapes
+            .iter()
+            .any(|shape| match &shape.shape {
+                egui::Shape::Text(text) => text.galley.text().contains("Reconnect media"),
+                _ => false,
+            })
+    );
+    h.click("Cancel and keep mappings");
+    assert_eq!(before, tree_bytes(&project));
+
+    h.studio.test_mount_document(project.clone());
+    h.frame();
+    h.frame();
+    h.studio
+        .test_set_picker(pensieve_studio::dialogs::Outcome::Selected(moved.clone()));
+    h.click("Choose media root");
+    h.frame();
+    assert_eq!(h.studio.test_missing_media().unwrap(), 0);
+    assert_ne!(before, tree_bytes(&project));
+
+    h.key(
+        egui::Key::Z,
+        egui::Modifiers {
+            command: true,
+            ..egui::Modifiers::NONE
+        },
+    );
+    h.frame();
+    assert_eq!(h.studio.test_missing_media().unwrap(), 2);
+    h.key(
+        egui::Key::Z,
+        egui::Modifiers {
+            command: true,
+            shift: true,
+            ..egui::Modifiers::NONE
+        },
+    );
+    h.frame();
+    assert_eq!(h.studio.test_missing_media().unwrap(), 0);
+    assert!(h.studio.test_project_failure().is_none());
+    h.finish();
 }
 
 #[test]
