@@ -282,6 +282,21 @@ fn phase2_p7_p8_p9_real_darkroom_metal_paths() {
     harness.key(egui::Key::Escape);
     assert!(harness.studio.test_error_is_none());
 
+    // Switch the production shell to Chinese and assert the rendered dark
+    // room text, rather than inspecting the catalog in memory only.
+    harness.studio.preferences.language = pensieve_ui::i18n::Language::Zh;
+    harness.click("历史");
+    harness.frame();
+    let zh_text = harness.text();
+    assert!(zh_text.iter().any(|item| item.contains("训练运行与分支")));
+    assert!(
+        zh_text
+            .iter()
+            .any(|item| item.contains("当前工程没有训练运行"))
+    );
+    harness.studio.preferences.language = pensieve_ui::i18n::Language::En;
+    harness.frame();
+
     // Remove the source asset after opening the valid scene. Remount preflight
     // rejects it before GPU instantiation and keeps the existing empty scene
     // and history intact.

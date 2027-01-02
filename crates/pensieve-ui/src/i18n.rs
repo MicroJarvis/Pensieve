@@ -84,6 +84,11 @@ entries![
         "任务未完成。",
         "The task is not finished."
     ),
+    (
+        "exit.safe_checkpoint_failed",
+        "训练尚未安全落盘，窗口保持打开。",
+        "Training could not be safely checkpointed. The window remains open."
+    ),
     ("picker.model", "3DGS 模型", "3DGS model"),
     ("picker.project", "Pensieve 工程", "Pensieve project"),
     ("picker.video", "视频", "Video"),
@@ -449,6 +454,16 @@ entries![
     ),
     ("runs.ancestry", "血缘：{chain}", "Lineage: {chain}"),
     ("runs.resume", "继续训练", "Resume training"),
+    (
+        "runs.resume_loaded",
+        "已加载 Run {id} 的检查点 {step}，训练面板已启动。",
+        "Loaded checkpoint {step} from Run {id}; the training panel is ready."
+    ),
+    (
+        "runs.resume_failed",
+        "检查点续训加载失败，原工程保持不变。",
+        "Checkpoint resume could not be loaded. The project is unchanged."
+    ),
     (
         "runs.no_checkpoint",
         "没有可验证的检查点",

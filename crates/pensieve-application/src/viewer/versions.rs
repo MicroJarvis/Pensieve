@@ -107,6 +107,21 @@ impl Viewer {
         parent: Option<PointVersion>,
         sources: Vec<PointVersion>,
     ) -> Result<(), AssetError> {
+        // Disk catalogs can contain a version that has no live scene instance.
+        // Keep its asset identity in the active scene graph so a successful
+        // remount can immediately flow through Instantiate or Replace. The
+        // catalog owns the user-facing name, while this fallback only makes
+        // the graph metadata complete for the subsequent scene transaction.
+        if let Some(scene) = self.active {
+            let mut project = self
+                .project()
+                .cloned()
+                .ok_or(AssetError::MissingScene(scene))?;
+            if !project.assets().contains_key(&version.asset) {
+                project.add_asset(version.asset, format!("asset-{}", version.asset.0))?;
+                self.edit()?.replace_scene(project)?;
+            }
+        }
         let record = Version::new(
             self.gpu(),
             version,

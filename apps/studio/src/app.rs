@@ -1402,6 +1402,31 @@ impl Studio {
         result
     }
 
+    /// Resolve the newest verified checkpoint and make its run the active
+    /// training target. The checkpoint position read validates the sealed
+    /// editor asset before the UI exposes a started resume path.
+    fn resume_run(&mut self, run_id: &str, step: u32) -> Result<(), ProjectError> {
+        let mounted = self
+            .document
+            .mounted
+            .as_mut()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        if mounted.reader {
+            return Err(ProjectError::Invalid("read-only project"));
+        }
+        let project = mounted
+            .lease
+            .as_ref()
+            .ok_or(ProjectError::Invalid("project lease missing"))?;
+        let position = project.checkpoint_position(run_id, step)?;
+        if self.viewer.resolve(position.version).is_err() {
+            return Err(ProjectError::Invalid("checkpoint asset is not mounted"));
+        }
+        self.run_selected = Some(run_id.to_owned());
+        self.open_work_panel(WorkPanel::Training);
+        Ok(())
+    }
+
     fn project_path(&self) -> Option<&Path> {
         self.document
             .mounted
@@ -1781,15 +1806,30 @@ impl Studio {
         }
     }
 
-    fn cancel_exit_tasks(&mut self) {
+    fn cancel_exit_tasks(&mut self) -> bool {
         if let Some(load) = &self.load {
             load.cancel();
         }
+        if let Some(training) = &mut self.training
+            && training.is_active()
+            && training.stop_for_exit().is_err()
+        {
+            self.exit_guard.set_error("exit.safe_checkpoint_failed");
+            return false;
+        }
         self.training = None;
+        if let Some(photos) = &mut self.photos
+            && photos.is_active()
+            && photos.stop_for_exit().is_err()
+        {
+            self.exit_guard.set_error("exit.safe_checkpoint_failed");
+            return false;
+        }
         self.photos = None;
         self.work_panel = None;
         self.overwrite = None;
         self.shell.busy = false;
+        true
     }
 
     fn begin_save(
@@ -3145,6 +3185,20 @@ impl Studio {
             .retain(|asset| asset.version != version);
         if self.released_assets.is_empty() {
             self.released_project_id = None;
+        }
+        if let Some(mounted) = self.document.mounted.as_mut()
+            && let Some(Ok(cards)) = &mut mounted.catalog
+            && let Some(card) = cards.iter_mut().find(|card| card.version == version)
+        {
+            card.state = self
+                .viewer
+                .asset_cards()
+                .into_iter()
+                .find(|candidate| candidate.version == version)
+                .map_or(
+                    pensieve_application::viewer::AssetState::Available,
+                    |card| card.state,
+                );
         }
         Ok(())
     }
@@ -5939,12 +5993,16 @@ impl eframe::App for Studio {
                         self.exit_guard.set_error("exit.save_busy");
                     } else {
                         self.save_in_flight = false;
-                        let pending = self.exit_guard.take().expect("pending exit");
-                        self.cancel_exit_tasks();
-                        if self.export_active() {
+                        let pending = self.exit_guard.pending().expect("pending exit");
+                        if !self.cancel_exit_tasks() {
+                            // A failed safe-stop leaves the modal visible and
+                            // keeps the project open for recovery.
+                        } else if self.export_active() {
+                            self.exit_guard.take();
                             self.cancel_export();
                             self.leaving = Some(pending);
                         } else {
+                            self.exit_guard.take();
                             self.perform_pending_exit(pending, ui.ctx());
                         }
                     }

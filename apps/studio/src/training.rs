@@ -425,6 +425,32 @@ impl Workspace {
         })
     }
 
+    /// Stop the asynchronous trainer at its next scheduler boundary before
+    /// the application drops the workspace during close or project switch.
+    pub(super) fn stop_for_exit(&mut self) -> Result<(), &'static str> {
+        let Some(worker) = &mut self.worker else {
+            return Ok(());
+        };
+        if worker
+            .thread
+            .as_ref()
+            .is_none_or(|thread| thread.is_finished())
+        {
+            return Ok(());
+        }
+        {
+            let mut run = worker.shared.lock().unwrap();
+            run.control(Action::Stop)
+                .map_err(|_| "training stop failed")?;
+        }
+        if let Some(thread) = &worker.thread {
+            thread.thread().unpark();
+        }
+        let thread = worker.thread.take().ok_or("training worker missing")?;
+        thread.join().map_err(|_| "training worker terminated")?;
+        Ok(())
+    }
+
     pub(super) fn task_state(&self) -> Option<TrainingTaskState> {
         let worker = self.worker.as_ref()?;
         let run = worker.shared.lock().unwrap();

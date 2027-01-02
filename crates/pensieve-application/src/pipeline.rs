@@ -462,6 +462,13 @@ fn train(
             match (job.observer.control(), queue.session().state()) {
                 (Control::Stop, RunState::Running | RunState::Paused) => {
                     queue.session_mut().stop()?;
+                    // Stop only at a committed optimizer boundary. Capture
+                    // that boundary before returning so the Studio worker can
+                    // retain it for the exit guard and recovery UI.
+                    let snapshot = boundary
+                        .lock_snapshot()
+                        .map_err(|error| format!("safe checkpoint lock: {error:?}"))?;
+                    job.observer.photo_snapshot_locked(config, &snapshot)?;
                     break;
                 }
                 (Control::Pause, RunState::Running) => {

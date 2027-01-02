@@ -3535,7 +3535,7 @@ impl Studio {
                             source: asset.source.clone(),
                         })
                         .collect::<Vec<_>>();
-                    let cards = if let Some(mounted) =
+                    let external_cards = if let Some(mounted) =
                         self.document.mounted.as_mut().filter(|m| m.external)
                     {
                         if mounted.catalog.is_none()
@@ -3544,7 +3544,7 @@ impl Studio {
                             mounted.catalog = Some(super::Mounted::disk_cards(source));
                         }
                         match &mounted.catalog {
-                            Some(Ok(cards)) => cards,
+                            Some(Ok(cards)) => Some(cards.clone()),
                             Some(Err(_)) => {
                                 ui.weak(self.tr("asset.catalog_failed"));
                                 return;
@@ -3554,14 +3554,40 @@ impl Studio {
                                 return;
                             }
                         }
-                    } else if session.is_empty() && !released.is_empty() {
-                        &released
                     } else {
-                        &session
+                        None
+                    };
+                    let cards = if let Some(cards) = external_cards {
+                        // The disk catalog is immutable metadata, but a card
+                        // becomes actionable as soon as its verified payload
+                        // is resident in the active Viewer. Mirror the Viewer
+                        // state here so Reload to GPU does not remain stuck at
+                        // Metadata in an external project.
+                        let active = self.viewer.asset_cards();
+                        cards
+                            .into_iter()
+                            .map(|mut card| {
+                                if let Some(bound) = active
+                                    .iter()
+                                    .find(|candidate| candidate.version == card.version)
+                                {
+                                    card.state = bound.state;
+                                    card.instances = bound.instances;
+                                } else if self.viewer.resolve(card.version).is_ok() {
+                                    card.state =
+                                        pensieve_application::viewer::AssetState::Available;
+                                }
+                                card
+                            })
+                            .collect::<Vec<_>>()
+                    } else if session.is_empty() && !released.is_empty() {
+                        released
+                    } else {
+                        session
                     };
                     let (found, action) = self.asset_panel.library(
                         ui,
-                        cards,
+                        &cards,
                         language,
                         &visible_filter,
                         target,
@@ -3851,6 +3877,7 @@ impl Studio {
             return;
         }
         let mut derive_branch = None;
+        let mut resume_run = None;
         for card in &cards {
             let selected = self.run_selected.as_deref() == Some(card.id.as_str());
             let status = if card.damaged {
@@ -3897,9 +3924,7 @@ impl Studio {
                         .unwrap(),
                     );
                 }
-                let steps = if card.damaged {
-                    self.tr("runs.damaged").to_owned()
-                } else if card.checkpoints.is_empty() {
+                let steps = if card.checkpoints.is_empty() {
                     "—".to_owned()
                 } else {
                     card.checkpoints
@@ -3969,7 +3994,13 @@ impl Studio {
                         } else {
                             self.tr("runs.no_checkpoint")
                         });
-                    let _ = resume.clicked();
+                    if resume.clicked() {
+                        resume_run = card
+                            .checkpoints
+                            .last()
+                            .copied()
+                            .map(|step| (card.id.clone(), step));
+                    }
                     if card.archived {
                         let derive = ui
                             .button(self.tr("runs.derive_branch"))
@@ -3982,6 +4013,21 @@ impl Studio {
             });
             if clicked {
                 self.run_selected = Some(card.id.clone());
+            }
+        }
+        if let Some((run_id, step)) = resume_run {
+            match self.resume_run(&run_id, step) {
+                Ok(()) => {
+                    self.notice = Some(
+                        pensieve_ui::i18n::format(
+                            "runs.resume_loaded",
+                            language,
+                            [("id", run_id.as_str()), ("step", &step.to_string())].as_slice(),
+                        )
+                        .unwrap(),
+                    );
+                }
+                Err(_) => self.notice = Some(self.tr("runs.resume_failed").into()),
             }
         }
         if let Some(run_id) = derive_branch {

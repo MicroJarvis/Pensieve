@@ -101,6 +101,7 @@ struct Mailbox {
     photo_edit_ready: bool,
     photo_budget_recovery: bool,
     photo_edit: Option<pensieve_application::editing::EditScheduler<(), (), ()>>,
+    photo_checkpoint: Option<Snapshot>,
 }
 struct Preview {
     shared: Arc<Mutex<Mailbox>>,
@@ -206,6 +207,7 @@ impl Observer for Preview {
         mailbox.photo_edit = Some(view);
         mailbox.photo_edit_ready = true;
         mailbox.photo_budget_recovery = false;
+        mailbox.photo_checkpoint = Some(snapshot.clone());
         Ok(())
     }
 
@@ -220,6 +222,7 @@ impl Observer for Preview {
         let mut mailbox = self.shared.lock().unwrap();
         mailbox.photo_edit = None;
         mailbox.photo_edit_ready = false;
+        mailbox.photo_checkpoint = None;
     }
 }
 
@@ -285,6 +288,7 @@ impl Worker {
             photo_edit_ready: false,
             photo_budget_recovery: false,
             photo_edit: None,
+            photo_checkpoint: None,
         }));
         let cancel = Cancellation::default();
         let mut preview = Preview {
@@ -355,6 +359,7 @@ pub(super) struct Workspace {
     preflight_cache: Option<PhotoScan>,
     hide_requested: bool,
     photo_budget_dialog: bool,
+    checkpoint_step: Option<u32>,
     pub(super) controls: pensieve_ui::CameraControls,
 }
 
@@ -395,6 +400,7 @@ impl Default for Workspace {
             preflight_cache: None,
             hide_requested: false,
             photo_budget_dialog: false,
+            checkpoint_step: None,
             controls: Default::default(),
         }
     }
@@ -410,6 +416,34 @@ impl Workspace {
         })
     }
 
+    /// Stop at a committed optimizer boundary before the application drops a
+    /// live photo worker during close or project switch. The worker retains
+    /// the immutable snapshot in its mailbox until this method observes it.
+    pub(super) fn stop_for_exit(&mut self) -> Result<(), &'static str> {
+        let Some(worker) = &mut self.worker else {
+            return Ok(());
+        };
+        if worker
+            .thread
+            .as_ref()
+            .is_none_or(|thread| thread.is_finished())
+        {
+            return Ok(());
+        }
+        worker.shared.lock().unwrap().control = Control::Stop;
+        if let Some(thread) = &worker.thread {
+            thread.thread().unpark();
+        }
+        let thread = worker.thread.take().ok_or("photo worker missing")?;
+        let _ = thread.join().map_err(|_| "photo worker terminated")?;
+        let checkpoint = worker.shared.lock().unwrap().photo_checkpoint.clone();
+        self.checkpoint_step = checkpoint.map(|snapshot| snapshot.manifest.step);
+        if self.checkpoint_step.is_none() {
+            return Err("safe photo checkpoint was not captured");
+        }
+        Ok(())
+    }
+
     pub(super) fn poll_worker(&mut self, studio: &mut Studio, ctx: &egui::Context) -> WorkerPoll {
         let Some(worker) = &mut self.worker else {
             return WorkerPoll::Idle;
@@ -419,6 +453,13 @@ impl Workspace {
             return WorkerPoll::Running;
         }
         let joined = worker.thread.take().unwrap().join();
+        self.checkpoint_step = worker
+            .shared
+            .lock()
+            .unwrap()
+            .photo_checkpoint
+            .as_ref()
+            .map(|snapshot| snapshot.manifest.step);
         self.worker = None;
         self.shown = None;
         self.photo_budget_dialog = false;
@@ -1452,6 +1493,7 @@ mod tests {
             photo_edit_ready: false,
             photo_budget_recovery: false,
             photo_edit: None,
+            photo_checkpoint: None,
         }));
         let cancel = Cancellation::default();
         let summary = InspectionSummary {
