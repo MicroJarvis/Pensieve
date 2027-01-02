@@ -330,6 +330,21 @@ entries![
     ("project.recovery_previous_label", "旧版本", "Previous"),
     ("project.recovery_verified", "已验证", "Verified"),
     (
+        "project.recovery_candidate",
+        "第 {generation} 代 · {source} · {state}",
+        "Generation {generation} · {source} · {state}"
+    ),
+    (
+        "project.recovery_cancel",
+        "取消并保持原样",
+        "Cancel and keep files"
+    ),
+    (
+        "project.recovery_failed",
+        "恢复失败，工程文件保持原样。",
+        "Recovery failed. Project files were left unchanged."
+    ),
+    (
         "project.recovery_open_current",
         "打开当前版本",
         "Open current"
@@ -338,6 +353,49 @@ entries![
         "project.recovery_previous",
         "恢复旧版本",
         "Recover previous"
+    ),
+    ("project.busy_title", "工程正在使用", "Project is in use"),
+    (
+        "project.busy_body",
+        "另一个 Studio 实例持有写锁。请选择只读固定代、克隆独立副本或取消。",
+        "Another Studio instance holds the write lock. Choose a pinned read-only generation, an independent clone, or cancel."
+    ),
+    (
+        "project.busy_readonly",
+        "只读固定代",
+        "Pinned read-only generation"
+    ),
+    ("project.busy_clone", "克隆可写副本", "Clone writable copy"),
+    ("project.busy_cancel", "取消", "Cancel"),
+    (
+        "project.clone_failed",
+        "克隆失败，原工程和写锁保持不变。",
+        "Clone failed. The original project and write lock were left unchanged."
+    ),
+    (
+        "project.media_reconnect_title",
+        "重新连接媒体",
+        "Reconnect media"
+    ),
+    (
+        "project.media_reconnect_body",
+        "发现 {count} 个缺失或已变化的图片 / Mask。请选择新的媒体根目录，匹配会按内容哈希验证。",
+        "Found {count} missing or changed image or mask files. Choose a new media root. Matches are verified by content hash."
+    ),
+    (
+        "project.media_reconnect_pick",
+        "选择媒体根目录",
+        "Choose media root"
+    ),
+    (
+        "project.media_reconnect_cancel",
+        "取消并保持原映射",
+        "Cancel and keep mappings"
+    ),
+    (
+        "project.media_reconnect_failed",
+        "媒体重连失败，请按新数据集重新导入。",
+        "Media reconnect failed. Import a new dataset instead."
     ),
     ("project.recovery_damaged", "已损坏", "Damaged"),
     ("project.recovery_inspect", "只读检查", "Inspect read-only"),

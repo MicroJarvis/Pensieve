@@ -251,6 +251,8 @@ fn phase2_p4_p5_p6_real_metal_frames() {
     let mut h = Harness::new();
     h.studio.test_open_project(project.clone());
     h.frame();
+    assert!(h.studio.test_choose_busy_read_only());
+    h.frame();
     assert!(h.studio.test_error_is_none());
     assert_eq!(h.studio.viewer.rows().len(), 2);
     assert!(h.studio.test_begin_project_save(Some(clone.clone())));
@@ -280,10 +282,11 @@ fn phase2_p4_p5_p6_real_metal_frames() {
     // The media transaction preflights all records. Cancellation on an
     // otherwise valid project performs no write and leaves the mounted scene.
     let before = std::fs::read(clone.join("project.json")).unwrap();
-    assert!(
+    assert_eq!(
         h.studio
-            .test_reconnect_media(root.path().to_owned(), true)
-            .is_err()
+            .test_reconnect_media(root.path().to_owned())
+            .unwrap(),
+        0
     );
     assert_eq!(before, std::fs::read(clone.join("project.json")).unwrap());
     assert_eq!(h.studio.test_missing_media().unwrap(), 0);

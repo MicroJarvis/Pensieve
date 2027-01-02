@@ -323,7 +323,13 @@ impl Project {
         mut renamed: BTreeMap<(ImageId, MediaKind), String>,
     ) -> Result<()> {
         let mut index = self.dataset(id)?.index;
-        index.root = root.canonicalize()?;
+        index.root = match root.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                std::path::absolute(root).map_err(ProjectError::from)?
+            }
+            Err(error) => return Err(error.into()),
+        };
         for r in &mut index.references {
             for (kind, file) in [
                 (MediaKind::Image, Some(&mut r.image)),
