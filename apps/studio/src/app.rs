@@ -5868,6 +5868,8 @@ impl Studio {
         &mut self,
         node: pensieve_application::viewer::SceneNodeId,
     ) -> Result<(), String> {
+        self.shell.set_mode(pensieve_ui::commands::Mode::Edit);
+        self.open_editor();
         if self.editor_document.is_none() {
             self.editor_document = Some(StudioDocument::from_viewer(self)?);
         }
@@ -5959,8 +5961,86 @@ impl Studio {
                 .map_err(str::to_owned)?;
         }
         document.refresh_history_bytes();
-        self.shell.set_mode(pensieve_ui::commands::Mode::Edit);
-        self.open_editor();
+        let target = self
+            .viewer
+            .target(node)
+            .map_err(|error| error.to_string())?;
+        let host = self
+            .viewer
+            .resolve(target.expected)
+            .map_err(|error| error.to_string())?;
+        let selected = host
+            .points()
+            .snapshot_at(target.expected)
+            .map_err(|error| format!("{error:?}"))?
+            .ids()
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        document
+            .document
+            .select(node.0, selected)
+            .map_err(str::to_owned)?;
+        document.refresh_history_bytes();
+        self.pending_selection_restore.insert(node);
+        self.refresh_evaluated_instances([node])
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_seed_noise_modifier(
+        &mut self,
+        node: pensieve_application::viewer::SceneNodeId,
+    ) -> Result<(), String> {
+        let (target, selected, id) = {
+            let document = self
+                .editor_document
+                .as_mut()
+                .ok_or("Studio document is unavailable")?;
+            let target = document.document.target(node.0).map_err(str::to_owned)?;
+            let state = document
+                .document
+                .live()
+                .editor(node.0)
+                .map_err(str::to_owned)?;
+            let selected = state.selected.clone();
+            if selected.is_empty() {
+                return Err("fixture point selection is empty".to_owned());
+            }
+            let id = state
+                .modifiers
+                .nodes()
+                .iter()
+                .map(|entry| entry.id.0)
+                .max()
+                .and_then(|value| value.checked_add(1))
+                .ok_or("modifier id exhausted")?;
+            (target, selected, id)
+        };
+        let document = self
+            .editor_document
+            .as_mut()
+            .ok_or("Studio document is unavailable")?;
+        let mut modifier = pensieve_editor::ModifierNode::new(
+            pensieve_scene::modifiers::ModifierId(id),
+            pensieve_scene::modifiers::Modifier::NoiseRemoval(pensieve_editor::OutlierQuery::new(
+                1., 1.,
+            )),
+        );
+        modifier.scope = pensieve_scene::modifiers::ModifierScope::ids(selected.clone());
+        document
+            .document
+            .modify_and_select(
+                pensieve_editor::ModifierAdjustment::Add {
+                    target,
+                    node: modifier,
+                    merge_key: None,
+                },
+                selected,
+                std::collections::BTreeSet::new(),
+            )
+            .map_err(str::to_owned)?;
+        document.refresh_history_bytes();
         self.refresh_evaluated_instances([node])
     }
 

@@ -342,6 +342,7 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
         for _ in 0..4 {
             desktop.draw(vec![]);
         }
+        desktop.native.app.phase2_seed_noise_modifier(node).unwrap();
         desktop.draw(vec![Event::PointerMoved(Pos2::new(1250., 800.))]);
         for _ in 0..4 {
             desktop.draw(vec![Event::MouseWheel {
@@ -353,7 +354,6 @@ fn phase2_k1_k2_k3_studio_default_darkroom_offscreen_metal() {
         }
         desktop.draw(vec![]);
         desktop.draw(vec![]);
-        desktop.click(desktop.label("Noise removal"));
         for _ in 0..4 {
             desktop.draw(vec![]);
         }
