@@ -2763,6 +2763,7 @@ impl Studio {
                                 "menu.play"
                             })),
                         )
+                        .on_disabled_hover_text(self.tr("menu.load_first"))
                         .clicked()
                     {
                         self.invoke_shell("timeline.play");
@@ -3037,13 +3038,13 @@ impl Studio {
                         self.begin_project_picker(open, frame, ui.ctx());
                         ui.close();
                     }
-                    if ui
+                    let action = ui
                         .add_enabled(
                             !self.shell.path.trim().is_empty(),
                             Button::new(self.tr(if open { "menu.open" } else { "project.save" })),
                         )
-                        .clicked()
-                    {
+                        .on_disabled_hover_text(self.tr("project.path_required"));
+                    if action.clicked() {
                         let path = PathBuf::from(self.shell.path.trim());
                         if open {
                             self.mount_document(path);

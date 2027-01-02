@@ -120,38 +120,6 @@ impl Harness {
         }
         self.frame();
     }
-
-    fn finish(self) {
-        let Self {
-            owner,
-            studio,
-            frame,
-            context,
-        } = self;
-        drop(frame);
-        drop(studio);
-        drop(context);
-        owner.wait(None).unwrap();
-        let host = Gpu::global_cpu_ledger().unwrap().snapshot();
-        let gpu = Gpu::global_ledger().unwrap().snapshot();
-        println!(
-            "host.active={} host.reserved={} gpu.active={} gpu.reserved={}",
-            host.active, host.reserved, gpu.active, gpu.reserved
-        );
-        assert_eq!(
-            (host.active, host.reserved, gpu.active, gpu.reserved),
-            (0, 0, 0, 0)
-        );
-    }
-}
-
-fn assert_zero_ledger(studio: &Studio) {
-    let ledger = studio.test_project_ledger();
-    println!(
-        "host.active={} host.reserved={} gpu.active={} gpu.reserved={}",
-        ledger[0], ledger[1], ledger[2], ledger[3]
-    );
-    assert_eq!(ledger, [0, 0, 0, 0]);
 }
 
 #[test]
@@ -229,5 +197,26 @@ fn phase2_p1_p2_p3_real_metal_frames() {
     assert_eq!(copy_scene.document.live().scene().nodes.len(), 2);
     println!("P3 Save As independent round trip passed");
 
-    h.finish();
+    let Harness {
+        owner,
+        mut studio,
+        frame,
+        context,
+    } = h;
+    studio.viewer.close_scene().unwrap();
+    studio.viewer.collect_released_assets();
+    drop(frame);
+    drop(studio);
+    drop(context);
+    owner.wait(None).unwrap();
+    let host = Gpu::global_cpu_ledger().unwrap().snapshot();
+    let gpu = Gpu::global_ledger().unwrap().snapshot();
+    println!(
+        "host.active={} host.reserved={} gpu.active={} gpu.reserved={}",
+        host.active, host.reserved, gpu.active, gpu.reserved
+    );
+    assert_eq!(
+        (host.active, host.reserved, gpu.active, gpu.reserved),
+        (0, 0, 0, 0)
+    );
 }

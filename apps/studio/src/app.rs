@@ -16,7 +16,7 @@ use pensieve_core::AssetId;
 use pensieve_editor::{EditCommandHistory, EditCommandTarget};
 #[cfg(test)]
 use pensieve_engine::PackedGaussians;
-use pensieve_gpu::{Budget, Gpu, Handles};
+use pensieve_gpu::{AllocationKind, Budget, Gpu, Handles};
 use pensieve_ui::exit::{ExitAction, ExitIntent, GuardDecision, SaveAvailability};
 use pensieve_viewport::{DoubleBuffer, ModelRequest, Navigation, ReadFrame};
 use std::collections::VecDeque;
@@ -383,26 +383,9 @@ impl Mounted {
                 lease.metadata().format_version,
             ));
         }
-        // A verified v2 workspace is a native Studio document.  The external
-        // flag is reserved for a project with no assembled scene or a live
-        // workflow that still depends on external data.  Treating every disk
-        // project as external made normal v2 scenes read-only on re-open.
-        let external = match workspace.as_ref() {
-            None => true,
-            Some(workspace) => {
-                let assembled = workspace
-                    .document
-                    .live()
-                    .scene()
-                    .versions()
-                    .collect::<std::collections::BTreeSet<_>>();
-                workspace.workflow.dataset.is_some()
-                    || lease
-                        .gaussian_versions()?
-                        .into_iter()
-                        .any(|version| !assembled.contains(&version))
-            }
-        };
+        let external = !lease.dataset_ids()?.is_empty()
+            || !lease.run_ids()?.is_empty()
+            || !lease.gaussian_versions()?.is_empty();
         Ok(Self {
             path,
             metadata: lease.metadata().clone(),
@@ -464,7 +447,7 @@ struct FrozenScene {
 }
 
 impl FrozenScene {
-    fn document(&self, project: &Project) -> Result<Document, ProjectError> {
+    fn document(&self) -> Result<Document, ProjectError> {
         if let Some(document) = &self.document_snapshot {
             return Ok(document.clone());
         }
@@ -472,9 +455,14 @@ impl FrozenScene {
             .assets
             .iter()
             .map(|host| {
-                project
-                    .gaussian_asset(host.points().version())
-                    .map(|asset| Arc::new(asset.points))
+                host.points()
+                    .snapshot_at(host.points().version())
+                    .map_err(|_| ProjectError::Invalid("Gaussian asset history missing"))
+                    .and_then(|snapshot| {
+                        pensieve_scene::AssetPoints::restore(snapshot)
+                            .map(Arc::new)
+                            .map_err(|_| ProjectError::Invalid("Gaussian asset snapshot invalid"))
+                    })
             })
             .collect::<Result<Vec<_>, _>>()?;
         Document::new(self.scene.clone(), points).map_err(ProjectError::Invalid)
@@ -533,26 +521,33 @@ impl FrozenScene {
             .file_stem()
             .and_then(|s| s.to_str())
             .ok_or(ProjectError::Invalid("name"))?;
-        if path.exists() {
-            // Confirm the destination's system lock before touching its tree.
-            // A busy or malformed destination is left byte-for-byte intact.
-            let _existing = Project::open(path)?;
-            let parent = path
-                .parent()
-                .ok_or(ProjectError::Invalid("save-as parent"))?;
-            let temporary = parent.join(format!(
-                ".pensieve-save-as-{}-{}.pensieve",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            ));
-            let created = self.create_copy(&temporary, name, original, cancel, &id)?;
-            drop(created);
-            if let Some(error) = check_cancel() {
+        let parent = path
+            .parent()
+            .ok_or(ProjectError::Invalid("save-as parent"))?;
+        // Confirm the destination's system lock before touching its tree.
+        // A busy or malformed destination is left byte-for-byte intact.
+        let _existing = path.exists().then(|| Project::open(path)).transpose()?;
+        let temporary = parent.join(format!(
+            ".pensieve-save-as-{}-{}.pensieve",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let created = match self.create_copy(&temporary, name, original, cancel, &id) {
+            Ok(project) => project,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&temporary);
                 return Err(error);
             }
+        };
+        drop(created);
+        if let Some(error) = check_cancel() {
+            let _ = std::fs::remove_dir_all(&temporary);
+            return Err(error);
+        }
+        if path.exists() {
             let backup = parent.join(format!(
                 ".pensieve-save-as-old-{}-{}",
                 std::process::id(),
@@ -561,16 +556,24 @@ impl FrozenScene {
                     .unwrap_or_default()
                     .as_nanos()
             ));
-            std::fs::rename(path, &backup)?;
+            if let Err(error) = std::fs::rename(path, &backup) {
+                let _ = std::fs::remove_dir_all(&temporary);
+                return Err(error.into());
+            }
             if let Err(error) = std::fs::rename(&temporary, path) {
                 let _ = std::fs::rename(&backup, path);
+                let _ = std::fs::remove_dir_all(&temporary);
                 return Err(error.into());
             }
             let _ = std::fs::remove_dir_all(backup);
-            Project::open(path)
-        } else {
-            self.create_copy(path, name, original, cancel, &id)
+        } else if let Err(error) = std::fs::rename(&temporary, path) {
+            let _ = std::fs::remove_dir_all(&temporary);
+            return Err(error.into());
         }
+        std::fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(ProjectError::PublishedSyncFailed)?;
+        Project::open(path)
     }
 
     fn create_copy(
@@ -606,10 +609,10 @@ impl FrozenScene {
             if cancel.load(Ordering::Acquire) {
                 return Err(ProjectError::Invalid("save cancelled"));
             }
-            project.save_scene(&self.document(&project)?, &workflow)?;
+            project.save_scene(&self.document()?, &workflow)?;
         } else {
             self.write_missing_assets(&mut project)?;
-            project.save_scene(&self.document(&project)?, &Workflow::default())?;
+            project.save_scene(&self.document()?, &Workflow::default())?;
         }
         Ok(project)
     }
@@ -620,6 +623,7 @@ impl FrozenScene {
         external: bool,
         cancel: Arc<AtomicBool>,
         monitor: SaveMonitor<SaveProgress>,
+        mut report: impl FnMut(SaveProgress) -> bool + Send + 'static,
     ) -> Result<i64, ProjectError> {
         let existing_versions = project.gaussian_versions()?;
         let workflow = if external {
@@ -629,7 +633,7 @@ impl FrozenScene {
         } else {
             Workflow::default()
         };
-        let doc = self.document(&project)?;
+        let doc = self.document()?;
         let mut writer = project.into_save_session(doc, workflow)?;
         for host in &self.assets {
             let version = host.points().version();
@@ -659,20 +663,14 @@ impl FrozenScene {
             )?;
         }
         let worker_cancel = cancel.clone();
-        let worker_monitor = monitor.clone();
-        writer.start(4096, move |progress| {
+        writer.start(32, move |progress| {
             let completed_units = progress.completed_units;
-            let total_units = progress
-                .completed_units
-                .saturating_add(progress.new_blocks)
-                .saturating_add(progress.linked_blocks)
-                .max(1);
-            worker_monitor.report(SaveProgress {
+            let reported = report(SaveProgress {
                 phase: SavePhase::Staging,
                 completed_units,
-                total_units,
+                total_units: 0,
             });
-            !worker_cancel.load(Ordering::Acquire)
+            reported && !worker_cancel.load(Ordering::Acquire)
         })?;
         if cancel.load(Ordering::Acquire) {
             writer.cancel();
@@ -792,14 +790,6 @@ impl Studio {
         ))
     }
 
-    fn upload_persisted_asset(&self, asset: &GaussianAsset) -> Result<(), ProjectError> {
-        let snapshot = asset
-            .points
-            .snapshot_at(asset.index.version)
-            .map_err(|_| ProjectError::Invalid("Gaussian asset history missing"))?;
-        self.upload_persisted_snapshot(asset.index.version, snapshot)
-    }
-
     fn upload_persisted_snapshot(
         &self,
         version: pensieve_application::viewer::PointVersion,
@@ -829,6 +819,52 @@ impl Studio {
             .publish()
             .map_err(|_| ProjectError::Invalid("GPU asset publication failed"))?;
         Ok(())
+    }
+
+    fn preflight_persisted_assets(
+        &self,
+        assets: &[GaussianAsset],
+    ) -> Result<Vec<pensieve_scene::PointSnapshot>, ProjectError> {
+        let mut snapshots = Vec::with_capacity(assets.len());
+        let mut reservations = Vec::with_capacity(assets.len());
+        for asset in assets {
+            let snapshot = asset
+                .points
+                .snapshot_at(asset.index.version)
+                .map_err(|_| ProjectError::Invalid("Gaussian asset history missing"))?;
+            let parameters = snapshot.parameters();
+            if parameters.is_empty() {
+                return Err(ProjectError::Invalid("empty Gaussian asset"));
+            }
+            let count = parameters.len() as u64;
+            let stride = (11 + 3 * parameters.sh_count()) as u64 * 4;
+            let size = count
+                .checked_mul(stride)
+                .ok_or(ProjectError::Invalid("Gaussian asset size overflow"))?;
+            let staging = u64::from(parameters.len().min(32) as u32) * stride;
+            let host_bytes = size
+                .checked_add(64 * count)
+                .and_then(|bytes| bytes.checked_add(8 * count.div_ceil(32)))
+                .ok_or(ProjectError::Invalid("Gaussian asset budget overflow"))?;
+            let host = self
+                .assets
+                .cpu_ledger()
+                .reserve_kind(AllocationKind::Parameters, host_bytes)
+                .map_err(|_| ProjectError::Invalid("GPU asset budget preflight failed"))?;
+            let device = Gpu::global_ledger()
+                .ok_or(ProjectError::Invalid("GPU ledger unavailable"))?
+                .reserve_model_kind(
+                    AllocationKind::Parameters,
+                    size.checked_add(staging)
+                        .ok_or(ProjectError::Invalid("GPU asset budget overflow"))?,
+                    count,
+                )
+                .map_err(|_| ProjectError::Invalid("GPU asset budget preflight failed"))?;
+            reservations.push((host, device));
+            snapshots.push(snapshot);
+        }
+        drop(reservations);
+        Ok(snapshots)
     }
 
     fn restore_scene_backup(
@@ -939,29 +975,65 @@ impl Studio {
                 .collect::<Result<Vec<_>, ProjectError>>();
             assets.map(|assets| (state, assets))
         });
-        let backup = match backup {
+        let mut backup = match backup {
             Some(Ok(backup)) => Some(backup),
             Some(Err(error)) => return Err(error),
             None => None,
         };
+        let snapshots = self.preflight_persisted_assets(&disk_assets)?;
+        let mut preflight_document = workspace.document.clone();
+        let instance_ids = preflight_document
+            .live()
+            .scene()
+            .nodes
+            .iter()
+            .filter_map(|node| node.instance().map(|_| node.id))
+            .collect::<Vec<_>>();
+        preflight_document
+            .evaluate_instances(instance_ids)
+            .map_err(|_| ProjectError::Invalid("scene evaluation failed"))?;
+        let current_project_id = self
+            .document
+            .mounted
+            .as_ref()
+            .map(|mounted| mounted.metadata.project_id.as_str());
+        let can_reuse = current_project_id == Some(mounted.metadata.project_id.as_str())
+            && self.viewer.project().is_some()
+            && disk_assets.iter().all(|asset| {
+                self.viewer
+                    .gpu()
+                    .asset_store()
+                    .get(asset.index.version.asset)
+                    .is_some_and(|current| current.points().version() == asset.index.version)
+            });
+        if !can_reuse && self.viewer.project().is_some() {
+            self.viewer
+                .close_scene()
+                .map_err(|_| ProjectError::Changed)?;
+            self.viewer.collect_released_assets();
+        }
         let mut uploaded = Vec::new();
-        for asset in &disk_assets {
-            if let Some(current) = self
-                .viewer
-                .gpu()
-                .asset_store()
-                .get(asset.index.version.asset)
+        for (asset, snapshot) in disk_assets.iter().zip(snapshots) {
+            if can_reuse
+                && self
+                    .viewer
+                    .gpu()
+                    .asset_store()
+                    .get(asset.index.version.asset)
+                    .is_some_and(|current| current.points().version() == asset.index.version)
             {
-                if current.points().version() == asset.index.version {
-                    continue;
-                }
-                return Err(ProjectError::Changed);
+                continue;
             }
-            if let Err(error) = self.upload_persisted_asset(asset) {
+            if let Err(error) = self.upload_persisted_snapshot(asset.index.version, snapshot) {
                 for id in uploaded {
                     let _ = self.viewer.gpu().release_asset(id);
                 }
                 self.viewer.collect_released_assets();
+                if let Some((state, old_assets)) = backup.take() {
+                    let _ = self.viewer.close_scene();
+                    self.viewer.collect_released_assets();
+                    self.restore_scene_backup(state, old_assets)?;
+                }
                 return Err(error);
             }
             uploaded.push(asset.index.version.asset);
@@ -982,7 +1054,9 @@ impl Studio {
                     .scene_state()
                     .is_some_and(|current| current.project == state.project)
             });
-            if !still_old && let Some((state, old_assets)) = backup {
+            if !still_old && let Some((state, old_assets)) = backup.take() {
+                let _ = self.viewer.close_scene();
+                self.viewer.collect_released_assets();
                 self.restore_scene_backup(state, old_assets)?;
             }
             return Err(ProjectError::Invalid("GPU scene assembly failed"));
@@ -1192,6 +1266,40 @@ impl Studio {
             return false;
         }
         let scene = self.viewer_scene();
+        if let Some(editor) = self.editor_document.as_mut() {
+            let points = scene
+                .versions()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|version| {
+                    self.viewer
+                        .resolve(version)
+                        .map_err(|error| error.to_string())
+                        .and_then(|host| {
+                            host.points()
+                                .snapshot_at(version)
+                                .map_err(|error| format!("{error:?}"))
+                        })
+                        .and_then(|snapshot| {
+                            pensieve_scene::AssetPoints::restore(snapshot)
+                                .map(Arc::new)
+                                .map_err(|error| format!("{error:?}"))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>();
+            match points.and_then(|points| editor.sync_viewer(scene.clone(), points)) {
+                Ok(_) => {}
+                Err(error) => {
+                    self.document.failure = Some("project.save_failed");
+                    if for_exit {
+                        self.save_in_flight = false;
+                        self.exit_guard.set_error("project.save_failed");
+                    }
+                    self.notice = Some(error);
+                    return false;
+                }
+            }
+        }
         let assets = scene
             .versions()
             .collect::<std::collections::BTreeSet<_>>()
@@ -1251,31 +1359,31 @@ impl Studio {
         let save_serial = self.document.save_serial;
         let cancel = Arc::new(AtomicBool::new(false));
         self.document.save_cancel = Some(cancel.clone());
-        let (monitor, _progress) = SaveMonitor::channel();
+        let (monitor, progress) = SaveMonitor::channel();
         self.document.save_monitor = Some(monitor.clone());
         self.document.save_progress = None;
         self.save_in_flight = for_exit;
         self.document.saving = Some(std::thread::spawn(move || {
+            let mut progress = progress;
             let (project, generation) = if destination.is_some() {
                 if external && source.is_none() {
                     return Err(ProjectError::Changed);
                 }
-                monitor.report(SaveProgress {
+                if !progress(SaveProgress {
                     phase: SavePhase::Staging,
                     completed_units: 0,
                     total_units: 1,
-                });
+                }) {
+                    return Err(ProjectError::Invalid("save cancelled"));
+                }
                 let project = frozen.create(&path, source.as_deref(), &cancel)?;
-                monitor.report(SaveProgress {
+                if !progress(SaveProgress {
                     phase: SavePhase::Committing,
                     completed_units: 1,
                     total_units: 1,
-                });
-                monitor.report(SaveProgress {
-                    phase: SavePhase::Published,
-                    completed_units: 1,
-                    total_units: 1,
-                });
+                }) {
+                    return Err(ProjectError::Invalid("save cancelled"));
+                }
                 (project, 0)
             } else {
                 let generation = frozen.publish(
@@ -1285,6 +1393,7 @@ impl Studio {
                     external,
                     cancel.clone(),
                     monitor.clone(),
+                    progress,
                 )?;
                 (Project::open(&path)?, generation)
             };
@@ -1375,14 +1484,11 @@ impl Studio {
                 {
                     m.lease = Project::open(&m.path)
                         .ok()
-                        .filter(|p| p.metadata() == &m.metadata)
+                        .filter(|p| p.metadata().project_id == m.metadata.project_id)
                         .map(Arc::new);
                     m.reader = m.lease.is_none();
                 }
-                if save_for_exit && self.exit_guard.pending().is_some() {
-                    self.exit_guard.set_error("exit.save_failed");
-                }
-                self.document.failure = Some(match &error {
+                let failure = match &error {
                     Ok(Err(ProjectError::Invalid("project tools required"))) => {
                         "project.unsupported"
                     }
@@ -1400,7 +1506,11 @@ impl Studio {
                     Ok(Err(ProjectError::Io(_))) => "project.write_failed",
                     Ok(Err(ProjectError::PublishedSyncFailed(_))) => "project.durability_unknown",
                     _ => "project.save_failed",
-                });
+                };
+                self.document.failure = Some(failure);
+                if save_for_exit && self.exit_guard.pending().is_some() {
+                    self.exit_guard.set_error(failure);
+                }
             }
         }
     }
@@ -3413,40 +3523,56 @@ impl Studio {
             egui::Layout::left_to_right(egui::Align::Min),
             |ui| {
                 if self.viewer.project().is_some() {
-                    ui.toggle_value(&mut self.assets_open, "Assets");
+                    let assets_label = self.tr("dock.assets");
+                    ui.toggle_value(&mut self.assets_open, assets_label);
                 }
-                if ui.add_enabled(!busy, egui::Link::new("Project")).clicked() {
+                if ui
+                    .add_enabled(!busy, egui::Link::new(self.tr("menu.project")))
+                    .on_disabled_hover_text(self.tr("menu.busy"))
+                    .clicked()
+                {
                     self.project = Some(Default::default());
                     ui.ctx().request_repaint();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Link::new("Project actions"))
+                    .add_enabled(!busy, egui::Link::new(self.tr("menu.actions")))
+                    .on_disabled_hover_text(self.tr("menu.busy"))
                     .clicked()
                 {
                     self.actions = Some(Default::default());
                     ui.ctx().request_repaint();
                 }
                 if ui.available_width() > 760. {
-                    ui.label("Drop a 3DGS PLY, SOG, photo folder, or video");
+                    ui.label(self.tr("welcome.drop_formats_hint"));
                 }
                 if ui
-                    .add_enabled(!busy, egui::Link::new("Train photos / video"))
+                    .add_enabled(!busy, egui::Link::new(self.tr("menu.photos")))
+                    .on_disabled_hover_text(self.tr("menu.busy"))
                     .clicked()
                 {
                     self.open_work_panel(WorkPanel::Photos);
                     ui.ctx().request_repaint();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Link::new("Inspect reconstruction"))
+                    .add_enabled(!busy, egui::Link::new(self.tr("menu.inspect")))
+                    .on_disabled_hover_text(self.tr("menu.busy"))
                     .clicked()
                 {
                     self.open_work_panel(WorkPanel::Inspection);
                 }
-                if ui.add_enabled(!busy, egui::Link::new("Edit Run")).clicked() {
+                if ui
+                    .add_enabled(!busy, egui::Link::new(self.tr("dock.edit_run")))
+                    .on_disabled_hover_text(self.tr("menu.busy"))
+                    .clicked()
+                {
                     self.open_editor();
                     ui.ctx().request_repaint();
                 }
-                if ui.add_enabled(!busy, egui::Link::new("Training")).clicked() {
+                if ui
+                    .add_enabled(!busy, egui::Link::new(self.tr("menu.training")))
+                    .on_disabled_hover_text(self.tr("menu.busy"))
+                    .clicked()
+                {
                     self.open_work_panel(WorkPanel::Training);
                     ui.ctx().request_repaint();
                 }
@@ -4505,7 +4631,7 @@ impl eframe::App for Studio {
         }
         if let Some(mut editor) = self.editor.take() {
             let mut keep = true;
-            egui::Window::new("Edit Run")
+            egui::Window::new(self.tr("dock.edit_run"))
                 .id(egui::Id::new("studio.edit-run"))
                 .default_width(470.)
                 .default_height(640.)
@@ -4531,7 +4657,7 @@ impl eframe::App for Studio {
             self.suspend_selection();
             self.controls.cancel();
             self.viewport.suspend();
-            if project.show(ui) {
+            if project.show_with_language(ui, self.preferences.language) {
                 self.project = Some(project);
             }
             return;

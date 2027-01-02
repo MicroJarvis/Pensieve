@@ -130,6 +130,11 @@ entries![
         "Drop a model, photos or a project"
     ),
     (
+        "welcome.drop_formats_hint",
+        "拖入 3DGS PLY、SOG、照片文件夹或视频",
+        "Drop a 3DGS PLY, SOG, photo folder, or video"
+    ),
+    (
         "welcome.formats",
         ".ply / .sog / 照片文件夹 / 视频 / .pensieve",
         ".ply / .sog / photo folder / video / .pensieve"
@@ -340,6 +345,11 @@ entries![
         "project.path_hint",
         ".pensieve 工程目录路径",
         "Path to .pensieve directory"
+    ),
+    (
+        "project.path_required",
+        "请输入工程路径",
+        "Enter a project path"
     ),
     ("project.check", "检查工程", "Check project"),
     (

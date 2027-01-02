@@ -203,6 +203,7 @@ impl Project {
         let source = Self::open_read_only(backup)?;
         let stage = storage::stage(&root)?;
         storage::copy_tree(&source.root, stage.path())?;
+        save_generation::flatten_restored_database(&stage.path().join("project.db"))?;
         source.revalidate()?;
         Self::publish_new(root, stage, source.metadata)
     }

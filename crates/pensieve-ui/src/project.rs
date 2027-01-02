@@ -178,6 +178,10 @@ impl<B: RecoveryBackend> Default for Desktop<B> {
 }
 
 impl<B: RecoveryBackend> Desktop<B> {
+    pub fn set_language(&mut self, language: crate::i18n::Language) {
+        self.language = language;
+    }
+
     pub fn startup(path: &Path) -> Self {
         let mut panel = Self {
             path: path.display().to_string(),
@@ -206,6 +210,11 @@ impl<B: RecoveryBackend> Desktop<B> {
 
     /// Returns false only after a safe close or a read-only cancellation.
     pub fn show(&mut self, ui: &mut Ui) -> bool {
+        self.show_with_language(ui, crate::i18n::Language::En)
+    }
+
+    pub fn show_with_language(&mut self, ui: &mut Ui, language: crate::i18n::Language) -> bool {
+        self.set_language(language);
         let now = ui.input(|i| i.time);
         let closing = ui.input(|i| i.viewport().close_requested());
         let action = match &mut self.state {
@@ -258,12 +267,13 @@ impl<B: RecoveryBackend> Desktop<B> {
                         }
                     }
                 });
-                let manual = ui
+                let manual_button = ui
                     .add_enabled(
                         !invalid,
                         egui::Button::new(text("project.save", self.language)),
                     )
-                    .clicked()
+                    .on_disabled_hover_text(text("project.invalid_name", self.language));
+                let manual = manual_button.clicked()
                     || (!invalid
                         && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)));
                 let close = ui.button(text("project.close", self.language)).clicked() || closing;
