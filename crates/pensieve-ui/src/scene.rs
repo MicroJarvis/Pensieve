@@ -979,9 +979,15 @@ fn show_current_trs(
             mixed_value(values.iter().map(|value| value.2[2])),
         ];
         for (column, (label, values)) in columns.iter_mut().zip([
-            ("Position", position.as_slice()),
-            ("Rotation", rotation.as_slice()),
-            ("Scale", scale.as_slice()),
+            (
+                text("scene.transform_position", language),
+                position.as_slice(),
+            ),
+            (
+                text("scene.transform_rotation", language),
+                rotation.as_slice(),
+            ),
+            (text("scene.transform_scale", language), scale.as_slice()),
         ]) {
             column.weak(label);
             for (axis, value) in values.iter().copied().enumerate() {
@@ -1045,6 +1051,11 @@ pub fn scene_transform_controls(
         data.get_temp::<TransformDraft>(draft_id)
             .unwrap_or_default()
     });
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        ui.ctx()
+            .data_mut(|data| data.remove::<TransformDraft>(draft_id));
+        return None;
+    }
     ui.label(text("scene.transform_delta", language));
     for (index, label) in [(0, "X"), (1, "Y"), (2, "Z")] {
         let value = &mut draft.translation[index];

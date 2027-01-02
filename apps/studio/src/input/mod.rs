@@ -334,6 +334,14 @@ impl Dispatcher {
         self.motion.view.reset();
     }
 
+    /// Give a production viewport tool first refusal of the primary pointer.
+    /// The capture is still released by the normal pointer-up and Escape
+    /// routing, so navigation cannot run concurrently with a gizmo drag.
+    pub fn begin_gizmo_capture(&mut self) {
+        self.stop();
+        self.capture = Some(Capture::Gizmo);
+    }
+
     pub fn fit(&mut self) {
         self.exit();
         self.motion.view.focus();

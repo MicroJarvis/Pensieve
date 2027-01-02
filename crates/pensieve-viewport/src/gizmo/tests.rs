@@ -123,3 +123,39 @@ fn failed_drags_preserve_last_publication_and_recover() {
     assert_eq!(result.stack_version(), before.stack_version() + 1);
     assert_eq!(&result.parameters().transforms()[..3], &[0.5, 1., 1.5]);
 }
+
+#[test]
+fn local_translation_snaps_in_local_basis() {
+    let (points, mut stack) = setup(0.);
+    let rotated = Transform {
+        rotation_xyzw: [
+            0.,
+            0.,
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ],
+        ..Default::default()
+    };
+    stack
+        .set_modifier(ID, Modifier::Transform(rotated))
+        .unwrap();
+    let mut drag = Drag::begin_in_space(
+        &mut stack,
+        ID,
+        Handle::Translate(Axis::X),
+        1.,
+        ray(DVec3::Y),
+        GizmoSpace::Local,
+    )
+    .unwrap()
+    .with_snap(0.5)
+    .unwrap();
+    let scene = drag.update(&points, ray(DVec3::Y * 1.26)).unwrap();
+    let transforms = scene.parameters().transforms();
+    let translation = DVec3::new(
+        f64::from(transforms[0]),
+        f64::from(transforms[1]),
+        f64::from(transforms[2]),
+    );
+    assert!(translation.abs_diff_eq(DVec3::new(-2., 1.5, 3.), 1e-5));
+}

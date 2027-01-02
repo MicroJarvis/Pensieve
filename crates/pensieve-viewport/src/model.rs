@@ -365,6 +365,10 @@ impl ModelRequest {
         self
     }
 
+    pub fn crop_overlay(&self) -> bool {
+        self.crop_overlay
+    }
+
     pub fn instance(&self) -> (Option<SceneNodeId>, InstanceState) {
         (self.node, self.state)
     }

@@ -13,6 +13,10 @@ pub use opacity::OpacityAdjustment;
 pub use outlier::OutlierQuery;
 pub use transform::{Transform, rotate_sh_coefficients, transform_matrix_preview};
 
+/// Maximum number of modifier cards accepted by one stack. Keeping the cap in
+/// the scene evaluator makes every editor entry point enforce the same limit.
+pub const MAX_MODIFIER_NODES: usize = 32;
+
 use crate::{AssetPoints, EvaluatedScene, Mask, PointSnapshot, PointVersion, StablePointId};
 use glam::DVec3;
 use pensieve_engine::PackedGaussians;
@@ -289,6 +293,7 @@ pub enum ModifierError {
     EvaluationFailed,
     VersionExhausted,
     InvalidSnapshot,
+    StackLimit,
 }
 
 impl std::fmt::Display for ModifierError {
@@ -556,6 +561,9 @@ impl ModifierEvaluator {
         node.validate(&self.source)?;
         if self.nodes.iter().any(|existing| existing.id == node.id) {
             return Err(ModifierError::DuplicateId(node.id));
+        }
+        if self.nodes.len() >= MAX_MODIFIER_NODES {
+            return Err(ModifierError::StackLimit);
         }
         self.bump_version()?;
         self.nodes.push(node);

@@ -162,7 +162,16 @@ impl fmt::Display for EditCommandError {
     }
 }
 
-impl std::error::Error for EditCommandError {}
+impl std::error::Error for EditCommandError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Lock(error) => Some(error),
+            Self::History(error) => Some(error),
+            Self::Modifier(error) => Some(error),
+            Self::Selection(_) | Self::WrongTarget => None,
+        }
+    }
+}
 
 impl From<EditError> for EditCommandError {
     fn from(error: EditError) -> Self {

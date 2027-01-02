@@ -13,6 +13,15 @@ pub enum CropKeep {
     KeepOutside,
 }
 
+impl CropKeep {
+    pub const fn complement(self) -> Self {
+        match self {
+            Self::KeepInside => Self::KeepOutside,
+            Self::KeepOutside => Self::KeepInside,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum CropShape {
