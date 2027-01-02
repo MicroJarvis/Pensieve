@@ -364,6 +364,15 @@ struct PhotoScan {
     modified: Option<std::time::SystemTime>,
     valid: usize,
     invalid: usize,
+    aspect_mismatch: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WorkerPoll {
+    Idle,
+    Running,
+    CompletedKeepOpen,
+    CompletedClose,
 }
 
 impl Default for Workspace {
@@ -401,6 +410,67 @@ impl Workspace {
         })
     }
 
+    pub(super) fn poll_worker(&mut self, studio: &mut Studio, ctx: &egui::Context) -> WorkerPoll {
+        let Some(worker) = &mut self.worker else {
+            return WorkerPoll::Idle;
+        };
+        if !worker.thread.as_ref().is_some_and(|t| t.is_finished()) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return WorkerPoll::Running;
+        }
+        let joined = worker.thread.take().unwrap().join();
+        self.worker = None;
+        self.shown = None;
+        self.photo_budget_dialog = false;
+        ctx.request_repaint();
+        let Ok(report) = joined else {
+            self.last_status = Some(pensieve_application::pipeline::Status::Failed);
+            self.error = Some("training worker terminated".into());
+            return WorkerPoll::CompletedKeepOpen;
+        };
+        self.apply_finished_report(report, Some(studio))
+    }
+
+    fn apply_finished_report(&mut self, report: Report, studio: Option<&mut Studio>) -> WorkerPoll {
+        self.last_status = Some(report.status);
+        if let Some(version) = report.version {
+            if let Some(studio) = studio {
+                let label = if self.is_video_input() {
+                    format!("Video · step {}", report.step)
+                } else {
+                    format!("Photos · step {}", report.step)
+                };
+                if let Err(e) = studio.viewer.import(version, label) {
+                    let _ = studio.viewer.gpu().release_asset(version.asset);
+                    studio.error = Some(e.to_string());
+                }
+                studio.save_as = self
+                    .config()
+                    .destination()
+                    .with_file_name(format!("step-{}.ply", report.step))
+                    .display()
+                    .to_string();
+                studio.save_sog_as = self
+                    .config()
+                    .output_dir
+                    .join(format!("step-{}.sog", report.step))
+                    .display()
+                    .to_string();
+                studio.sog_version = self.sog_version;
+                studio.export_status = None;
+                studio.result = Some(report);
+            }
+            return WorkerPoll::CompletedClose;
+        }
+        self.error = Some(match report.reason.as_deref() {
+            Some(reason) if !reason.trim().is_empty() => {
+                format!("{:?} during {:?} — {reason}", report.status, report.stage)
+            }
+            _ => format!("{:?} during {:?}", report.status, report.stage),
+        });
+        WorkerPoll::CompletedKeepOpen
+    }
+
     pub(super) fn task_state(&self) -> Option<TrainingTaskState> {
         if let Some(worker) = &self.worker {
             let mailbox = worker.shared.lock().unwrap();
@@ -417,9 +487,12 @@ impl Workspace {
             pensieve_application::pipeline::Status::Succeeded => TrainingTaskState::Succeeded,
             pensieve_application::pipeline::Status::Stopped => TrainingTaskState::Stopped,
             pensieve_application::pipeline::Status::Cancelled => TrainingTaskState::Cancelled,
-            pensieve_application::pipeline::Status::Failed => {
-                TrainingTaskState::Failed("photo training failed".into())
-            }
+            pensieve_application::pipeline::Status::Failed => TrainingTaskState::Failed(
+                self.error
+                    .clone()
+                    .filter(|reason| !reason.trim().is_empty())
+                    .unwrap_or_else(|| "photo training failed".into()),
+            ),
         })
     }
 
@@ -498,6 +571,38 @@ impl Workspace {
         }
     }
 
+    fn resolve_output_dir(&self) -> PathBuf {
+        self.resolve_output_dir_with_home(std::env::home_dir().as_deref())
+    }
+
+    fn resolve_output_dir_with_home(&self, home: Option<&Path>) -> PathBuf {
+        let trimmed = self.output.trim();
+        let output = Path::new(trimmed);
+        if trimmed.is_empty() || output.is_absolute() {
+            return output.to_path_buf();
+        }
+        let input = Path::new(self.photos.trim());
+        let base = if input.is_absolute() {
+            if input.is_dir() {
+                Some(input.to_path_buf())
+            } else if is_video_path(input) || input.is_file() {
+                input
+                    .parent()
+                    .filter(|p| p.is_absolute())
+                    .map(Path::to_path_buf)
+            } else {
+                Some(input.to_path_buf())
+            }
+        } else {
+            None
+        }
+        .or_else(|| home.filter(|h| h.is_absolute()).map(Path::to_path_buf));
+        match base {
+            Some(base) => base.join(output),
+            None => output.to_path_buf(),
+        }
+    }
+
     fn config(&self) -> JobConfig {
         let max_frames = if let Some(explicit) = self.max_frames_override {
             Some(explicit)
@@ -507,8 +612,8 @@ impl Workspace {
             None
         };
         JobConfig {
-            photos: self.photos.clone().into(),
-            output_dir: self.output.clone().into(),
+            photos: self.photos.trim().into(),
+            output_dir: self.resolve_output_dir(),
             steps: self.steps,
             export_path: (!self.export.is_empty()).then(|| self.export.clone().into()),
             sog_path: (!self.sog_export.is_empty()).then(|| self.sog_export.clone().into()),
@@ -524,6 +629,9 @@ impl Workspace {
         state: &egui_wgpu::RenderState,
         studio: &mut Studio,
     ) -> bool {
+        if self.poll_worker(studio, ui.ctx()) == WorkerPoll::CompletedClose {
+            return false;
+        }
         let Some(worker) = &mut self.worker else {
             for file in ui.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)) {
                 self.drop_path(file.path())
@@ -642,56 +750,6 @@ impl Workspace {
             }
             return !close;
         };
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
-        if worker.thread.as_ref().unwrap().is_finished() {
-            let Ok(report) = worker.thread.take().unwrap().join() else {
-                self.last_status = Some(pensieve_application::pipeline::Status::Failed);
-                self.worker = None;
-                self.shown = None;
-                self.error = Some("training worker terminated".into());
-                ui.ctx().request_repaint();
-                return true;
-            };
-            self.last_status = Some(report.status);
-            self.worker = None;
-            self.shown = None;
-            self.photo_budget_dialog = false;
-            ui.ctx().request_repaint();
-            if let Some(version) = report.version {
-                let label = if self.is_video_input() {
-                    format!("Video · step {}", report.step)
-                } else {
-                    format!("Photos · step {}", report.step)
-                };
-                if let Err(e) = studio.viewer.import(version, label) {
-                    let _ = studio.viewer.gpu().release_asset(version.asset);
-                    studio.error = Some(e.to_string());
-                }
-                studio.save_as = self
-                    .config()
-                    .destination()
-                    .with_file_name(format!("step-{}.ply", report.step))
-                    .display()
-                    .to_string();
-                studio.save_sog_as = self
-                    .config()
-                    .output_dir
-                    .join(format!("step-{}.sog", report.step))
-                    .display()
-                    .to_string();
-                studio.sog_version = self.sog_version;
-                studio.export_status = None;
-                studio.result = Some(report);
-                return false;
-            }
-            self.error = Some(format!(
-                "{:?} during {:?} — {}",
-                report.status,
-                report.stage,
-                report.reason.unwrap_or_default()
-            ));
-            return true;
-        }
         let mut mailbox = worker.shared.lock().unwrap();
         let recovery_closed = self.photo_budget_dialog
             && studio
@@ -924,6 +982,10 @@ impl Workspace {
     }
 
     fn preflight_reason(&mut self) -> Option<String> {
+        self.preflight_reason_with_home(std::env::home_dir().as_deref())
+    }
+
+    fn preflight_reason_with_home(&mut self, home: Option<&Path>) -> Option<String> {
         let path = Path::new(self.photos.trim());
         let bilingual = |key: &str| {
             format!(
@@ -950,6 +1012,9 @@ impl Workspace {
         }
         if self.output.trim().is_empty() {
             return Some(bilingual("photos.reason_output"));
+        }
+        if !self.resolve_output_dir_with_home(home).is_absolute() {
+            return Some(bilingual("photos.reason_output_absolute"));
         }
         if self.steps == 0 {
             return Some(bilingual("photos.reason_steps"));
@@ -978,6 +1043,8 @@ impl Workspace {
             } else {
                 let mut valid = 0;
                 let mut invalid = 0;
+                let mut expected_grid = None;
+                let mut aspect_mismatch = false;
                 if let Ok(entries) = fs::read_dir(path) {
                     for entry in entries.flatten() {
                         let file = entry.path();
@@ -994,9 +1061,19 @@ impl Workspace {
                         if !is_photo {
                             continue;
                         }
-                        let valid_file = fs::metadata(&file).is_ok_and(|m| m.len() > 0)
-                            && pensieve_io::media::decode(&file).is_ok();
-                        if valid_file {
+                        if fs::metadata(&file).is_ok_and(|m| m.len() > 0)
+                            && let Ok((mut img, orientation)) = pensieve_io::media::decode(&file)
+                        {
+                            img.apply_orientation(orientation);
+                            let (w, h) = (img.width(), img.height());
+                            let side = |v: u32| {
+                                ((v as f64 * 24. / w.max(h) as f64).round() as u32).max(1) * 16
+                            };
+                            let grid = (side(w), side(h));
+                            let expected = *expected_grid.get_or_insert(grid);
+                            if expected != grid {
+                                aspect_mismatch = true;
+                            }
                             valid += 1;
                         } else {
                             invalid += 1;
@@ -1008,6 +1085,7 @@ impl Workspace {
                     modified,
                     valid,
                     invalid,
+                    aspect_mismatch,
                 };
                 self.preflight_cache = Some(scan.clone());
                 scan
@@ -1035,6 +1113,9 @@ impl Workspace {
                         ("count", scan.valid.to_string()),
                     ],
                 ));
+            }
+            if scan.aspect_mismatch {
+                return Some(bilingual("photos.reason_aspect_ratio"));
             }
         } else if !is_video_path(path) {
             return Some(bilingual("photos.reason_input"));
@@ -1393,5 +1474,175 @@ mod tests {
         });
         assert!(!receiver.recv_timeout(Duration::from_millis(100)).unwrap());
         assert!(shared.lock().unwrap().inspection.is_none());
+    }
+
+    #[test]
+    fn task_state_propagates_detailed_error_and_background_completion() {
+        use super::*;
+        use pensieve_application::pipeline::Status;
+
+        let mut ws = Workspace {
+            last_status: Some(Status::Failed),
+            error: Some(
+                "Failed during Training — camera conversion error: ViewPrecisionLoss".into(),
+            ),
+            ..Default::default()
+        };
+        assert!(matches!(
+            ws.task_state(),
+            Some(TrainingTaskState::Failed(msg))
+                if msg == "Failed during Training — camera conversion error: ViewPrecisionLoss"
+        ));
+
+        ws.error = None;
+        assert!(matches!(
+            ws.task_state(),
+            Some(TrainingTaskState::Failed(msg)) if msg == "photo training failed"
+        ));
+
+        // Background worker finishing while panel is hidden still updates last_status, error, and task_state.
+        let mut bg = Workspace::default();
+        let mut report = Report::failed("camera conversion error: ViewPrecisionLoss".into());
+        report.stage = Stage::Training;
+        assert_eq!(
+            bg.apply_finished_report(report, None),
+            WorkerPoll::CompletedKeepOpen
+        );
+        assert_eq!(bg.last_status, Some(Status::Failed));
+        assert!(matches!(
+            bg.task_state(),
+            Some(TrainingTaskState::Failed(msg))
+                if msg == "Failed during Training — camera conversion error: ViewPrecisionLoss"
+        ));
+    }
+
+    #[test]
+    fn preflight_rejects_mismatched_upright_aspect_ratio_with_bilingual_reason() {
+        use super::*;
+
+        fn solid_png(width: u32, height: u32) -> Vec<u8> {
+            // Minimal uncompressed valid RGB PNG (exact dimensions) via pensieve_io or hand-crafted zlib?
+            // Use valid 1-chunk stored deflate PNG generator.
+            fn crc32(bytes: &[u8]) -> u32 {
+                let mut crc = 0xffff_ffff_u32;
+                for &b in bytes {
+                    crc ^= u32::from(b);
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xedb8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            }
+            fn chunk(kind: &[u8; 4], data: &[u8], out: &mut Vec<u8>) {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                let start = out.len();
+                out.extend_from_slice(kind);
+                out.extend_from_slice(data);
+                let crc = crc32(&out[start..]);
+                out.extend_from_slice(&crc.to_be_bytes());
+            }
+            fn adler32(bytes: &[u8]) -> u32 {
+                let (mut a, mut b) = (1u32, 0u32);
+                for &byte in bytes {
+                    a = (a + u32::from(byte)) % 65521;
+                    b = (b + a) % 65521;
+                }
+                (b << 16) | a
+            }
+            let mut raw = Vec::with_capacity(height as usize * (1 + width as usize * 3));
+            for _ in 0..height {
+                raw.push(0);
+                raw.resize(raw.len() + width as usize * 3, 128);
+            }
+            assert!(raw.len() <= u16::MAX as usize);
+            let mut zlib = vec![0x78, 0x01, 0x01];
+            let len = raw.len() as u16;
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(&raw);
+            zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&width.to_be_bytes());
+            ihdr.extend_from_slice(&height.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+
+            let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+            chunk(b"IHDR", &ihdr, &mut png);
+            chunk(b"IDAT", &zlib, &mut png);
+            chunk(b"IEND", &[], &mut png);
+            png
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let landscape = solid_png(64, 48);
+        let portrait = solid_png(48, 64);
+        std::fs::write(root.path().join("a.png"), &landscape).unwrap();
+        std::fs::write(root.path().join("b.png"), &landscape).unwrap();
+        std::fs::write(root.path().join("c.png"), &portrait).unwrap();
+        let mut ws = Workspace {
+            photos: root.path().display().to_string(),
+            output: root.path().join("output").display().to_string(),
+            ..Default::default()
+        };
+        let reason = ws.preflight_reason().unwrap();
+        assert!(reason.contains("照片旋转后的宽高比不一致"));
+        assert!(reason.contains("inconsistent upright aspect ratios"));
+
+        // Matching orientations clear the aspect-ratio preflight error.
+        std::fs::write(root.path().join("c.png"), &landscape).unwrap();
+        ws.preflight_cache = None;
+        let after = ws.preflight_reason();
+        assert!(
+            after
+                .as_deref()
+                .is_none_or(|r| !r.contains("inconsistent upright aspect ratios"))
+        );
+    }
+
+    #[test]
+    fn relative_output_dir_resolves_against_input_or_home_and_rejects_unresolvable() {
+        use super::*;
+
+        let ws_dir = Workspace {
+            photos: "/tmp/my_photos".into(),
+            output: "out_run".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ws_dir.resolve_output_dir_with_home(None),
+            PathBuf::from("/tmp/my_photos/out_run")
+        );
+        assert_eq!(
+            ws_dir.config().output_dir,
+            PathBuf::from("/tmp/my_photos/out_run")
+        );
+
+        let ws_video = Workspace {
+            photos: "/tmp/clips/orbit.mp4".into(),
+            output: "out_video".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ws_video.resolve_output_dir_with_home(None),
+            PathBuf::from("/tmp/clips/out_video")
+        );
+
+        let mut ws_rel = Workspace {
+            photos: "relative/photos".into(),
+            output: "out_rel".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ws_rel.resolve_output_dir_with_home(Some(Path::new("/Users/tester"))),
+            PathBuf::from("/Users/tester/out_rel")
+        );
+        let reason = ws_rel.preflight_reason_with_home(None).unwrap();
+        assert!(reason.contains("输出目录必须是绝对路径"));
+        assert!(reason.contains("Output folder must resolve to an absolute path"));
     }
 }

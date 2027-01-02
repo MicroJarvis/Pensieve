@@ -442,6 +442,11 @@ impl Wizard {
 
     fn validate(&mut self, revision: &Revision) -> Result<&mut Inspection, Error> {
         let current = self.current.as_ref().ok_or(Error::Stale)?;
+        // PhotoJob directories are private TempDirs exclusively owned by the
+        // running Dataset and are re-verified via job_digest on every confirm
+        // and deliver, so user review wait time must not expire them.
+        let expired =
+            revision.source() != Source::PhotoJob && current.checked.elapsed() >= self.lifetime;
         if !Arc::ptr_eq(&revision.0, &current.revision.0)
             || (if revision.source() == Source::PhotoJob {
                 job_digest(&current.root, &current.model)
@@ -450,7 +455,7 @@ impl Wizard {
             })
             .as_deref()
                 != Ok(revision.digest())
-            || current.checked.elapsed() >= self.lifetime
+            || expired
         {
             self.reset();
             return Err(Error::Stale);

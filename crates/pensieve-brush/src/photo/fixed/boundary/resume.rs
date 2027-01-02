@@ -268,6 +268,7 @@ impl<'a> StepBoundary<'a> {
             contract: self.contract.clone(),
             phase: Phase::Pending,
             report: Some(report),
+            last_error: None,
             #[cfg(feature = "internal-training")]
             event,
         };

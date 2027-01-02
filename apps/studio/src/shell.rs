@@ -3995,6 +3995,12 @@ impl Studio {
         let narrow = width < 960.;
         self.retain_live_selections();
         self.job_frame(ui);
+        let mut close_photos = false;
+        if let Some(mut workspace) = self.photos.take() {
+            close_photos =
+                workspace.poll_worker(self, ui.ctx()) == photos::WorkerPoll::CompletedClose;
+            self.photos = Some(workspace);
+        }
         let photos_task = self.photos.as_ref().and_then(photos::Workspace::task_state);
         let training_task = self
             .training
@@ -4006,6 +4012,12 @@ impl Studio {
         self.shell
             .jobs
             .sync_training(TrainingSlot::Workspace, training_task);
+        if close_photos {
+            self.photos = None;
+            if self.work_panel == Some(super::WorkPanel::Photos) {
+                self.work_panel = None;
+            }
+        }
         if self.preferences.language != initial.language {
             self.set_language(ui.ctx(), self.preferences.language);
         }

@@ -540,8 +540,8 @@ fn train(
                 return Err(TrainingFailure::Message("photo sampler drift".into()));
             }
             let report = boundary
-                .finish_step()
-                .map_err(|error| TrainingFailure::Message(format!("{error:?}")))?;
+                .finish_step_detailed()
+                .map_err(TrainingFailure::Message)?;
             if report.step != task.step() || !report.loss.is_finite() {
                 return Err(TrainingFailure::Message("invalid step telemetry".into()));
             }
