@@ -954,6 +954,12 @@ entries![
     ("edit.modifier_delete", "逻辑删除", "Logical delete"),
     ("edit.modifier_noise", "噪声移除", "Noise removal"),
     ("edit.modifier_color", "颜色校正", "Color correction"),
+    ("edit.quick_color", "快捷调色", "Quick color correction"),
+    (
+        "edit.modifier_restore_visibility",
+        "恢复点级显隐",
+        "Restore point visibility"
+    ),
     (
         "edit.modifier_opacity",
         "不透明度调整",

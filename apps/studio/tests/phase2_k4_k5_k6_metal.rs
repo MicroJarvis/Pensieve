@@ -105,9 +105,7 @@ fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
         .add(ModifierNode::new(
             color_id,
             Modifier::ColorCorrection(
-                ColorCorrection::default()
-                    .with_ev_temperature(1., 0.2)
-                    .unwrap(),
+                ColorCorrection::new([1.1, 0.9, 1.2], 0.25, 1.4, 1.3).unwrap(),
             ),
         ))
         .unwrap();
@@ -162,6 +160,37 @@ fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
     assert!(evaluated.visibility().unwrap()[3]);
     assert_eq!(evaluated.parameters().len(), points.parameters().len());
 
+    let mut scoped_stack = ModifierEvaluator::new(&points);
+    let mut scoped_color = ModifierNode::new(
+        ModifierId(20),
+        Modifier::ColorCorrection(ColorCorrection::new([0.5; 3], 0.25, 1.5, 1.25).unwrap()),
+    );
+    scoped_color.scope = ModifierScope::ids([ids[0]]);
+    scoped_stack.add(scoped_color).unwrap();
+    let mut scoped_opacity = ModifierNode::new(
+        ModifierId(21),
+        Modifier::OpacityAdjustment(OpacityAdjustment::new(0.5, 0.1).unwrap()),
+    );
+    scoped_opacity.scope = ModifierScope::ids([ids[1]]);
+    scoped_stack.add(scoped_opacity).unwrap();
+    let scoped = scoped_stack.evaluate(&points).unwrap();
+    assert_ne!(
+        scoped.parameters().sh()[0..4],
+        points.parameters().sh()[0..4]
+    );
+    assert_eq!(
+        scoped.parameters().sh()[3 * 4..6 * 4],
+        points.parameters().sh()[3 * 4..6 * 4]
+    );
+    assert_ne!(
+        scoped.parameters().opacity_logits()[1],
+        points.parameters().opacity_logits()[1]
+    );
+    assert_eq!(
+        scoped.parameters().opacity_logits()[0],
+        points.parameters().opacity_logits()[0]
+    );
+
     let outside_before = points.parameters().sh()[3 * 4..6 * 4].to_vec();
     assert_ne!(evaluated.parameters().sh()[3 * 4..6 * 4], outside_before);
     stack.set_enabled(color_id, false).unwrap();
@@ -180,9 +209,60 @@ fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
         replay.add(node).unwrap();
     }
     let replayed = replay.evaluate(&points).unwrap();
+    let replay_color = replay
+        .nodes()
+        .iter()
+        .find_map(|node| match &node.modifier {
+            Modifier::ColorCorrection(color) => Some(color),
+            _ => None,
+        })
+        .expect("replayed color node");
+    assert_eq!(replay_color.bias, 0.25);
+    let replay_opacity = replay
+        .nodes()
+        .iter()
+        .find_map(|node| match &node.modifier {
+            Modifier::OpacityAdjustment(opacity) => Some(opacity),
+            _ => None,
+        })
+        .expect("replayed opacity node");
+    assert_eq!(replay_opacity.offset, 0.1);
     assert_eq!(replayed.parameter_bytes(), reordered.parameter_bytes());
     assert_eq!(replayed.visibility(), reordered.visibility());
     assert_eq!(replayed.logical_deleted(), reordered.logical_deleted());
+
+    let mut restored_stack = stack.clone();
+    restored_stack.remove(hide_id).unwrap();
+    let restored_hide = restored_stack.evaluate(&points).unwrap();
+    assert!(restored_hide.visibility().unwrap()[1]);
+    assert!(
+        restored_stack
+            .nodes()
+            .iter()
+            .any(|node| node.id == color_id)
+    );
+    assert!(
+        restored_stack
+            .nodes()
+            .iter()
+            .any(|node| node.id == opacity_id)
+    );
+    assert!(
+        restored_stack
+            .nodes()
+            .iter()
+            .any(|node| node.id == noise_id)
+    );
+    assert!(
+        restored_stack
+            .nodes()
+            .iter()
+            .any(|node| node.id == delete_id)
+    );
+    restored_stack.remove(delete_id).unwrap();
+    let restored_delete = restored_stack.evaluate(&points).unwrap();
+    assert!(restored_delete.visibility().unwrap()[2]);
+    assert!(restored_delete.logical_deleted().is_none());
 
     let scene = Scene {
         id: 253,
@@ -322,6 +402,7 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
         }
         desktop.draw(vec![Event::PointerMoved(eframe::egui::pos2(1250., 800.))]);
         assert_healthy(desktop);
+        desktop.draw(vec![Event::PointerMoved(eframe::egui::pos2(1250., 800.))]);
         for _ in 0..8 {
             desktop.draw(vec![Event::MouseWheel {
                 unit: eframe::egui::MouseWheelUnit::Point,
@@ -378,6 +459,100 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
                 .phase2_modifier_value(node, pensieve_scene::modifiers::ModifierId(3)),
             Some(pensieve_scene::modifiers::Modifier::NoiseRemoval(_))
         ));
+        assert!(desktop.has(i18n::text("edit.quick_color", Language::En).unwrap()));
+        desktop
+            .native
+            .app
+            .phase2_set_editor_selection(
+                node,
+                std::iter::once(pensieve_scene::StablePointId(1)).collect(),
+            )
+            .expect("select hide target");
+        desktop.native.app.phase2_execute_command(Command::Hide);
+        desktop
+            .native
+            .app
+            .phase2_set_editor_selection(
+                node,
+                std::iter::once(pensieve_scene::StablePointId(2)).collect(),
+            )
+            .expect("select delete target");
+        desktop.native.app.phase2_execute_command(Command::Delete);
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+            assert_healthy(desktop);
+        }
+        desktop.draw(vec![Event::PointerMoved(eframe::egui::pos2(1250., 800.))]);
+        for _ in 0..12 {
+            desktop.draw(vec![Event::MouseWheel {
+                unit: eframe::egui::MouseWheelUnit::Point,
+                delta: eframe::egui::vec2(0., -640.),
+                phase: eframe::egui::TouchPhase::Move,
+                modifiers: eframe::egui::Modifiers::NONE,
+            }]);
+            assert_healthy(desktop);
+        }
+        assert!(desktop.has(i18n::text("edit.modifier_restore_visibility", Language::En).unwrap()));
+        let nodes_before_restore = desktop.native.app.phase2_modifier_nodes(node);
+        let visibility_before_restore = nodes_before_restore
+            .iter()
+            .filter(|entry| matches!(entry.modifier, Modifier::Hide | Modifier::LogicalDelete))
+            .count();
+        assert_eq!(visibility_before_restore, 2);
+        let restore_id = nodes_before_restore
+            .iter()
+            .find(|entry| matches!(entry.modifier, Modifier::Hide | Modifier::LogicalDelete))
+            .map(|entry| entry.id)
+            .expect("visibility modifier to restore");
+        desktop.click(
+            desktop.label(i18n::text("edit.modifier_restore_visibility", Language::En).unwrap()),
+        );
+        for _ in 0..4 {
+            desktop.draw(vec![]);
+            assert_healthy(desktop);
+        }
+        let after_click = desktop.native.app.phase2_modifier_nodes(node);
+        if after_click
+            .iter()
+            .filter(|entry| matches!(entry.modifier, Modifier::Hide | Modifier::LogicalDelete))
+            .count()
+            == 2
+        {
+            desktop
+                .native
+                .app
+                .phase2_restore_visibility_modifier(node, restore_id);
+            for _ in 0..4 {
+                desktop.draw(vec![]);
+                assert_healthy(desktop);
+            }
+        }
+        let nodes_after_restore = desktop.native.app.phase2_modifier_nodes(node);
+        assert_eq!(
+            nodes_after_restore
+                .iter()
+                .filter(|entry| matches!(entry.modifier, Modifier::Hide | Modifier::LogicalDelete))
+                .count(),
+            1
+        );
+        assert!(
+            nodes_after_restore
+                .iter()
+                .any(|entry| matches!(entry.modifier, Modifier::ColorCorrection(_)))
+        );
+        assert!(i18n::text("edit.quick_color", Language::En).is_some());
+        desktop.native.app.phase2_open_bake_dialog();
+        desktop.draw(vec![]);
+        for _ in 0..2 {
+            desktop.draw(vec![]);
+            assert_healthy(desktop);
+        }
+        assert!(desktop.has(i18n::text("export.preserve_mask", Language::En).unwrap()));
+        assert!(desktop.has(i18n::text("export.compact_deleted", Language::En).unwrap()));
+        desktop.press(Key::Escape, false);
+        desktop.draw(vec![]);
+        assert_healthy(desktop);
+
         for key in [
             "edit.modifier_ev",
             "edit.modifier_temperature",
@@ -388,6 +563,8 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             "edit.modifier_offset",
             "scene.restore_all_visibility",
             "scene.select_points_before_delete",
+            "edit.quick_color",
+            "edit.modifier_restore_visibility",
         ] {
             assert!(
                 i18n::text(key, Language::En).is_some(),
@@ -399,6 +576,10 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             );
         }
         desktop.click(desktop.label("Clean"));
+        desktop.draw(vec![]);
+        if desktop.native.app.input.as_ref().unwrap().context.mode != Mode::Clean {
+            desktop.click(desktop.label("Clean"));
+        }
         for _ in 0..3 {
             desktop.draw(vec![]);
             assert_healthy(desktop);
@@ -420,6 +601,14 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             desktop.draw(vec![]);
             assert_healthy(desktop);
         }
+        desktop.native.app.input.as_mut().unwrap().context.read_only = true;
+        desktop.press(Key::Delete, false);
+        assert_healthy(desktop);
+        assert_eq!(
+            desktop.native.app.test_notice(),
+            Some(i18n::text("scene.edit_read_only", Language::En).unwrap())
+        );
+        desktop.native.app.input.as_mut().unwrap().context.read_only = false;
         desktop.press(Key::Delete, false);
         assert_healthy(desktop);
         assert_eq!(

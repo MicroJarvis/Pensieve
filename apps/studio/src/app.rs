@@ -5807,6 +5807,54 @@ impl Studio {
 
     #[cfg(test)]
     #[allow(dead_code)]
+    pub(crate) fn phase2_restore_visibility_modifier(
+        &mut self,
+        node: pensieve_application::viewer::SceneNodeId,
+        modifier: pensieve_scene::modifiers::ModifierId,
+    ) {
+        self.restore_visibility_modifier_in_edit(node, modifier);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_set_editor_selection(
+        &mut self,
+        node: pensieve_application::viewer::SceneNodeId,
+        ids: std::collections::BTreeSet<pensieve_scene::StablePointId>,
+    ) -> Result<(), String> {
+        let document = self
+            .editor_document
+            .as_mut()
+            .ok_or("Studio document is unavailable")?;
+        document
+            .document
+            .select(node.0, ids)
+            .map_err(str::to_owned)?;
+        document.refresh_history_bytes();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_open_bake_dialog(&mut self) {
+        self.shell.open_bake_dialog();
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn phase2_modifier_nodes(
+        &self,
+        node: pensieve_application::viewer::SceneNodeId,
+    ) -> Vec<pensieve_editor::ModifierNode> {
+        self.editor_document
+            .as_ref()
+            .and_then(|document| document.document.live().editor(node.0).ok())
+            .map(|state| state.modifiers.nodes().to_vec())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn phase2_modifier_value(
         &self,
         node: pensieve_application::viewer::SceneNodeId,

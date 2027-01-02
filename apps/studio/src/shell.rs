@@ -316,6 +316,10 @@ impl Shell {
     pub(super) fn dialog_active(&self) -> bool {
         self.dialog != Dialog::None
     }
+    #[cfg(test)]
+    pub(super) fn open_bake_dialog(&mut self) {
+        self.dialog = Dialog::Bake;
+    }
 
     pub(super) fn has_active_task(&self) -> bool {
         self.busy
@@ -375,6 +379,25 @@ impl Studio {
         Ok(())
     }
 
+    fn edit_selected_point_ids(
+        &self,
+        node: pensieve_application::viewer::SceneNodeId,
+    ) -> BTreeSet<pensieve_scene::StablePointId> {
+        self.selections
+            .get(&node)
+            .map(|selection| selection.selected_ids(node))
+            .or_else(|| {
+                self.editor_document
+                    .as_ref()?
+                    .document
+                    .live()
+                    .editor(node.0)
+                    .ok()
+                    .map(|state| state.selected.clone())
+            })
+            .unwrap_or_default()
+    }
+
     fn apply_point_modifier_in_edit(&mut self, modifier: Modifier) {
         if self.scene_read_only() {
             self.notice = Some(self.tr("scene.edit_read_only").into());
@@ -397,20 +420,7 @@ impl Studio {
                 }
             }
         }
-        let selected = self
-            .selections
-            .get(&node)
-            .map(|selection| selection.selected_ids(node))
-            .or_else(|| {
-                self.editor_document
-                    .as_ref()?
-                    .document
-                    .live()
-                    .editor(node.0)
-                    .ok()
-                    .map(|state| state.selected.clone())
-            })
-            .unwrap_or_default();
+        let selected = self.edit_selected_point_ids(node);
         if selected.is_empty() {
             let key = match modifier {
                 Modifier::Hide => "scene.select_points_before_hide",
@@ -479,6 +489,55 @@ impl Studio {
 
     fn logical_delete_selected_points_in_edit(&mut self) {
         self.apply_point_modifier_in_edit(Modifier::LogicalDelete);
+    }
+
+    pub(super) fn restore_visibility_modifier_in_edit(
+        &mut self,
+        node: pensieve_application::viewer::SceneNodeId,
+        modifier: ModifierId,
+    ) {
+        if self.scene_read_only() {
+            self.notice = Some(self.tr("scene.edit_read_only").into());
+            return;
+        }
+        let Some(document) = self.editor_document.as_mut() else {
+            self.notice = Some(self.tr("scene.selected_instance_unavailable").into());
+            return;
+        };
+        let Ok(target) = document.document.target(node.0) else {
+            self.notice = Some(self.tr("scene.selected_instance_unavailable").into());
+            return;
+        };
+        let is_visibility_modifier = document
+            .document
+            .live()
+            .editor(node.0)
+            .ok()
+            .and_then(|state| {
+                state
+                    .modifiers
+                    .nodes()
+                    .iter()
+                    .find(|entry| entry.id == modifier)
+            })
+            .is_some_and(|entry| {
+                matches!(entry.modifier, Modifier::Hide | Modifier::LogicalDelete)
+            });
+        if !is_visibility_modifier {
+            return;
+        }
+        if let Err(error) = document.document.modify(ModifierAdjustment::Remove {
+            target,
+            modifier,
+            merge_key: None,
+        }) {
+            self.error = Some(error.to_string());
+            return;
+        }
+        document.refresh_history_bytes();
+        if let Err(error) = self.refresh_evaluated_instances([node]) {
+            self.error = Some(error);
+        }
     }
 
     pub(super) fn commit_modifier_adjustment(
@@ -630,10 +689,40 @@ impl Studio {
             })
             .unwrap_or(false);
         let mut pending = None;
+        let mut restore_requested = None;
         let mut bake_requested = false;
         ui.horizontal_wrapped(|ui| {
             ui.heading(i18n::text("edit.modifiers", language).unwrap());
             let read_only = self.scene_read_only();
+            let quick_color = ui.add_enabled(
+                !read_only && nodes.len() < pensieve_editor::MAX_MODIFIER_NODES,
+                egui::Button::new(i18n::text("edit.quick_color", language).unwrap()),
+            );
+            if nodes.len() >= pensieve_editor::MAX_MODIFIER_NODES {
+                quick_color.clone().on_disabled_hover_text(
+                    i18n::text("edit.modifier_limit_hint", language).unwrap(),
+                );
+            } else if !quick_color.enabled() {
+                quick_color
+                    .clone()
+                    .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+            }
+            if quick_color.clicked() {
+                let id = nodes
+                    .iter()
+                    .map(|node| node.id.0)
+                    .max()
+                    .and_then(|id| id.checked_add(1))
+                    .unwrap_or(1);
+                pending = Some(ModifierAdjustment::Add {
+                    target,
+                    node: ModifierNode::new(
+                        ModifierId(id),
+                        Modifier::ColorCorrection(Default::default()),
+                    ),
+                    merge_key: None,
+                });
+            }
             let local = ui.add_enabled(
                 !read_only,
                 Button::selectable(
@@ -720,6 +809,25 @@ impl Studio {
                         _ => "edit.modifier_unknown",
                     };
                     ui.label(i18n::text(key, language).unwrap());
+                    if matches!(
+                        node_state.modifier,
+                        Modifier::Hide | Modifier::LogicalDelete
+                    ) {
+                        let restore = ui.add_enabled(
+                            !self.scene_read_only(),
+                            egui::Button::new(
+                                i18n::text("edit.modifier_restore_visibility", language).unwrap(),
+                            ),
+                        );
+                        if !restore.enabled() {
+                            restore
+                                .clone()
+                                .on_disabled_hover_text(self.tr("scene.edit_read_only"));
+                        }
+                        if restore.clicked() {
+                            restore_requested = Some(node_state.id);
+                        }
+                    }
                     let remove = ui.add_enabled(
                         !self.scene_read_only(),
                         egui::Button::new(i18n::text("edit.modifier_remove", language).unwrap()),
@@ -1280,6 +1388,10 @@ impl Studio {
                 });
             }
         });
+        if let Some(modifier) = restore_requested {
+            self.restore_visibility_modifier_in_edit(node, modifier);
+            ui.ctx().request_repaint();
+        }
         if let Some(adjustment) = pending {
             self.commit_modifier_adjustment(node, adjustment);
             ui.ctx().request_repaint();
@@ -1481,6 +1593,7 @@ impl Studio {
         let populated = self.populated();
         let mut commands = Vec::new();
         let mut delete_confirmation = None;
+        let mut delete_read_only = false;
         let mut clear_search = false;
         let mut clear_selection = false;
         {
@@ -1489,6 +1602,9 @@ impl Studio {
                 match &delivery.action {
                     Some(Action::ClearSearch) => clear_search = true,
                     Some(Action::ClearSelection) => clear_selection = true,
+                    Some(Action::Disabled(Command::Delete, Disabled::ReadOnly)) => {
+                        delete_read_only = true;
+                    }
                     Some(Action::Command(intent)) => {
                         if !populated && intent.command == Command::Train {
                             // Phase 1 welcome screen is stricter than TOP-06.
@@ -1505,6 +1621,9 @@ impl Studio {
                     _ => {}
                 }
             }
+        }
+        if delete_read_only {
+            self.notice = Some(self.tr("scene.edit_read_only").into());
         }
         if let Some(frozen) = delete_confirmation {
             self.begin_delete_all_confirmation(frozen);
@@ -2081,6 +2200,11 @@ impl Studio {
         }
         if command == Delete {
             if self.shell.mode == Mode::Edit {
+                if self.scene_read_only() {
+                    self.notice = Some(self.tr("scene.edit_read_only").into());
+                    self.sync_shell();
+                    return;
+                }
                 let selected = self
                     .targets
                     .active()
@@ -3105,6 +3229,13 @@ impl Studio {
                             } else {
                                 ""
                             };
+                            let delete_reason = if self.scene_read_only() {
+                                self.tr("scene.edit_read_only")
+                            } else if selected_count == 0 {
+                                self.tr("scene.select_points_before_delete")
+                            } else {
+                                ""
+                            };
                             if !hide.enabled() && !hide_reason.is_empty() {
                                 hide.clone().on_disabled_hover_text(hide_reason);
                             }
@@ -3116,8 +3247,8 @@ impl Studio {
                                 hide_enabled,
                                 egui::Button::new(self.tr("edit.modifier_delete")),
                             );
-                            if !delete.enabled() && !hide_reason.is_empty() {
-                                delete.clone().on_disabled_hover_text(hide_reason);
+                            if !delete.enabled() && !delete_reason.is_empty() {
+                                delete.clone().on_disabled_hover_text(delete_reason);
                             }
                             if delete.clicked() {
                                 self.logical_delete_selected_points_in_edit();
