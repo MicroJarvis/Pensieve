@@ -7,7 +7,7 @@ use pensieve_gpu::Budget;
 use serde_json::{Value, json};
 use std::{env, path::Path, process::ExitCode};
 
-const USAGE: &str = "project apply PATH ACTION.json [--interactive] | project check PATH | project recover PATH --generation N | edit TRAINING_DIR --script FILE.json | run --config job.json | batch --config batch.json | inspect INPUT.(ply|sog) | render INPUT.(ply|sog) --camera YAW PITCH ZOOM --size WIDTH HEIGHT --output FILE.png (inspect/render/run/batch accept trailing --budget lite|standard|pro|custom:BYTES or --budget-config FILE.json)";
+const USAGE: &str = "project apply PATH ACTION.json [--interactive] | project check PATH | project recover PATH --generation N | edit TRAINING_DIR --script FILE.json | run --config job.json | batch --config batch.json | benchmark --manifest MANIFEST.json --out DIR | inspect INPUT.(ply|sog) | render INPUT.(ply|sog) --camera YAW PITCH ZOOM --size WIDTH HEIGHT --output FILE.png (inspect/render/run/batch/benchmark accept trailing --budget lite|standard|pro|custom:BYTES or --budget-config FILE.json)";
 type Error = (&'static str, String);
 
 fn budget_args(args: &[String]) -> Result<(&[String], Budget), Error> {
@@ -91,6 +91,21 @@ fn run(args: &[String]) -> Result<Value, Error> {
         return project::run::<pensieve_project::Project>(input, rest);
     }
     let (rest, budget) = budget_args(rest)?;
+    if command == "benchmark" {
+        let (manifest_path, out_dir) = pensieve_cli::parse_benchmark_args(input, rest)?;
+        let report = pensieve_application::pipeline::benchmark::run_benchmark_with_budget(
+            manifest_path,
+            out_dir,
+            budget,
+        )
+        .map_err(|e| ("benchmark", e.to_string()))?;
+        let mut value = serde_json::to_value(&report).map_err(|e| ("summary", e.to_string()))?;
+        if let Some(ledger) = pensieve_gpu::Gpu::global_ledger() {
+            value["budget"] = readout(ledger.budget());
+        }
+        value["command"] = json!("benchmark");
+        return Ok(value);
+    }
     if matches!(command.as_str(), "run" | "batch") {
         let [path] = rest else { return Err(usage()) };
         if input != "--config" {

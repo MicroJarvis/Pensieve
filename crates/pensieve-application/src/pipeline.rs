@@ -1,5 +1,6 @@
 //! One photo-to-model job. Both front ends own the registered GPU and choose
 //! what to do with the published version (import into Studio or release).
+pub mod benchmark;
 mod config;
 mod solver;
 mod video;
@@ -417,6 +418,7 @@ fn train(
     gpu: &Gpu,
     brush: &BrushViewer,
     data: &solver::Dataset,
+    train_views: &[pensieve_io::dataset::View],
     config: TrainingConfig,
     asset: AssetId,
     job: &mut Job<'_>,
@@ -426,7 +428,6 @@ fn train(
     let mut trainer = brush.photo_trainer(id, seed(&data.model))?;
     session.start()?;
     let mut queue = Queue::new(session);
-    let (train_views, _) = split_training_validation(&data.views)?;
     let schedule = Schedule {
         initial: config.rates,
         position_end: config.rates.position,
@@ -808,7 +809,8 @@ impl Pipeline<'_> {
             );
         }
         let data = data.confirm()?;
-        let (queue, trainer) = train(self.gpu, self.brush, &data, config, asset, job)?;
+        let (train_views, validation_views) = split_training_validation(&data.views)?;
+        let (queue, trainer) = train(self.gpu, self.brush, &data, train_views, config, asset, job)?;
         job.check()?;
         let session = queue.session();
         if session.completed_steps() == 0 {
@@ -841,7 +843,6 @@ impl Pipeline<'_> {
             .insert("solver".into(), self.solver.name().into());
         eval.external
             .insert("inspection".into(), data.digest.into());
-        let (_, validation_views) = split_training_validation(&data.views)?;
         let snapshot_before = renderer.snapshot();
         let evaluation_archive =
             match offline_eval::evaluate(&eval, validation_views, &mut renderer, job.cancel) {

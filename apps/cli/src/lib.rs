@@ -217,3 +217,81 @@ pub fn finish(gpu: &Gpu, result: Result<Value, Error>) -> Result<Value, Error> {
     output["internal"] = json!(cfg!(feature = "internal-training"));
     Ok(output)
 }
+
+/// Parse `benchmark --manifest <path> --out <dir>` arguments after budget flags
+/// have been stripped by the CLI entrypoint.
+pub fn parse_benchmark_args<'a>(
+    first: &'a str,
+    rest: &'a [String],
+) -> Result<(&'a Path, &'a Path), Error> {
+    match (first, rest) {
+        ("--manifest", [manifest, out_flag, out_dir]) if out_flag == "--out" => {
+            Ok((Path::new(manifest), Path::new(out_dir)))
+        }
+        ("--out", [out_dir, manifest_flag, manifest]) if manifest_flag == "--manifest" => {
+            Ok((Path::new(manifest), Path::new(out_dir)))
+        }
+        _ => Err((
+            "usage",
+            "benchmark requires --manifest MANIFEST.json --out DIR".to_owned(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod benchmark_cli_tests {
+    use super::*;
+    use pensieve_application::pipeline::benchmark::{
+        BENCHMARK_SCHEMA, BenchmarkManifest, PoseSource,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn parse_benchmark_args_accepts_both_flag_orders_and_rejects_bad_flags() {
+        let rest = vec!["m.json".into(), "--out".into(), "/tmp/out".into()];
+        let (m, o) = parse_benchmark_args("--manifest", &rest).unwrap();
+        assert_eq!(m, Path::new("m.json"));
+        assert_eq!(o, Path::new("/tmp/out"));
+
+        let swapped = vec!["/tmp/out".into(), "--manifest".into(), "m.json".into()];
+        let (m2, o2) = parse_benchmark_args("--out", &swapped).unwrap();
+        assert_eq!(m2, Path::new("m.json"));
+        assert_eq!(o2, Path::new("/tmp/out"));
+
+        assert_eq!(
+            parse_benchmark_args("--config", &rest).unwrap_err().0,
+            "usage"
+        );
+        assert_eq!(
+            parse_benchmark_args("--manifest", &["m.json".into()])
+                .unwrap_err()
+                .0,
+            "usage"
+        );
+    }
+
+    #[test]
+    fn benchmark_manifest_split_hash_matches_canonical_json_contract() {
+        let manifest = BenchmarkManifest {
+            schema: BENCHMARK_SCHEMA,
+            dataset: "office".into(),
+            scene: "office64_colmap".into(),
+            pose_source: PoseSource::Colmap,
+            photos_dir: None,
+            reconstruction_root: Some(PathBuf::from("/tmp/office64")),
+            reconstruction_json: Some(PathBuf::from("/tmp/office64/reconstruction.json")),
+            source_hw: Some([1058, 1883]),
+            train_image_ids: vec![2, 3, 4],
+            eval_image_ids: vec![1],
+            long_side: 512,
+            steps: 1000,
+            seed: 31,
+            export_ply: true,
+            metadata: BTreeMap::new(),
+        };
+        manifest.validate().unwrap();
+        let digest = manifest.split_sha256().unwrap();
+        assert_eq!(digest.len(), 64);
+        assert_eq!(digest, manifest.split_sha256().unwrap());
+    }
+}
