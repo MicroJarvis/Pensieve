@@ -21,6 +21,18 @@ pub const MIN_SSIM_SIDE: u32 = 11;
 
 const MIN_OPACITY_CLAMP: f32 = 1.0 / 255.0;
 const OPACITY_RESET_TAIL_STEPS: u32 = 500;
+const SHORT_RUN_OPACITY_RESET_MIN_STEPS: u32 = 900;
+const MEDIUM_RUN_OPACITY_RESET_MIN_STEPS: u32 = 2_000;
+const LONG_RUN_OPACITY_RESET_MIN_STEPS: u32 = 6_000;
+const SHORT_RUN_OPACITY_RESET_EVERY: u32 = 400;
+const SHORT_RUN_OPACITY_RESET_VALUE: f32 = 0.12;
+const MEDIUM_RUN_OPACITY_RESET_EVERY: u32 = 1_000;
+const MEDIUM_RUN_OPACITY_RESET_VALUE: f32 = 0.05;
+const DEFAULT_ADAM_PRUNE_FRACTION: f32 = 0.06;
+const MAX_ADAM_PRUNE_FRACTION: f32 = 0.5;
+const ADAM_SATURATION_FLOOR: f32 = 0.05;
+const ADAM_SCORE_BASE_WEIGHT: f32 = 0.25;
+const ADAM_REF_EPS: f32 = 1e-12;
 const MAX_SAFE_LOG_SCALE: f32 = 20.0;
 const PRUNE_SCREEN_RADIUS_LIMIT: f32 = 1.5;
 
@@ -53,9 +65,15 @@ pub struct DensificationConfig {
     pub max_splats: u32,
     /// Guaranteed minimum surviving splats after pruning (at least 1).
     pub min_splats: u32,
-    /// Optional opacity reset cadence (`0` disables). Never triggers within
-    /// `OPACITY_RESET_TAIL_STEPS` of `refine_stop`.
+    /// Conservative fraction of post-hard-prune surviving splats pruned per
+    /// refine step using Adam's second-moment opacity statistics (`0.0` disables).
+    pub adam_prune_fraction: f32,
+    /// Optional opacity reset cadence (`0` disables).
     pub opacity_reset_every: u32,
+    /// Optional inclusive upper step bound for opacity resets (`0` defaults to
+    /// `refine_stop.saturating_sub(OPACITY_RESET_TAIL_STEPS)`). Always clamped
+    /// to `refine_stop` so resets never fire outside the refinement window.
+    pub opacity_reset_stop: u32,
     /// Upper opacity cap applied during an opacity reset.
     pub opacity_reset_value: f32,
     /// Weight `w` in `(1 - w) * L1 + w * (1 - SSIM)`.
@@ -77,7 +95,9 @@ impl Default for DensificationConfig {
             max_screen_radius: 0.5,
             max_splats: 1_000_000,
             min_splats: 1,
+            adam_prune_fraction: DEFAULT_ADAM_PRUNE_FRACTION,
             opacity_reset_every: 3_000,
+            opacity_reset_stop: 0,
             opacity_reset_value: 0.01,
             ssim_weight: DEFAULT_SSIM_WEIGHT,
         }
@@ -93,26 +113,55 @@ impl DensificationConfig {
         }
     }
 
-    /// Adapt refine start/interval/stop cleanly to a job's total step budget.
+    /// Adapt refine start/interval/stop, Adam second-moment pruning, and
+    /// periodic opacity reset recovery windows cleanly to a job's total step
+    /// budget.
     pub fn for_total_steps(total_steps: u32) -> Self {
         let mut config = Self::default();
         if total_steps >= 200 {
             config.refine_start = 100;
             config.refine_every = 100;
             config.refine_stop = (total_steps.saturating_mul(3) / 4).clamp(100, 15_000);
+            if total_steps >= LONG_RUN_OPACITY_RESET_MIN_STEPS {
+                config.opacity_reset_every = 3_000;
+                config.opacity_reset_stop =
+                    config.refine_stop.saturating_sub(OPACITY_RESET_TAIL_STEPS);
+                config.opacity_reset_value = 0.01;
+            } else if total_steps >= MEDIUM_RUN_OPACITY_RESET_MIN_STEPS {
+                config.opacity_reset_every = MEDIUM_RUN_OPACITY_RESET_EVERY;
+                config.opacity_reset_stop = total_steps
+                    .saturating_sub(OPACITY_RESET_TAIL_STEPS)
+                    .min(config.refine_stop);
+                config.opacity_reset_value = MEDIUM_RUN_OPACITY_RESET_VALUE;
+            } else if total_steps >= SHORT_RUN_OPACITY_RESET_MIN_STEPS {
+                // Leave >= 500 recovery steps before `total_steps` and apply a
+                // gentle opacity cap so foreground floaters clear without
+                // dimming converged surfaces in 1k-step Fast runs.
+                config.opacity_reset_every = SHORT_RUN_OPACITY_RESET_EVERY;
+                config.opacity_reset_stop = total_steps
+                    .saturating_sub(OPACITY_RESET_TAIL_STEPS)
+                    .min(config.refine_stop);
+                config.opacity_reset_value = SHORT_RUN_OPACITY_RESET_VALUE;
+            } else {
+                config.opacity_reset_every = 0;
+                config.opacity_reset_stop = 0;
+            }
         } else if total_steps >= 40 {
             let every = (total_steps / 4).clamp(20, 100);
             config.refine_start = every;
             config.refine_every = every;
             config.refine_stop = (total_steps.saturating_mul(3) / 4).max(every);
             config.opacity_reset_every = 0;
+            config.opacity_reset_stop = 0;
         } else {
             // Very short smoke runs (< 40 steps) leave topology untouched unless
             // a caller configures an explicit schedule.
             config.refine_start = 100;
             config.refine_every = 100;
             config.refine_stop = 15_000;
+            config.adam_prune_fraction = 0.0;
             config.opacity_reset_every = 0;
+            config.opacity_reset_stop = 0;
         }
         config
     }
@@ -155,6 +204,11 @@ impl DensificationConfig {
         if self.max_splats == 0 || self.min_splats == 0 || self.min_splats > self.max_splats {
             return Err("invalid min_splats/max_splats bounds".into());
         }
+        if !self.adam_prune_fraction.is_finite()
+            || !(0.0..=MAX_ADAM_PRUNE_FRACTION).contains(&self.adam_prune_fraction)
+        {
+            return Err("adam_prune_fraction must be finite in [0, 0.5]".into());
+        }
         if !self.opacity_reset_value.is_finite()
             || !(MIN_OPACITY_CLAMP..1.0 - MIN_OPACITY_CLAMP).contains(&self.opacity_reset_value)
         {
@@ -171,11 +225,17 @@ impl DensificationConfig {
     }
 
     pub fn should_reset_opacity(&self, step: u32) -> bool {
-        self.enabled
-            && self.opacity_reset_every > 0
-            && step >= self.opacity_reset_every
+        if !self.enabled || self.opacity_reset_every == 0 {
+            return false;
+        }
+        let stop = if self.opacity_reset_stop > 0 {
+            self.opacity_reset_stop.min(self.refine_stop)
+        } else {
+            self.refine_stop.saturating_sub(OPACITY_RESET_TAIL_STEPS)
+        };
+        step >= self.opacity_reset_every
+            && step <= stop
             && step.is_multiple_of(self.opacity_reset_every)
-            && step.saturating_add(OPACITY_RESET_TAIL_STEPS) <= self.refine_stop
     }
 }
 
@@ -185,6 +245,7 @@ pub struct RefineSummary {
     pub step: u32,
     pub before: usize,
     pub pruned: usize,
+    pub adam_pruned: usize,
     pub non_finite_pruned: usize,
     pub cloned: usize,
     pub split: usize,
@@ -350,6 +411,115 @@ fn inv_sigmoid_scalar(x: f32) -> f32 {
 
 fn sigmoid_scalar(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
+}
+
+/// Saturation-compensated RMS gradient magnitude for `raw_opacity`:
+/// converts Adam's logit-space second moment `v_opacity = E[(dL/do)^2]` into
+/// an opacity-space sensitivity proxy `sqrt(v_opacity) / max(1 - alpha, 0.05)`.
+fn adam_opacity_sensitivity(alpha: f32, v_opacity: f32) -> f32 {
+    v_opacity.sqrt() / (1.0 - alpha).max(ADAM_SATURATION_FLOOR)
+}
+
+/// Compute the InstantGS-inspired second-moment opacity importance score for a
+/// single Gaussian given its opacity logit, Adam second moment `v_opacity`
+/// (`exp_avg_sq`), and the batch median sensitivity scale `ref_scale > 0`.
+///
+/// Strictly monotonic in both `alpha = sigmoid(raw_opacity)` and `v_opacity`:
+/// high-opacity / high-second-moment splats score substantially higher than
+/// low-opacity or low-second-moment redundant splats, while log-damping keeps
+/// noisy low-opacity floaters from outranking converged opaque surfaces.
+pub(super) fn adam_opacity_importance_score(
+    raw_opacity: f32,
+    v_opacity: f32,
+    ref_scale: f32,
+) -> Option<f32> {
+    if !raw_opacity.is_finite()
+        || !v_opacity.is_finite()
+        || v_opacity < 0.0
+        || !ref_scale.is_finite()
+        || ref_scale <= 0.0
+    {
+        return None;
+    }
+    let alpha = sigmoid_scalar(raw_opacity);
+    if !alpha.is_finite() {
+        return None;
+    }
+    let sensitivity = adam_opacity_sensitivity(alpha, v_opacity);
+    let score = alpha * alpha * (ADAM_SCORE_BASE_WEIGHT + (1.0 + sensitivity / ref_scale).ln());
+    score.is_finite().then_some(score)
+}
+
+/// Select the lowest-importance surviving splats to prune using Adam's
+/// `v_opacity` second moment, conservatively bounded by `prune_fraction` and
+/// `min_keep`.
+///
+/// Safely degrades to an empty selection (0 pruned) whenever `prune_fraction`
+/// is non-positive/non-finite, dimensions mismatch, `survivors.len() <= min_keep`,
+/// any surviving splat has non-finite or negative `v_opacity`, or all surviving
+/// splats have zero `v_opacity` (e.g. cold or freshly reset Adam state).
+pub(super) fn select_adam_second_moment_prune(
+    survivors: &[usize],
+    raw_opacities: &[f32],
+    v_opacity: &[f32],
+    prune_fraction: f32,
+    min_keep: usize,
+) -> Vec<usize> {
+    if !prune_fraction.is_finite()
+        || prune_fraction <= 0.0
+        || v_opacity.len() != raw_opacities.len()
+        || survivors.len() <= min_keep
+    {
+        return Vec::new();
+    }
+    let clamped_fraction = prune_fraction.min(MAX_ADAM_PRUNE_FRACTION);
+    let target = ((survivors.len() as f32) * clamped_fraction).floor() as usize;
+    let removable = target.min(survivors.len().saturating_sub(min_keep));
+    if removable == 0 {
+        return Vec::new();
+    }
+
+    let mut positive_sensitivities = Vec::with_capacity(survivors.len());
+    for &idx in survivors {
+        let Some(&raw_o) = raw_opacities.get(idx) else {
+            return Vec::new();
+        };
+        let Some(&v) = v_opacity.get(idx) else {
+            return Vec::new();
+        };
+        if !raw_o.is_finite() || !v.is_finite() || v < 0.0 {
+            return Vec::new();
+        }
+        if v > 0.0 {
+            let alpha = sigmoid_scalar(raw_o);
+            let s = adam_opacity_sensitivity(alpha, v);
+            if !s.is_finite() {
+                return Vec::new();
+            }
+            positive_sensitivities.push(s);
+        }
+    }
+    if positive_sensitivities.is_empty() {
+        return Vec::new();
+    }
+    positive_sensitivities.sort_by(f32::total_cmp);
+    let ref_scale = positive_sensitivities[positive_sensitivities.len() / 2].max(ADAM_REF_EPS);
+
+    let mut scored = Vec::with_capacity(survivors.len());
+    for &idx in survivors {
+        let Some(score) =
+            adam_opacity_importance_score(raw_opacities[idx], v_opacity[idx], ref_scale)
+        else {
+            return Vec::new();
+        };
+        scored.push((idx, score));
+    }
+    scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    scored
+        .into_iter()
+        .take(removable)
+        .map(|(idx, _)| idx)
+        .collect()
 }
 
 /// Hamilton quaternion rotation `q * v * q^-1` for `[N, 4]` WXYZ unit
@@ -567,6 +737,34 @@ pub(super) fn refine_photo_model(ctx: RefineContext<'_>) -> Result<Option<Refine
     // Guarantee non-empty floor (`min_splats >= 1`).
     let min_keep = (ctx.config.min_splats as usize).clamp(1, n);
     let mut survivors: Vec<usize> = (0..n).filter(|&i| !prune[i]).collect();
+
+    // 1b. InstantGS-inspired Adam second-moment opacity pruning on surviving
+    // splats (strictly after hard pruning, conservatively capped, and safely
+    // skipped when `v_opacity` is unavailable, all-zero, or non-finite).
+    let mut adam_pruned = 0usize;
+    if ctx.config.adam_prune_fraction > 0.0
+        && survivors.len() > min_keep
+        && let Some(v_tensor) = ctx.adam.opacity_second_moment()
+    {
+        let v_opacity = read_vec(&v_tensor)?;
+        if v_opacity.len() == n {
+            let selected = select_adam_second_moment_prune(
+                &survivors,
+                &raw_opacities,
+                &v_opacity,
+                ctx.config.adam_prune_fraction,
+                min_keep,
+            );
+            if !selected.is_empty() {
+                adam_pruned = selected.len();
+                for idx in selected {
+                    prune[idx] = true;
+                }
+                survivors = (0..n).filter(|&i| !prune[i]).collect();
+            }
+        }
+    }
+
     if survivors.len() < min_keep {
         let mut rescue: Vec<usize> = (0..n)
             .filter(|&i| prune[i] && !non_finite_flags[i])
@@ -683,6 +881,7 @@ pub(super) fn refine_photo_model(ctx: RefineContext<'_>) -> Result<Option<Refine
                 step: ctx.step,
                 before: n,
                 pruned: 0,
+                adam_pruned: 0,
                 non_finite_pruned: 0,
                 cloned: 0,
                 split: 0,
@@ -927,6 +1126,7 @@ pub(super) fn refine_photo_model(ctx: RefineContext<'_>) -> Result<Option<Refine
         step: ctx.step,
         before: n,
         pruned: pruned_count,
+        adam_pruned,
         non_finite_pruned,
         cloned: clone_positions.len(),
         split: split_positions.len(),

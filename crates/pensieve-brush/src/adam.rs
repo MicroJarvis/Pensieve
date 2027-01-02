@@ -153,6 +153,11 @@ impl Adam {
         }
     }
 
+    /// Read-only view of the Adam second moment (`exp_avg_sq`) for `raw_opacities`.
+    pub(super) fn opacity_second_moment(&self) -> Option<Tensor<1>> {
+        self.opacity.as_ref().map(|m| m.second.clone())
+    }
+
     pub(super) fn reset_opacity_moments(&mut self, device: &Device, n: usize) {
         if let Some(m) = self.opacity.as_mut() {
             m.first = Tensor::zeros([n], device);

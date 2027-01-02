@@ -72,6 +72,18 @@ fn densification_config_validation_and_schedules() {
             prune_opacity_threshold: 1.0,
             ..default_cfg
         },
+        DensificationConfig {
+            adam_prune_fraction: -0.01,
+            ..default_cfg
+        },
+        DensificationConfig {
+            adam_prune_fraction: 0.6,
+            ..default_cfg
+        },
+        DensificationConfig {
+            adam_prune_fraction: f32::NAN,
+            ..default_cfg
+        },
     ] {
         assert!(bad.validate().is_err(), "expected error for {bad:?}");
         bad.enabled = false;
@@ -79,6 +91,163 @@ fn densification_config_validation_and_schedules() {
             assert!(bad.validate().is_ok());
         }
     }
+}
+
+#[test]
+fn opacity_reset_schedule_windows_across_step_budgets() {
+    // Short runs (< 900 steps) never trigger opacity reset so late-stage Gaussians
+    // are never dimmed without a sufficient recovery window.
+    for total in [8_u32, 80, 400, 800] {
+        let cfg = DensificationConfig::for_total_steps(total);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.opacity_reset_every, 0, "unexpected reset for {total}");
+        for step in (100..=total).step_by(100) {
+            assert!(
+                !cfg.should_reset_opacity(step),
+                "step {step} should not reset for total={total}"
+            );
+        }
+    }
+
+    // Fast 1,000-step run: single gentle reset at step 400 (600 recovery steps left),
+    // never in the late tail (500..=1000).
+    let fast = DensificationConfig::for_total_steps(1_000);
+    fast.validate().unwrap();
+    assert_eq!(fast.opacity_reset_every, 400);
+    assert_eq!(fast.opacity_reset_stop, 500);
+    assert!((fast.opacity_reset_value - 0.12).abs() < 1e-6);
+    assert!(!fast.should_reset_opacity(100));
+    assert!(!fast.should_reset_opacity(300));
+    assert!(fast.should_reset_opacity(400));
+    assert!(!fast.should_reset_opacity(500));
+    assert!(!fast.should_reset_opacity(700));
+    assert!(!fast.should_reset_opacity(800));
+    assert!(!fast.should_reset_opacity(1_000));
+
+    // Medium 3,000-step run: resets at 1,000 and 2,000 (1,000 recovery steps left).
+    let medium = DensificationConfig::for_total_steps(3_000);
+    medium.validate().unwrap();
+    assert_eq!(medium.opacity_reset_every, 1_000);
+    assert!(medium.should_reset_opacity(1_000));
+    assert!(medium.should_reset_opacity(2_000));
+    assert!(!medium.should_reset_opacity(3_000));
+
+    // Long 30,000-step run: classic 3,000 cadence stopping >= 500 steps before refine_stop.
+    let long = DensificationConfig::for_total_steps(30_000);
+    long.validate().unwrap();
+    assert_eq!(long.opacity_reset_every, 3_000);
+    assert!(long.should_reset_opacity(3_000));
+    assert!(long.should_reset_opacity(12_000));
+    assert!(!long.should_reset_opacity(15_000));
+}
+
+#[test]
+fn adam_second_moment_score_monotonicity_and_ranking() {
+    let ref_scale = 0.05;
+
+    // Strictly monotonic in v_opacity at fixed raw_opacity.
+    let s_v0 = adam_opacity_importance_score(0.5, 0.0, ref_scale).unwrap();
+    let s_v1 = adam_opacity_importance_score(0.5, 1e-4, ref_scale).unwrap();
+    let s_v2 = adam_opacity_importance_score(0.5, 1e-2, ref_scale).unwrap();
+    let s_v3 = adam_opacity_importance_score(0.5, 1.0, ref_scale).unwrap();
+    assert!(s_v0 < s_v1 && s_v1 < s_v2 && s_v2 < s_v3);
+
+    // Strictly monotonic in alpha (raw_opacity) at fixed v_opacity.
+    let s_a0 = adam_opacity_importance_score(-3.0, 1e-2, ref_scale).unwrap();
+    let s_a1 = adam_opacity_importance_score(0.0, 1e-2, ref_scale).unwrap();
+    let s_a2 = adam_opacity_importance_score(2.0, 1e-2, ref_scale).unwrap();
+    let s_a3 = adam_opacity_importance_score(4.0, 1e-2, ref_scale).unwrap();
+    assert!(s_a0 < s_a1 && s_a1 < s_a2 && s_a2 < s_a3);
+
+    // High-alpha + high-v critical splats score dramatically higher than
+    // low-alpha / low-v redundant splats, and lowest-score points are pruned first.
+    let raw_opacities = vec![
+        2.5,  // 0: high alpha (~0.92), high v -> critical
+        2.0,  // 1: high alpha (~0.88), moderate v -> important
+        0.5,  // 2: medium alpha (~0.62), high v -> important
+        0.0,  // 3: medium alpha (0.50), moderate v
+        -1.5, // 4: low alpha (~0.18), moderate v -> redundant
+        -2.5, // 5: very low alpha (~0.076), tiny v -> most redundant
+        -2.0, // 6: low alpha (~0.12), zero v -> second most redundant
+        1.5,  // 7: high alpha (~0.82), moderate v
+        1.0,  // 8: high alpha (~0.73), moderate v
+        0.8,  // 9: medium-high alpha, moderate v
+    ];
+    let v_opacity = vec![1e-2, 5e-3, 1e-2, 2e-3, 1e-3, 1e-6, 0.0, 3e-3, 3e-3, 2e-3];
+    let survivors: Vec<usize> = (0..10).collect();
+
+    let pruned_20 =
+        select_adam_second_moment_prune(&survivors, &raw_opacities, &v_opacity, 0.20, 1);
+    assert_eq!(pruned_20.len(), 2);
+    assert!(
+        pruned_20.contains(&5),
+        "expected lowest alpha+v splat 5 pruned: {pruned_20:?}"
+    );
+    assert!(
+        pruned_20.contains(&6),
+        "expected low alpha zero-v splat 6 pruned: {pruned_20:?}"
+    );
+    assert!(!pruned_20.contains(&0));
+    assert!(!pruned_20.contains(&1));
+
+    // Scale invariance: scaling all v_opacity by a positive constant preserves ranking.
+    let v_scaled: Vec<f32> = v_opacity.iter().map(|v| v * 1e-4).collect();
+    let pruned_scaled =
+        select_adam_second_moment_prune(&survivors, &raw_opacities, &v_scaled, 0.20, 1);
+    assert_eq!(pruned_20, pruned_scaled);
+}
+
+#[test]
+fn adam_second_moment_prune_caps_degradation_and_floor() {
+    let raw_opacities = vec![0.0_f32; 25];
+    let v_opacity: Vec<f32> = (1..=25).map(|i| i as f32 * 1e-3).collect();
+    let survivors: Vec<usize> = (0..25).collect();
+
+    // Conservative percentage cap: floor(25 * 0.06) == 1 (strictly <= 6%).
+    let pruned_6 = select_adam_second_moment_prune(&survivors, &raw_opacities, &v_opacity, 0.06, 1);
+    assert_eq!(pruned_6, vec![0]);
+
+    // floor(25 * 0.08) == 2 (strictly <= 8%).
+    let pruned_8 = select_adam_second_moment_prune(&survivors, &raw_opacities, &v_opacity, 0.08, 1);
+    assert_eq!(pruned_8, vec![0, 1]);
+
+    // Minimum floor constraint prevents pruning below min_keep.
+    let pruned_floor =
+        select_adam_second_moment_prune(&survivors, &raw_opacities, &v_opacity, 0.50, 24);
+    assert_eq!(pruned_floor.len(), 1);
+
+    let pruned_at_floor =
+        select_adam_second_moment_prune(&survivors, &raw_opacities, &v_opacity, 0.50, 25);
+    assert!(pruned_at_floor.is_empty());
+
+    // Safe degradation on all-zero v_opacity (e.g. cold or freshly reset moments).
+    let all_zero = vec![0.0_f32; 25];
+    assert!(
+        select_adam_second_moment_prune(&survivors, &raw_opacities, &all_zero, 0.20, 1).is_empty()
+    );
+
+    // Safe degradation on non-finite or negative v_opacity.
+    for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1e-5] {
+        let mut bad_v = v_opacity.clone();
+        bad_v[12] = bad_val;
+        assert!(
+            select_adam_second_moment_prune(&survivors, &raw_opacities, &bad_v, 0.20, 1).is_empty(),
+            "expected safe degradation for bad v_opacity={bad_val}"
+        );
+    }
+
+    // Safe degradation on mismatched lengths and zero/invalid fraction.
+    assert!(
+        select_adam_second_moment_prune(&survivors, &raw_opacities, &v_opacity[..10], 0.20, 1)
+            .is_empty()
+    );
+    assert!(
+        select_adam_second_moment_prune(&survivors, &raw_opacities, &v_opacity, 0.0, 1).is_empty()
+    );
+    assert!(
+        select_adam_second_moment_prune(&survivors, &raw_opacities, &v_opacity, f32::NAN, 1)
+            .is_empty()
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -488,7 +657,9 @@ mod metal {
                         max_screen_radius: 0.5,
                         max_splats: 64,
                         min_splats: 1,
+                        adam_prune_fraction: 0.0,
                         opacity_reset_every: 0,
+                        opacity_reset_stop: 0,
                         opacity_reset_value: 0.01,
                         ssim_weight: DEFAULT_SSIM_WEIGHT,
                     };
@@ -685,6 +856,129 @@ mod metal {
                     let final_locked = gate.lock_snapshot().unwrap();
                     gate.verify_snapshot(&final_locked).unwrap();
                     assert_eq!(final_locked.manifest.step, 6);
+                }
+                drop(brush);
+                assert_four_ledgers_zero(&gpu);
+            },
+        );
+    }
+
+    #[test]
+    fn adam_second_moment_prune_and_opacity_reset_metal() {
+        run_in_child(
+            "adam_second_moment_prune_and_opacity_reset_metal",
+            "PENSIEVE_DENSIFY_TEST_ADAM_OPACITY",
+            || {
+                let (gpu, brush) = open_metal();
+                {
+                    let (_dir, views) =
+                        make_textured_views(32, &[[-0.06, 0.0, 0.0], [0.06, 0.0, 0.0]]);
+                    let n_init = 20usize;
+                    let mut positions = Vec::with_capacity(n_init * 3);
+                    let mut opacity_logits = Vec::with_capacity(n_init);
+                    for i in 0..n_init {
+                        let gx = (i % 5) as f32 * 0.12 - 0.24;
+                        let gy = (i / 5) as f32 * 0.12 - 0.18;
+                        positions.extend_from_slice(&[gx, gy, 2.0]);
+                        // Half high-opacity, half lower-opacity (all above hard 0.005 floor).
+                        opacity_logits.push(if i < 10 { 2.0 } else { -2.0 });
+                    }
+                    let seed = SplatFields {
+                        positions,
+                        rotations_wxyz: [1.0, 0.0, 0.0, 0.0].repeat(n_init),
+                        log_scales: [-2.2, -2.2, -2.2].repeat(n_init),
+                        sh: [0.0, 0.0, 0.0].repeat(n_init),
+                        opacity_logits,
+                        sh_count: 1,
+                    };
+
+                    let cfg = DensificationConfig {
+                        enabled: true,
+                        refine_start: 4,
+                        refine_every: 4,
+                        refine_stop: 8,
+                        growth_grad_threshold: 1e6, // isolate prune + reset
+                        growth_select_fraction: 0.0,
+                        prune_opacity_threshold: 0.005,
+                        max_world_scale_multiplier: 10.0,
+                        max_screen_radius: 0.0,
+                        max_splats: 64,
+                        min_splats: 4,
+                        adam_prune_fraction: 0.20,
+                        opacity_reset_every: 4,
+                        opacity_reset_stop: 4,
+                        opacity_reset_value: 0.12,
+                        ssim_weight: DEFAULT_SSIM_WEIGHT,
+                        ..DensificationConfig::default()
+                    };
+                    let mut trainer = brush
+                        .photo_trainer(301, seed)
+                        .unwrap()
+                        .with_densification(cfg)
+                        .unwrap();
+
+                    let rates = test_rates();
+                    for step in 0..4 {
+                        let m = trainer.step(&views[step % views.len()], rates).unwrap();
+                        assert!(m.loss.is_finite());
+                    }
+                    let summary4 = trainer.last_refine().unwrap();
+                    assert_eq!(summary4.step, 4);
+                    assert!(
+                        summary4.adam_pruned > 0 && summary4.adam_pruned <= 4,
+                        "expected conservative Adam prune in 1..=4, got {summary4:?}"
+                    );
+                    assert!(summary4.opacity_reset, "expected opacity reset at step 4");
+                    assert_eq!(
+                        summary4.after,
+                        summary4.before - summary4.pruned + summary4.cloned + summary4.split
+                    );
+
+                    // Verify post-reset opacity cap, finiteness, and exact Adam moment shapes.
+                    let snap4 = trainer.snapshot(4).unwrap();
+                    let n_after = snap4.len();
+                    assert_eq!(n_after, summary4.after);
+                    for &logit in snap4.opacity_logits() {
+                        assert!(logit.is_finite());
+                        let alpha = sigmoid_scalar(logit);
+                        assert!(
+                            alpha <= cfg.opacity_reset_value + 1e-4,
+                            "opacity {alpha} exceeded reset cap {}",
+                            cfg.opacity_reset_value
+                        );
+                    }
+                    assert_eq!(
+                        trainer.adam.transform.as_ref().unwrap().first.dims(),
+                        [n_after, 10]
+                    );
+                    assert_eq!(
+                        trainer.adam.transform.as_ref().unwrap().second.dims(),
+                        [n_after, 10]
+                    );
+                    assert_eq!(
+                        trainer.adam.color.as_ref().unwrap().first.dims(),
+                        [n_after, 1, 3]
+                    );
+                    assert_eq!(
+                        trainer.adam.opacity.as_ref().unwrap().first.dims(),
+                        [n_after]
+                    );
+                    assert_eq!(
+                        trainer.adam.opacity.as_ref().unwrap().second.dims(),
+                        [n_after]
+                    );
+
+                    // Subsequent steps (5..=10): second refine at step 8 must NOT reset opacity
+                    // again (past opacity_reset_stop=4), and all losses/snapshots stay finite.
+                    for step in 4..10 {
+                        let m = trainer.step(&views[step % views.len()], rates).unwrap();
+                        assert!(m.loss.is_finite() && m.loss >= 0.0);
+                    }
+                    let summary8 = trainer.last_refine().unwrap();
+                    assert_eq!(summary8.step, 8);
+                    assert!(!summary8.opacity_reset, "unexpected late reset at step 8");
+                    let snap10 = trainer.snapshot(10).unwrap();
+                    assert_eq!(snap10.len(), trainer.num_splats());
                 }
                 drop(brush);
                 assert_four_ledgers_zero(&gpu);
