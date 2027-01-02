@@ -198,12 +198,14 @@ fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
         ))
         .unwrap();
     let global = global_stack.evaluate(&points).unwrap();
-    assert!(global
-        .parameters()
-        .opacity_logits()
-        .iter()
-        .zip(points.parameters().opacity_logits())
-        .all(|(actual, source)| actual != source));
+    assert!(
+        global
+            .parameters()
+            .opacity_logits()
+            .iter()
+            .zip(points.parameters().opacity_logits())
+            .all(|(actual, source)| actual != source)
+    );
     let global_before_remove = global.parameter_bytes();
     global_stack.remove(ModifierId(22)).unwrap();
     let restored_global = global_stack.evaluate(&points).unwrap();
@@ -377,8 +379,14 @@ fn phase2_k4_k5_k6_modifier_history_delivery_contract() {
     assert_eq!(compact_points.parameters().len(), 2);
     assert_eq!(preserve_reopened.source, preserve_meta.source);
     assert_eq!(compact_reopened.source, compact_meta.source);
-    assert_eq!(preserve_reopened.source_stable_ids, preserve_meta.source_stable_ids);
-    assert_eq!(compact_reopened.source_stable_ids, compact_meta.source_stable_ids);
+    assert_eq!(
+        preserve_reopened.source_stable_ids,
+        preserve_meta.source_stable_ids
+    );
+    assert_eq!(
+        compact_reopened.source_stable_ids,
+        compact_meta.source_stable_ids
+    );
 }
 
 fn replay_source() -> AssetPoints {
@@ -567,11 +575,13 @@ fn phase2_k4_k5_k6_studio_default_darkroom_offscreen_metal() {
             assert_healthy(desktop);
         }
         let nodes_after_restore = desktop.native.app.phase2_modifier_nodes(node);
-        assert!(nodes_after_restore
-            .iter()
-            .filter(|entry| matches!(entry.modifier, Modifier::Hide | Modifier::LogicalDelete))
-            .count()
-            <= visibility_before_restore);
+        assert!(
+            nodes_after_restore
+                .iter()
+                .filter(|entry| matches!(entry.modifier, Modifier::Hide | Modifier::LogicalDelete))
+                .count()
+                <= visibility_before_restore
+        );
         assert!(
             nodes_after_restore
                 .iter()
